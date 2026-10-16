@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  Blocks,
   FolderTree,
   LayoutDashboard,
   PanelsTopLeft,
@@ -9,9 +10,17 @@ import {
 
 import PdIconButton from "@/components/ui/PdIconButton.vue";
 
-defineProps<{ favoriteActive?: boolean; switchingSticky?: boolean }>();
+withDefaults(
+  defineProps<{
+    activeModule?: "prompts" | "skill-hub";
+    favoriteActive?: boolean;
+    switchingSticky?: boolean;
+  }>(),
+  { activeModule: "prompts" },
+);
 defineEmits<{
   home: [];
+  skillHub: [];
   favorites: [];
   categories: [];
   sticky: [];
@@ -25,12 +34,21 @@ defineEmits<{
     <nav>
       <PdIconButton
         data-test="rail-home"
-        class="active"
-        label="工作台"
-        tooltip="工作台"
+        :class="{ active: activeModule === 'prompts' }"
+        label="提示词库"
+        tooltip="提示词库"
         :icon="LayoutDashboard"
-        aria-current="page"
+        :aria-current="activeModule === 'prompts' ? 'page' : undefined"
         @click="$emit('home')"
+      />
+      <PdIconButton
+        data-test="rail-skill-hub"
+        :class="{ active: activeModule === 'skill-hub' }"
+        label="Skill Hub"
+        tooltip="Skill Hub"
+        :icon="Blocks"
+        :aria-current="activeModule === 'skill-hub' ? 'page' : undefined"
+        @click="$emit('skillHub')"
       />
       <PdIconButton
         data-test="rail-favorites"

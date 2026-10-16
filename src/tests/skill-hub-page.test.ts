@@ -1,0 +1,447 @@
+import { createPinia } from "pinia";
+import { flushPromises, mount } from "@vue/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  SkillDetail,
+  SkillLibrary,
+  SkillSummary,
+} from "@/features/skill-hub/types";
+
+const {
+  chooseSkillLibraryDirectory,
+  copySkillLibraryPath,
+  eventState,
+  listen,
+  skillHubApi,
+  unlisten,
+} = vi.hoisted(() => {
+  const eventState: { handler: null | (() => void) } = { handler: null };
+  const unlisten = vi.fn();
+  return {
+    chooseSkillLibraryDirectory: vi.fn(),
+    copySkillLibraryPath: vi.fn(),
+    eventState,
+    listen: vi.fn(async (_event: string, handler: () => void) => {
+      eventState.handler = handler;
+      return unlisten;
+    }),
+    skillHubApi: {
+      getLibrary: vi.fn(),
+      configureLibrary: vi.fn(),
+      scanLibrary: vi.fn(),
+      listSkills: vi.fn(),
+      getSkill: vi.fn(),
+      previewFile: vi.fn(),
+    },
+    unlisten,
+  };
+});
+
+vi.mock("@tauri-apps/api/event", () => ({ listen }));
+vi.mock("@/features/skill-hub/api", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("@/features/skill-hub/api")>();
+  return {
+    ...original,
+    chooseSkillLibraryDirectory,
+    copySkillLibraryPath,
+    skillHubApi,
+  };
+});
+
+import SkillHubPage from "@/features/skill-hub/SkillHubPage.vue";
+import PdSelect from "@/components/ui/PdSelect.vue";
+
+const library: SkillLibrary = {
+  id: "library-1",
+  displayPath: "/tmp/中央技能库",
+  canonicalPath: "/private/tmp/中央技能库",
+  identity: "dev:ino",
+  status: "ready",
+  errorCode: null,
+  errorMessage: null,
+  validatedAt: 1_700_000_000_000,
+  lastSuccessfulScanAt: null,
+  updatedAt: 1_700_000_000_000,
+};
+
+const skills: SkillSummary[] = [
+  {
+    id: "valid-1",
+    folder: "writer",
+    name: "Writer",
+    description: "Writes safely",
+    status: "valid",
+    errorCode: null,
+    errorMessage: null,
+    currentRevisionId: "revision-1",
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    id: "invalid-1",
+    folder: "broken",
+    name: null,
+    description: null,
+    status: "invalid",
+    errorCode: "SKILL_INVALID",
+    errorMessage: "SKILL.md 缺少 name",
+    currentRevisionId: null,
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    id: "conflict-1",
+    folder: "writer-copy",
+    name: "Writer",
+    description: "Duplicate",
+    status: "conflict",
+    errorCode: "SKILL_NAME_CONFLICT",
+    errorMessage: "与 writer 重名",
+    currentRevisionId: "revision-2",
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    id: "updating-1",
+    folder: "moving",
+    name: "Moving",
+    description: "Still changing",
+    status: "updating",
+    errorCode: "CONTENT_UPDATING",
+    errorMessage: "文件仍在更新",
+    currentRevisionId: "revision-old",
+    updatedAt: 1_700_000_000_000,
+  },
+];
+
+const detail: SkillDetail = {
+  ...skills[0],
+  libraryId: "library-1",
+  metadata: { name: "Writer", unknown: "preserved" },
+  currentManifestHash: "abcdef1234567890",
+  currentFiles: [
+    {
+      relativePath: "SKILL.md",
+      sha256: "filehash",
+      sizeBytes: 42,
+      executable: false,
+      kind: "text",
+      previewable: true,
+    },
+  ],
+  revisions: [
+    {
+      id: "revision-1",
+      manifestHash: "abcdef1234567890",
+      origin: "external",
+      createdAt: 1_700_000_000_000,
+    },
+  ],
+  firstSeenAt: 1_700_000_000_000,
+  lastSeenAt: 1_700_000_000_000,
+};
+
+async function mountPage() {
+  const wrapper = mount(SkillHubPage, {
+    attachTo: document.body,
+    global: { plugins: [createPinia()], stubs: { Teleport: false } },
+  });
+  await flushPromises();
+  return wrapper;
+}
+
+describe("Skill Hub A1 page", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    eventState.handler = null;
+    skillHubApi.getLibrary.mockResolvedValue(library);
+    skillHubApi.listSkills.mockResolvedValue(skills);
+    skillHubApi.getSkill.mockResolvedValue(detail);
+    skillHubApi.configureLibrary.mockResolvedValue(library);
+    skillHubApi.scanLibrary.mockResolvedValue({
+      jobId: "job-1",
+      validCount: 1,
+      invalidCount: 1,
+      conflictCount: 1,
+      missingCount: 0,
+      updatingCount: 1,
+      excludedCount: 0,
+      changedCount: 1,
+      unchangedCount: 0,
+      scannedAt: 1_700_000_000_000,
+    });
+    skillHubApi.previewFile.mockResolvedValue({
+      skillId: "valid-1",
+      relativePath: "SKILL.md",
+      sha256: "filehash",
+      sizeBytes: 42,
+      content: "<script>alert('never')</script>",
+    });
+    chooseSkillLibraryDirectory.mockResolvedValue(null);
+    copySkillLibraryPath.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it("renders an honest unconfigured state and neutral picker cancellation", async () => {
+    skillHubApi.getLibrary.mockResolvedValueOnce(null);
+    const wrapper = await mountPage();
+
+    expect(wrapper.text()).toContain("尚未选择中央 Skill 库");
+    expect(wrapper.text()).toContain("不会自动扫描其他目录");
+    await wrapper
+      .get('[data-test="skill-hub-choose-library"]')
+      .trigger("click");
+    await flushPromises();
+    expect(skillHubApi.configureLibrary).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("distinguishes never-scanned and partial invalid/conflict/updating states", async () => {
+    const wrapper = await mountPage();
+
+    expect(wrapper.text()).toContain("已验证，尚未扫描");
+    expect(wrapper.text()).toContain("有效 1");
+    expect(wrapper.text()).toContain("无效 1");
+    expect(wrapper.text()).toContain("冲突 1");
+    expect(wrapper.text()).toContain("更新中 1");
+    expect(wrapper.get('[data-test="skill-row-invalid-1"]').text()).toContain(
+      "SKILL_INVALID",
+    );
+    expect(wrapper.get('[data-test="skill-row-conflict-1"]').text()).toContain(
+      "名称冲突",
+    );
+    expect(wrapper.get('[data-test="skill-row-updating-1"]').text()).toContain(
+      "内容更新中",
+    );
+    wrapper.unmount();
+  });
+
+  it("shows exactly five detail tabs with real files/versions and explicit unknown states", async () => {
+    const wrapper = await mountPage();
+    expect(wrapper.findAll('[data-test^="skill-detail-tab-"]')).toHaveLength(5);
+
+    await wrapper.get('[data-test="skill-detail-tab-agent"]').trigger("click");
+    expect(wrapper.text()).toContain("尚未登记");
+    expect(wrapper.text()).toContain("能力待验证");
+
+    await wrapper.get('[data-test="skill-detail-tab-usage"]').trigger("click");
+    expect(wrapper.text()).toContain("未采集");
+    expect(wrapper.text()).toContain("未知");
+    expect(wrapper.text()).not.toContain("0 次");
+
+    await wrapper
+      .get('[data-test="skill-detail-tab-versions"]')
+      .trigger("click");
+    expect(wrapper.text()).toContain("abcdef1234567890");
+
+    await wrapper.get('[data-test="skill-detail-tab-files"]').trigger("click");
+    await wrapper.get('[data-test="skill-file-SKILL.md"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get("pre").text()).toContain(
+      "<script>alert('never')</script>",
+    );
+    expect(wrapper.find("script").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("keeps a selectable persisted path and visible recovery when clipboard fails", async () => {
+    copySkillLibraryPath.mockRejectedValueOnce(new Error("clipboard denied"));
+    const wrapper = await mountPage();
+    const path = wrapper.get<HTMLInputElement>(
+      '[data-test="skill-library-path"]',
+    );
+    expect(path.element.value).toBe("/tmp/中央技能库");
+    expect(path.attributes()).toHaveProperty("readonly");
+
+    await wrapper.get('[data-test="skill-copy-path"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-test="skill-copy-error"]').text()).toContain(
+      "手工复制",
+    );
+    expect(skillHubApi.scanLibrary).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("marks three future navigation entries disabled and refreshes from event hints", async () => {
+    const wrapper = await mountPage();
+    const futureTabs = wrapper.findAll('[data-test^="skill-hub-future-"]');
+    expect(futureTabs).toHaveLength(3);
+    for (const tab of futureTabs) {
+      expect(tab.attributes()).toHaveProperty("disabled");
+      expect(tab.text()).toContain("后续阶段");
+    }
+    expect(listen).toHaveBeenCalledWith(
+      "skill-hub:changed",
+      expect.any(Function),
+    );
+    const callsBeforeEvent = skillHubApi.getLibrary.mock.calls.length;
+    eventState.handler?.();
+    await flushPromises();
+    expect(skillHubApi.getLibrary.mock.calls.length).toBeGreaterThan(
+      callsBeforeEvent,
+    );
+    wrapper.unmount();
+    expect(unlisten).toHaveBeenCalledOnce();
+    const callsAfterUnmount = skillHubApi.getLibrary.mock.calls.length;
+    eventState.handler?.();
+    await flushPromises();
+    expect(skillHubApi.getLibrary).toHaveBeenCalledTimes(callsAfterUnmount);
+  });
+
+  it("keeps the rendered snapshot when an event-hint refresh fails", async () => {
+    const wrapper = await mountPage();
+    expect(wrapper.get('[data-test="skill-row-valid-1"]').element).toBeTruthy();
+    skillHubApi.getLibrary.mockRejectedValueOnce({
+      code: "ENTRY_MISSING",
+      message: "root moved during refresh",
+    });
+
+    eventState.handler?.();
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="skill-row-valid-1"]').element).toBeTruthy();
+    expect(wrapper.text()).toContain("刷新失败，已保留最近成功快照");
+    expect(wrapper.text()).toContain("ENTRY_MISSING");
+    wrapper.unmount();
+  });
+
+  it("renders an initial database failure separately from an unconfigured library", async () => {
+    skillHubApi.getLibrary.mockRejectedValueOnce({
+      code: "DATABASE_ERROR",
+      message: "cannot open index",
+    });
+    const wrapper = await mountPage();
+
+    expect(wrapper.text()).toContain("无法读取 Skill Hub 索引");
+    expect(wrapper.text()).toContain("DATABASE_ERROR");
+    expect(
+      wrapper.find('[data-test="skill-hub-choose-library"]').exists(),
+    ).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("passes real keyword and status filters to the backend query", async () => {
+    vi.useFakeTimers();
+    const wrapper = await mountPage();
+    skillHubApi.listSkills.mockClear();
+
+    await wrapper
+      .get('input[aria-label="搜索 Skill 名称或描述"]')
+      .setValue("writer");
+    await vi.advanceTimersByTimeAsync(180);
+    await flushPromises();
+    expect(skillHubApi.listSkills).toHaveBeenLastCalledWith({
+      keyword: "writer",
+      statuses: undefined,
+    });
+
+    wrapper.findComponent(PdSelect).vm.$emit("update:modelValue", "conflict");
+    await flushPromises();
+    expect(skillHubApi.listSkills).toHaveBeenLastCalledWith({
+      keyword: "writer",
+      statuses: ["conflict"],
+    });
+    wrapper.unmount();
+    vi.useRealTimers();
+  });
+
+  it("distinguishes valid empty, missing-root, and permission-denied states", async () => {
+    skillHubApi.listSkills.mockResolvedValue([]);
+    skillHubApi.getLibrary.mockResolvedValue({
+      ...library,
+      lastSuccessfulScanAt: 1_700_000_000_000,
+    });
+    const empty = await mountPage();
+    expect(empty.text()).toContain("0 个有效 Skill");
+    expect(empty.text()).toContain("没有插入任何演示数据");
+    empty.unmount();
+
+    skillHubApi.getLibrary.mockResolvedValue({
+      ...library,
+      status: "missing",
+      errorCode: "ENTRY_MISSING",
+      errorMessage: "missing",
+    });
+    const missing = await mountPage();
+    expect(missing.text()).toContain("目录不存在或已移动");
+    expect(missing.text()).toContain("最近成功索引仍保留");
+    missing.unmount();
+
+    skillHubApi.getLibrary.mockResolvedValue({
+      ...library,
+      status: "permission_denied",
+      errorCode: "PERMISSION_DENIED",
+      errorMessage: "denied",
+    });
+    const denied = await mountPage();
+    expect(denied.text()).toContain("没有读取权限");
+    denied.unmount();
+  });
+
+  it("shows validation failure, runs an explicit scan once, and keeps scanning state visible", async () => {
+    skillHubApi.getLibrary.mockResolvedValueOnce(null);
+    chooseSkillLibraryDirectory.mockResolvedValueOnce("/tmp/not-readable");
+    skillHubApi.configureLibrary.mockRejectedValueOnce({
+      code: "PERMISSION_DENIED",
+      message: "不能读取目录",
+    });
+    const invalid = await mountPage();
+    await invalid
+      .get('[data-test="skill-hub-choose-library"]')
+      .trigger("click");
+    await flushPromises();
+    expect(invalid.text()).toContain("PERMISSION_DENIED");
+    expect(invalid.text()).toContain("不能读取目录");
+    invalid.unmount();
+
+    let finishScan!: (
+      value: Awaited<ReturnType<typeof skillHubApi.scanLibrary>>,
+    ) => void;
+    skillHubApi.scanLibrary.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishScan = resolve;
+      }),
+    );
+    skillHubApi.getLibrary.mockResolvedValue(library);
+    const scanning = await mountPage();
+    const scanButton = scanning.get('[data-test="skill-manual-scan"]');
+    await scanButton.trigger("click");
+    await scanButton.trigger("click");
+    expect(skillHubApi.scanLibrary).toHaveBeenCalledOnce();
+    expect(scanning.text()).toContain("正在扫描");
+    expect(scanButton.attributes()).toHaveProperty("disabled");
+    finishScan({
+      jobId: "job-2",
+      validCount: 1,
+      invalidCount: 0,
+      conflictCount: 0,
+      missingCount: 0,
+      updatingCount: 0,
+      excludedCount: 0,
+      changedCount: 0,
+      unchangedCount: 1,
+      scannedAt: 1_700_000_000_000,
+    });
+    await flushPromises();
+    scanning.unmount();
+  });
+
+  it("explains preview size/updating failures without replacing the indexed file list", async () => {
+    skillHubApi.previewFile.mockRejectedValueOnce({
+      code: "FILE_TOO_LARGE",
+      message: "超过预览上限",
+    });
+    const wrapper = await mountPage();
+    await wrapper.get('[data-test="skill-detail-tab-files"]').trigger("click");
+    await wrapper.get('[data-test="skill-file-SKILL.md"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("FILE_TOO_LARGE");
+    expect(wrapper.text()).toContain("文件可能过大");
+    expect(wrapper.find('[data-test="skill-file-SKILL.md"]').exists()).toBe(
+      true,
+    );
+    wrapper.unmount();
+  });
+});

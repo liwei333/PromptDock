@@ -24,12 +24,14 @@ import WorkbenchFilters from "@/components/WorkbenchFilters.vue";
 import WorkbenchIconRail from "@/components/WorkbenchIconRail.vue";
 import PdButton from "@/components/ui/PdButton.vue";
 import { inspectTemplateVariables } from "@/composables/useTemplateVariables";
+import SkillHubPage from "@/features/skill-hub/SkillHubPage.vue";
 import { copyPromptText } from "@/services/clipboard";
 import { usePromptStore } from "@/stores/promptStore";
 import type { ImportMode, ImportPreview } from "@/types/backup";
 import type { Prompt, PromptInput, PromptQuery } from "@/types/prompt";
 
 const store = usePromptStore();
+const activeModule = ref<"prompts" | "skill-hub">("prompts");
 const selectedId = ref<string | null>(null);
 const selected = computed(
   () => store.prompts.find((prompt) => prompt.id === selectedId.value) ?? null,
@@ -202,6 +204,7 @@ function updateSearch(value: string): void {
 }
 
 async function showFavorites(): Promise<void> {
+  activeModule.value = "prompts";
   await store.load({
     view: "all",
     tab: "all",
@@ -213,6 +216,23 @@ async function showFavorites(): Promise<void> {
     recentOnly: false,
     templateOnly: false,
   });
+}
+
+function showPromptHome(): void {
+  if (activeModule.value === "skill-hub") {
+    activeModule.value = "prompts";
+    return;
+  }
+  void store.resetFilters();
+}
+
+function showSkillHub(): void {
+  activeModule.value = "skill-hub";
+}
+
+function showCategories(): void {
+  activeModule.value = "prompts";
+  categoryManagerOpen.value = true;
 }
 
 async function copy(prompt: Prompt): Promise<void> {
@@ -429,6 +449,7 @@ async function commitImport(mode: ImportMode): Promise<void> {
 }
 
 function keydown(event: KeyboardEvent): void {
+  if (activeModule.value !== "prompts") return;
   const target = event.target as HTMLElement | null;
   const editingText = target?.matches(
     "input, textarea, select, [contenteditable='true']",
@@ -489,16 +510,18 @@ onBeforeUnmount(() => {
 <template>
   <div class="v3-app-shell">
     <WorkbenchIconRail
+      :active-module="activeModule"
       :favorite-active="Boolean(store.query.favoriteOnly)"
       :switching-sticky="switchingMode"
-      @home="store.resetFilters()"
+      @home="showPromptHome"
+      @skill-hub="showSkillHub"
       @favorites="showFavorites"
-      @categories="categoryManagerOpen = true"
+      @categories="showCategories"
       @sticky="enterStickyMode"
       @settings="runtimeOpen = true"
     />
 
-    <main class="v3-main-area">
+    <main v-show="activeModule === 'prompts'" class="v3-main-area">
       <WorkbenchFilters
         :query="store.query"
         :categories="store.categories"
@@ -576,6 +599,7 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </main>
+    <SkillHubPage v-if="activeModule === 'skill-hub'" />
 
     <PromptEditorDialog
       v-if="editing !== undefined"

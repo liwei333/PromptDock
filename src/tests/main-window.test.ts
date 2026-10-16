@@ -105,6 +105,7 @@ const mainWindowStubs = {
   PromptEditorDialog: true,
   QuickPalette: true,
   RuntimeInfoDialog: true,
+  SkillHubPage: true,
   StickyManagerDialog: true,
   Teleport: false,
 };
@@ -234,8 +235,8 @@ describe("MainWindow V3 workbench", () => {
 
     try {
       const buttons = rail.findAll("button");
-      expect(buttons).toHaveLength(5);
-      expect(rail.findAll("button svg")).toHaveLength(5);
+      expect(buttons).toHaveLength(6);
+      expect(rail.findAll("button svg")).toHaveLength(6);
       expect(rail.find(".mac-lights").exists()).toBe(false);
       expect(rail.text()).not.toMatch(/[⌂☆▢▤⚙]/u);
       expect(
@@ -250,14 +251,16 @@ describe("MainWindow V3 workbench", () => {
       await vi.advanceTimersByTimeAsync(500);
       expect(
         document.body.querySelector(".pd-tooltip-content")?.textContent,
-      ).toContain("工作台");
+      ).toContain("提示词库");
 
       await home.trigger("click");
+      await rail.get('[data-test="rail-skill-hub"]').trigger("click");
       await rail.get('[data-test="rail-favorites"]').trigger("click");
       await rail.get('[data-test="rail-categories"]').trigger("click");
       await rail.get('[data-test="rail-sticky-mode"]').trigger("click");
       await rail.get('[data-test="rail-settings"]').trigger("click");
       expect(rail.emitted("home")).toHaveLength(1);
+      expect(rail.emitted("skillHub")).toHaveLength(1);
       expect(rail.emitted("favorites")).toHaveLength(1);
       expect(rail.emitted("categories")).toHaveLength(1);
       expect(rail.emitted("sticky")).toHaveLength(1);
@@ -265,6 +268,46 @@ describe("MainWindow V3 workbench", () => {
     } finally {
       rail.unmount();
     }
+  });
+
+  it("switches modules on the one shared rail without resetting Prompt state", async () => {
+    promptApi.list.mockResolvedValueOnce({ items: [pinnedPrompt], total: 1 });
+    const wrapper = await mountMainWindow();
+    await wrapper.get('[data-test="rail-skill-hub"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("skill-hub-page-stub").exists()).toBe(true);
+    expect(
+      wrapper.get('[data-test="rail-skill-hub"]').attributes("aria-current"),
+    ).toBe("page");
+    expect(promptApi.list).toHaveBeenCalledTimes(1);
+
+    await wrapper.get('[data-test="rail-home"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".prompt-list-pane").isVisible()).toBe(true);
+    expect(wrapper.get(".v3-prompt-row").text()).toContain("固定提示词");
+    expect(
+      wrapper.get('[data-test="rail-home"]').attributes("aria-current"),
+    ).toBe("page");
+    wrapper.unmount();
+  });
+
+  it("does not run Prompt keyboard commands while Skill Hub is active", async () => {
+    const wrapper = await mountMainWindow(true);
+    await wrapper.get('[data-test="rail-skill-hub"]').trigger("click");
+    await flushPromises();
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "n", metaKey: true, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find("prompt-editor-dialog-stub").exists()).toBe(false);
+    expect(wrapper.find("quick-palette-stub").exists()).toBe(false);
+    wrapper.unmount();
   });
 
   it("keeps all real statistic values noninteractive and shows five pin-capacity segments", () => {

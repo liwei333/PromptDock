@@ -1,0 +1,77 @@
+import { invoke } from "@tauri-apps/api/core";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { open } from "@tauri-apps/plugin-dialog";
+
+import type {
+  SkillDetail,
+  SkillFilePreview,
+  SkillHubError,
+  SkillLibrary,
+  SkillListQuery,
+  SkillScanReport,
+  SkillSummary,
+} from "./types";
+
+export const skillHubApi = {
+  getLibrary: () => invoke<SkillLibrary | null>("skill_hub_get_library"),
+  configureLibrary: (path: string) =>
+    invoke<SkillLibrary>("skill_hub_configure_library", { path }),
+  scanLibrary: () => invoke<SkillScanReport>("skill_hub_scan_library"),
+  listSkills: (query: SkillListQuery = {}) =>
+    invoke<SkillSummary[]>("skill_hub_list_skills", { query }),
+  getSkill: (id: string) => invoke<SkillDetail>("skill_hub_get_skill", { id }),
+  previewFile: (skillId: string, relativePath: string) =>
+    invoke<SkillFilePreview>("skill_hub_preview_file", {
+      skillId,
+      relativePath,
+    }),
+};
+
+export async function chooseSkillLibraryDirectory(): Promise<string | null> {
+  const selected = await open({
+    title: "选择中央 Skill 库",
+    multiple: false,
+    directory: true,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export function copySkillLibraryPath(path: string): Promise<void> {
+  return writeText(path);
+}
+
+export function toSkillHubError(reason: unknown): SkillHubError {
+  if (typeof reason === "object" && reason !== null) {
+    const source = reason as Record<string, unknown>;
+    const message =
+      typeof source.message === "string" && source.message.trim()
+        ? source.message
+        : null;
+    const code =
+      typeof source.code === "string" && source.code.trim()
+        ? source.code
+        : "UNKNOWN_ERROR";
+    if (message) {
+      return {
+        code,
+        message,
+        ...(typeof source.retryable === "boolean"
+          ? { retryable: source.retryable }
+          : {}),
+        ...(typeof source.operationId === "string"
+          ? { operationId: source.operationId }
+          : {}),
+        ...(source.safeDetails !== undefined
+          ? { safeDetails: source.safeDetails }
+          : {}),
+      };
+    }
+  }
+  if (reason instanceof Error && reason.message.trim()) {
+    return { code: "UNKNOWN_ERROR", message: reason.message };
+  }
+  if (typeof reason === "string" && reason.trim()) {
+    return { code: "UNKNOWN_ERROR", message: reason };
+  }
+  return { code: "UNKNOWN_ERROR", message: "Skill Hub 操作失败" };
+}
