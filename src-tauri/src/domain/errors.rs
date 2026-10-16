@@ -25,6 +25,8 @@ pub enum AppError {
     Serialization(#[from] serde_json::Error),
     #[error("原生功能不可用：{0}")]
     Native(String),
+    #[error("{message}")]
+    SkillHub { code: &'static str, message: String },
     #[error("{original}；回滚失败：{rollback}")]
     WindowTransition {
         original: Box<AppError>,
@@ -63,7 +65,15 @@ impl AppError {
             Self::Conflict(_) => "CONFLICT",
             Self::Serialization(_) => "SERIALIZATION_ERROR",
             Self::Native(_) => "NATIVE_ERROR",
+            Self::SkillHub { code, .. } => code,
             Self::WindowTransition { original, .. } => original.code(),
+        }
+    }
+
+    pub fn skill_hub(code: &'static str, message: impl Into<String>) -> Self {
+        Self::SkillHub {
+            code,
+            message: message.into(),
         }
     }
 }

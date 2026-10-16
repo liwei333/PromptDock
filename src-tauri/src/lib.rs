@@ -4,12 +4,14 @@ pub mod domain;
 pub mod menu;
 pub mod repositories;
 pub mod services;
+pub mod skill_hub;
 pub mod state;
 pub mod window_mode;
 
 use commands::{backup, categories, prompts, windows};
 use db::Database;
 use domain::errors::AppError;
+use skill_hub::commands as skill_hub_commands;
 use state::{AppState, current_shortcut_configuration};
 use tauri::{AppHandle, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -200,6 +202,12 @@ pub fn run() {
             windows::get_sticky_settings,
             windows::set_sticky_settings,
             windows::get_runtime_info,
+            skill_hub_commands::skill_hub_get_library,
+            skill_hub_commands::skill_hub_configure_library,
+            skill_hub_commands::skill_hub_scan_library,
+            skill_hub_commands::skill_hub_list_skills,
+            skill_hub_commands::skill_hub_get_skill,
+            skill_hub_commands::skill_hub_preview_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PromptDock");
