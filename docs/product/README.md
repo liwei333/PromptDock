@@ -1,6 +1,6 @@
-# PromptDock · macOS 本地提示词管理 App — 开发交付包
+# PromptDock · macOS / Windows 本地提示词管理 App — 开发交付包
 
-**版本：V1.1（2026-10-13）** 　|　**平台：macOS 优先，个人单机离线使用**
+**版本：V1.1（2026-10-13；跨平台修订 2026-10-14）** 　|　**平台：macOS 13+ / Windows 10/11 x64，个人单机离线使用**
 
 ## 包内文件与阅读顺序
 
@@ -16,7 +16,9 @@
 | `reference/STICKY_STANDALONE_PREVIEW.png` | 独立便签设计预览 | 设计 |
 | `UI_QUICK_WINDOW.html` | **独立快捷复制浮窗**的浏览器可操作视觉原型（正式全局热键需原生实现） | 前端开发 |
 | `TECH_ARCHITECTURE.md` | 技术栈、SQLite SQL、IPC、安全、备份、测试、工程目录 | 技术负责人/Codex |
-| `CODEX_TASKS.md` | 可直接复制的启动提示词、阶段任务及逐阶段验收 | Codex |
+| `CODEX_TASKS.md` | 已完成 Prompt 主功能阶段 0～4/3B 的 legacy 任务与回归追溯 | Codex |
+| `CODEX_SKILL_HUB_TASKS.md` | Skill Hub Phase 0、A1～A4、B～E 的独立阶段门禁；当前只授权 Phase 0+A1 | Codex |
+| `skill-hub/README.md` | Skill Hub 来源包、manifest、QA 限制和正式规范入口 | 产品/开发/测试 |
 | `AGENTS.md` | 代码协作约束，可复制到工程仓库根目录 | Codex |
 | `reference/schema.sql` | SQLite 初始建表 SQL（开发时可转为 migration 文件） | Rust 开发 |
 | `reference/acceptance-checklist.md` | 手工验收表，方便逐项记录通过/失败 | 测试 |
@@ -28,9 +30,9 @@
 ## 已经作出的决定
 
 1. **现在不做跨设备同步**：没有 iCloud、账号、网络 API、云数据库或 SDK。
-2. **只做 Mac 桌面应用**：优先使用 Tauri 2 + Vue 3 + TS + Rust + SQLite。
+2. **桌面应用跨平台**：使用 Tauri 2 + Vue 3 + TS + Rust + SQLite，正式支持 macOS 13+ 与 Windows 10/11 x64；平台专用能力分别验收。
 3. **核心是复制**：主窗口和快捷面板均有「点击复制」，最终写入系统剪贴板，不自动模拟粘贴。
-4. **全局快捷面板列入 P0**：默认 `Option + Space`；应用内 `⌘K`。键位冲突要可见、可退路。
+4. **全局快捷面板列入 P0**：macOS 默认 `Option + Space`、应用内 `⌘K`；Windows 默认 `Ctrl + Alt + Space`、应用内 `Ctrl+K`。键位冲突要可见、可退路。
 5. **SQLite 是事实源**：UI 原型为了浏览器可单文件体验才用 `localStorage`，正式 App 必须替换，不能直接把演示 JS 包进应用当作完成。
 6. **本人自用且不上架**：当前不要求苹果付费开发者资格。Tauri 原生本机编译与安装需 macOS/Rust/Node/Command Line Tools 等开发环境。
 7. **离线无联网** 不等于数据库加密：默认 SQLite 和 JSON 备份是明文；建议开启系统 FileVault。
@@ -44,13 +46,9 @@
 - 浏览器可能因本地文件来源限制系统剪贴板写入；**不能据此判断原生 Tauri 剪贴板能力是否可用**。
 - 原型无法实现其他程序前台时的全局快捷键；真实行为需在 macOS `.app` 实测。
 
-## 开发方法（不要一次性把所有任务写完）
+## 历史开发方法（Prompt 主功能已完成）
 
-1. 把本包放进新的 PromptDock 项目目录（示例：`docs/product/`），将 `AGENTS.md` 复制至仓库根目录。
-2. 交给 Codex：先读全部文档，在独立分支上执行 `CODEX_TASKS.md` 的 **阶段 0**，核查本机环境与工程初始化。
-3. 第二轮只做 **SQLite 真持久化 + CRUD + 剪贴板**，做完实测并反馈证据。
-4. 第三轮做原型 UI 迁移、搜索、快捷面板和变量模板。
-5. 最后做备份导入导出、边界处理、测试和 `.app` 本机安装验收。
+`CODEX_TASKS.md` 中的 0～4/3B 顺序保留为已发布 Prompt 主功能的历史追溯，不要在现有仓库重新初始化。新的 Skill Hub 工作按 `CODEX_SKILL_HUB_TASKS.md` 分支推进：当前只执行 Phase 0 + A1，完成真实测试和验收后停止；A2 及以后另行授权。
 
 ## 交付合格的判定
 
@@ -64,6 +62,16 @@ Codex 必须展示**真实文件、真实运行命令、实际测试结果**。�
 - Tauri 2 Single Instance：https://v2.tauri.app/plugin/single-instance/
 - Tauri 2 Dialog：https://v2.tauri.app/plugin/dialog/
 - SQLite Online Backup API：https://www.sqlite.org/backup.html
+
+## Skill Hub 增量（开发中）
+
+Skill Hub 是同一 PromptDock App 内的独立业务模块，不是新的应用、在线商城或云服务。来源资料已按原文件导入 [`skill-hub/source/`](skill-hub/source/README.md)，正式范围以 [`PRD.md`](PRD.md)、[`UI_DESIGN_SPEC.md`](UI_DESIGN_SPEC.md)、[`TECH_ARCHITECTURE.md`](TECH_ARCHITECTURE.md) 和 [`CODEX_SKILL_HUB_TASKS.md`](CODEX_SKILL_HUB_TASKS.md) 为准。
+
+当前开发分支只覆盖 Phase 0 + A1：用户选择中央本地 Skill 目录，Rust 只读扫描一级 Skill 子目录，解析 `SKILL.md`，在同一个 SQLite 中持久化 `sh_*` 管理索引/修订/文件清单，并在真实 Skill 库列表与固定详情中展示。Skill 文件本身仍是内容事实源。
+
+本阶段不包括创建/编辑/导入 Skill、Agent 发现、Workspace、Link/Sync、usage 采集、任务审批、MCP/CLI、API/模型或 skill-up/评测；没有数据时不插入来源原型中的 6 个 Skill、4 个 Agent 或 529 条事件。Agent 与 usage 在 A1 只能分别显示“尚未登记”和“未采集/未知”。
+
+上述是分支开发范围，不是已发布 V1.1.2 能力，也不表示构建、测试或原生运行已经通过；真实状态必须以本分支最终测试报告为准。
 
 
 ## V1.1 新增：Mac 黄色便签尺寸的「五条快捷提示词」模式

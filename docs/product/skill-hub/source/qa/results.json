@@ -1,0 +1,329 @@
+{
+  "passed": 56,
+  "failed": 0,
+  "results": [
+    {
+      "name": "1680组筛选：总数/排行/Agent/矩阵/逐日/上一周期对账",
+      "passed": true,
+      "details": {
+        "checks": 1680,
+        "failures": [],
+        "eventCount": 529,
+        "c7": 75,
+        "c30": 288
+      }
+    },
+    {
+      "name": "(1440, 820)84px图标栏",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)标题栏横跨窗口",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)Skill详情overview",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)Skill详情files",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)Skill详情agents",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)Skill详情usage",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)Skill详情versions",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)analysis没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)分析区可滚动到底",
+      "passed": true,
+      "details": {
+        "c": 474,
+        "s": 1077,
+        "o": "auto"
+      }
+    },
+    {
+      "name": "(1440, 820)agents没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1440, 820)sync没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)84px图标栏",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)标题栏横跨窗口",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)Skill详情overview",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)Skill详情files",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)Skill详情agents",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)Skill详情usage",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)Skill详情versions",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)analysis没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)分析区可滚动到底",
+      "passed": true,
+      "details": {
+        "c": 414,
+        "s": 1077,
+        "o": "auto"
+      }
+    },
+    {
+      "name": "(1280, 760)agents没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "(1280, 760)sync没有页面横向溢出",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "WorkBuddy总量未采集",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Agent单选只显示一列",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Skill单选只显示一行",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "未采集下钻不绘制零曲线",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "五类状态可区分",
+      "passed": true,
+      "details": {
+        "zero": "zero",
+        "unknown": "uncollected",
+        "notdeployed": "not_deployed",
+        "excluded": "excluded"
+      }
+    },
+    {
+      "name": "Agent表详情实际下钻并保留上下文",
+      "passed": true,
+      "details": {
+        "filter": {
+          "range": "30",
+          "agent": "codex",
+          "skill": "frontend-design",
+          "workspace": "SafeImport",
+          "source": "Hook 已验证"
+        },
+        "pair": {
+          "agent": "codex",
+          "skill": "frontend-design"
+        },
+        "page": "analysis"
+      }
+    },
+    {
+      "name": "组合详区可见",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "预置候选允许审核",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "评测用例汇总由用例计算",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "测试集变化有不可比较说明",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "不可比报告不放行",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "任务文案不执行HTML",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "只读任务不可应用",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "API默认关闭显示阻止原因",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "原型不接收Key",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "API只建立草稿不伪报运行",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "失败有明确状态",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "应用独立确认且修订更新",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "过期基线不显示应用入口",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "分配只改变意向",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "部署预览保留安全说明",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "项目登记演示可用",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "管理评测不写真实events",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Modal有可访问标题",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Modal末尾Tab循环",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Modal反向Tab循环",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "Modal关闭焦点恢复",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "复制失败保留手工文本",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "复制成功后才关闭",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "无JavaScript运行错误",
+      "passed": true,
+      "details": []
+    },
+    {
+      "name": "无网络或远程资源请求",
+      "passed": true,
+      "details": []
+    },
+    {
+      "name": "无业务localStorage或eval",
+      "passed": true,
+      "details": ""
+    },
+    {
+      "name": "不存在Skill创建函数",
+      "passed": true,
+      "details": ""
+    }
+  ],
+  "aggregation": {
+    "checks": 1680,
+    "failures": [],
+    "eventCount": 529,
+    "c7": 75,
+    "c30": 288
+  },
+  "javascriptErrors": [],
+  "networkRequests": [],
+  "method": "Linux Chromium + Playwright set_content; file:// navigation is blocked by environment policy, not tested directly. No native Tauri or real model/Agent executions.",
+  "html_sha256": "ad840af86485f86be1195d8a4bbc48250e880100d0a4cd409a0d20ed4f8ea422"
+}

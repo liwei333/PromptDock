@@ -86,6 +86,14 @@ Windows。它使用 Vue 3 + TypeScript 构建界面，Tauri 2 提供原生窗口
 
 PromptDock 不包含账号、云同步、模型 API、遥测、崩溃上传、自动更新或自动粘贴。
 
+## Skill Hub A1（开发分支）
+
+Skill Hub A1 正在同一桌面应用内增量开发只读的中央 Skill 库能力：由用户明确选择本地根目录，扫描一级 Skill 子目录和 `SKILL.md`，将库配置、metadata、文件 manifest、内容哈希与不可变修订索引保存到同一个 `promptdock.sqlite3`。Skill 文件仍是内容事实源；前端提供真实列表、搜索/状态筛选、固定详情、文件纯文本预览与版本信息。具体开发分支和停止线以任务文档为准。
+
+这是**开发中且尚未包含在公开 V1.1.2 安装包**的 A1 范围。本分支不创建或编辑 Skill，不自动扫描 HOME/Agent 目录，不植入演示 Skill/Agent/统计，不实现导入迁移、Agent discovery、Workspace、Link/Sync、usage、任务审批、MCP/CLI、API/模型或 skill-up/评测。未登记 Agent 显示“尚未登记”，未采集 usage 显示“未采集/未知”，不会用 `0` 伪装已采集。
+
+完整范围、状态和分阶段门禁见 [`docs/product/skill-hub/README.md`](docs/product/skill-hub/README.md) 与 [`docs/product/CODEX_SKILL_HUB_TASKS.md`](docs/product/CODEX_SKILL_HUB_TASKS.md)。本段不声明质量命令或 macOS/Windows 原生验收已经通过。
+
 ## 本地开发
 
 需要 Node.js 22、pnpm 10、Rust stable，以及对应平台的 Tauri 2 系统依赖：
@@ -146,6 +154,8 @@ macOS 与 Windows 的 GitHub Actions runner 分别编译和测试。
 - `docs/product/PRD.md`：产品范围和验收基线
 - `docs/product/UI_DESIGN_SPEC.md`：视觉和交互规范
 - `docs/product/TECH_ARCHITECTURE.md`：架构与安全约束
+- `docs/product/skill-hub/README.md`：Skill Hub 来源、范围、manifest 与 QA 限制
+- `docs/product/CODEX_SKILL_HUB_TASKS.md`：Skill Hub 分阶段任务和停止线
 - `docs/testing/`：测试报告、验收记录和已知限制
 - `CHANGELOG.md`：版本更新记录
 
