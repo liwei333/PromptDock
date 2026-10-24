@@ -1,258 +1,222 @@
 # PromptDock Skill Hub Phase 0 + A1 Independent Acceptance Report
 
-Test date: 2026-10-19 (Asia/Shanghai)
+## Current decision — 2026-10-24
 
-Candidate: branch `feat/skill-hub-a1-registry`, application source through commit `1c9b3a2a2561431c9842c6db72790f2328531549` (`feat: add offline Skill Hub A1 interface`). This report is an independent verification artifact and is not implementation evidence for a later phase.
+This section is the single current decision. The 2026-10-19 results are historical context only and are explicitly superseded for macOS by this closure run.
 
-Environment: macOS 26.4.1 (25E253), Apple Silicon arm64, Node 25.6.0, pnpm 10.34.5, Rust/Cargo 1.92.0, Tauri CLI 2.12.2, PromptDock 1.1.2.
-
-## Decision
-
-Overall Phase 0 + A1 gate: **BLOCKED**.
-
-The implementation, static contract, SQLite integration, security boundaries, frontend tests, Rust tests, type checks, lint, builds, and macOS application packaging passed independent verification. No P0 or P1 code defect was found in the reviewed diff.
-
-The phase cannot be promoted to PASS because the frozen A1 contract requires applicable native-operation evidence and the current evidence set does not contain an independently observed native directory-picker/clipboard workflow, the exact 1280×760 and 1440×820 packaged-window layouts, or any Windows 10/11 x64 runtime result. These are evidence gaps, not assertions that the implementation is defective. A2 is not authorized while this gate remains blocked.
-
-Evidence tags reached: `L1_STATIC_REVIEWED`, `L2_BUILD_VERIFIED`, `L3_CONTRACT_VERIFIED`, `L4_DB_VERIFIED`.
-
-Evidence tags not reached: packaged native UI/clipboard verification on macOS and native verification on Windows.
-
-## Review scope and findings
-
-The review used the delegated deterministic selection and rule-resolution workflow for `main...feat/skill-hub-a1-registry`; review reasoning was performed by the host agent. The merge base was `5e703508b85b6d54308fec9f27b50437b55b4ebf`. OCR selected 24 reviewable files and excluded 28 documentation, lockfile, test, manifest, and binary-source-artifact files; the host additionally inspected the relevant excluded tests, contracts, lockfile changes, and manifests.
-
-Reviewed implementation areas:
-
-- sequential migration `0004_skill_hub_core.sql` and preservation of the existing prompt database;
-- typed Rust domain, repository, service, error, command, and event boundaries;
-- descriptor-relative/nofollow scanning and preview, path normalization, symlink rejection, race handling, limits, stable manifests, immutable revisions, and transactional index updates;
-- six narrow Tauri IPC commands using the shared application `SqlitePool`;
-- Pinia request ordering, refresh recovery, clipboard error recovery, pure-text rendering, future-stage disabled states, and one shared main-window icon rail;
-- A1 Rust integration tests and frontend behavior/layout/API/store tests;
-- absence of production `localStorage`, `v-html`, dynamic code execution, network clients, arbitrary SQL IPC, Skill script execution, and URL fetching in the A1 paths.
-
-Result: no actionable code-review finding. Imported source-package HTML, Python QA, JSON, Markdown, and preview PNG files are not runtime application code. Their repository copies are byte-identical to the user-provided package except for the source folder's absent `.DS_Store`; both `MANIFEST.sha256` checks passed.
-
-## Acceptance matrix
-
-| Acceptance item | Result | Evidence |
+| Decision scope | Current result | Meaning |
 | --- | --- | --- |
-| `SH-A1-01` sequential 0001→0004 upgrade, preservation, no demo Skill rows | PASS | Rust migration/fresh-database/reopen/failure-preservation tests passed against real temporary SQLite files. |
-| `SH-A1-02` real local Unicode and multi-file scan persisted | PASS | Rust service integration creates a real Unicode directory tree, scans files, persists library/index/revision/file rows, closes, and reopens the database. |
-| `SH-A1-03` unchanged rescan is idempotent | PASS | Integration test asserts one revision and `changed_count=0` after an unchanged rescan. |
-| `SH-A1-04` file change creates a new revision and retains history | PASS | Integration test mutates a real indexed file and asserts a second distinct manifest/revision. |
-| `SH-A1-05` malformed/missing/duplicate Skill states are explicit | PASS | Partial-invalid and duplicate-name tests passed; UI tests render invalid/conflict/updating states distinctly. |
-| `SH-A1-06` missing root/Skill retains last good history | PASS | Missing root and deleted Skill tests passed and preserve prior revision/file rows. |
-| `SH-A1-07` permissions/limits fail stably without partial revision | PASS with platform boundary | Limit and POSIX permission-mode tests passed on macOS; Windows permission semantics remain unverified. |
-| `SH-A1-08` symlink/path escape does not escape the selected root | PASS with platform boundary | Root/file/intermediate swap tests and symlink escape/broken/loop/in-root-link tests passed on Unix; Windows reparse-point runtime remains unverified. |
-| `SH-A1-09` changing content is reported as updating and preserves last good revision | PASS | Deterministic repeated-mutation test passed. |
-| `SH-A1-10` scripts and URLs remain inert | PASS | Integration test verifies executable script and remote URL are indexed data only; static scan found no A1 network or process-execution path. |
-| `SH-A1-11` UI uses real list/filter/detail/files/versions and unknown ≠ zero | PASS at component/contract level | Frontend tests cover real DTOs, filters, five detail tabs, pure-text preview, unknown Agent/usage states, refresh recovery, and no demo insertion. Packaged native observation remains pending. |
-| `SH-A1-12` path copy succeeds through the real system clipboard and visibly recovers on failure | BLOCKED | API/component tests cover the plugin call and failure recovery, but no packaged native copy/paste was independently observed. |
-| `SH-A1-13` one rail and usable native layouts at 1280×760 and 1440×820 | BLOCKED | Static layout contracts and Main integration tests passed, but the two exact packaged native sizes were not independently observed. |
-| `SH-A1-14` migration/scan failure preserves the old DB and exposes recovery | PASS | Migration failure, scan failure, missing root, panic, and refresh-snapshot preservation tests passed. |
+| Task `SH-A1-MAC-NATIVE-CLOSURE-20261024` | **PASS** | All three assigned macOS-native blockers were closed with independent evidence: formal database integrity, a human physical `Option+Space` observation, and real packaged Tauri clipboard-failure recovery. |
+| Phase 0 + A1 on macOS | **PASS** | The complete A1 contract is verified by fresh build/test results, real SQLite checks, prior exact-size/native evidence, and the blocker-closure evidence in this report. |
+| Cross-platform Phase 0 + A1 gate | **BLOCKED** | `UNVERIFIED_WINDOWS_RUNTIME`: no Windows 10/11 x64 runner was available. Windows filesystem/reparse-point behavior, native clipboard, layout, and `Ctrl+Alt+Space` remain unverified. |
+| Authorization after this report | **STOP AT A1** | A2 and all later phases remain unauthorized. This report neither implements nor authorizes A2. |
 
-## Independently executed commands
+The macOS closure found no P0 or P1 product defect. Cross-platform promotion remains blocked solely by missing Windows-native evidence, not by a known macOS failure.
 
-| Command | Result | Evidence summary |
-| --- | --- | --- |
-| `ocr delegate preview --format json --from main --to feat/skill-hub-a1-registry` | PASS | Deterministic range selection: 52 changed files, 24 reviewable, 28 excluded. |
-| `ocr delegate rule --format json <selected files>` | PASS | Language-appropriate correctness/security/performance/maintainability/test rules resolved; no OCR-side LLM was used. |
-| `pnpm test:run` | PASS | 22 test files, 281 tests passed, 0 failed. |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | PASS | 109 tests passed, 0 failed; binary and doc-test targets passed. Xcode emitted cache/FSEvents environment warnings only. |
-| `pnpm format:check` | PASS | Prettier reported all matched application files formatted. |
-| `pnpm typecheck` | PASS | `vue-tsc --noEmit`, exit 0. |
-| `pnpm build` | PASS | Vite transformed 2,437 modules and produced the production frontend bundle. |
-| `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` | PASS | Exit 0. |
-| `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings` | PASS | Exit 0 with warnings denied. |
-| `cargo build --manifest-path src-tauri/Cargo.toml --locked --offline` | PASS | Exit 0. |
-| `pnpm tauri build --debug --bundles app` | PASS | Generated `src-tauri/target/debug/bundle/macos/PromptDock.app`, 40.88 MiB. |
-| `codesign --verify --deep --strict src-tauri/target/debug/bundle/macos/PromptDock.app` | FAIL, non-blocking P2 | Debug bundle reported `code has no resources but signature indicates they must be present`; this reproduces the known packaging/signature artifact and is not presented as a signed distributable. |
-| `shasum -a 256 -c MANIFEST.sha256` in both source-package directories | PASS | Five manifest-listed source files passed in both locations. |
-| `diff -rq <download package> <repository source copy>` | PASS with expected exclusion | Only `.DS_Store` exists solely in the download directory. |
-| `python3 qa/validate.py` in the imported source package | BLOCKED, non-product gate | The historical source-package visual QA script could not run because Python `playwright` is not installed. Its checked-in result is not counted as independent acceptance evidence. |
-| `git diff --check main...HEAD` | DOCUMENTED EXCEPTION | It reports trailing spaces only in two byte-identical imported Markdown source documents. Removing them would break the archived-source identity; application formatting checks passed. |
+Evidence tags achieved for the macOS candidate:
 
-## Data and safety boundaries
+- `L1_STATIC_REVIEWED`
+- `L2_BUILD_VERIFIED`
+- `L3_CONTRACT_VERIFIED`
+- `L4_RUNTIME_VERIFIED`
+- `L4_DB_VERIFIED`
+- `L4_BROWSER_VERIFIED`
 
-- Rust acceptance tests used temporary real SQLite files named `promptdock.sqlite3`; no user application database was opened or modified during this independent verification.
-- The production database path remains `app_data_dir/promptdock.sqlite3`. Skill content remains in the user-selected central local library; `sh_*` tables contain configuration/index/revision/file/status/operation facts only.
-- No network access, cloud service, model call, telemetry, updater, automatic paste, Agent scan, Link/Sync, import, deployment, or A2–E behavior was added or exercised.
-- The generated debug bundle is a build artifact only. It was not launched against the user's existing `com.promptdock.local` application data.
+Required acceptance: full macOS-native closure plus preservation of the Windows boundary. Achieved acceptance: all required macOS tags and all three closure ACs. Missing acceptance: Windows-native runtime only.
 
-## Native verification boundaries
+## Verification identity and scope
 
-- `UNVERIFIED_MACOS_RUNTIME` — packaged native directory picker, isolated central-library selection, real system clipboard round-trip, exact 1280×760 and 1440×820 layouts, Prompt-library regression in the packaged candidate, and Option+Space foreground behavior were not observed in this acceptance run.
-- `UNVERIFIED_WINDOWS_RUNTIME` — Windows 10/11 x64 build, directory/reparse semantics, native clipboard, 1280×760 and 1440×820 layouts, and `Ctrl+Alt+Space` behavior were not tested because no Windows runner was available.
+| Field | Value |
+| --- | --- |
+| Task ID | `SH-A1-MAC-NATIVE-CLOSURE-20261024` |
+| Verification role | Independent Codex verifier using the `ai-task-governor` Full Evidence Matrix and counterexample-first rules |
+| Test date/time zone | 2026-10-24, Asia/Shanghai |
+| Environment | macOS 26.4.1 (25E253), Apple Silicon arm64 |
+| Toolchain | Node 25.6.0, pnpm 10.34.5, Rust/Cargo 1.92.0, Tauri CLI 2.12.2, PromptDock 1.1.2 |
+| Closure branch | `fix/skill-hub-a1-native-acceptance-closure` |
+| Exact branch base | `473f078287541ed72b56d0f2beaa06c1a9255e04` (`docs: record isolated macOS A1 acceptance`) |
+| Product source candidate | `1c9b3a2a2561431c9842c6db72790f2328531549` (`feat: add offline Skill Hub A1 interface`) |
+| Excluded later commits | `30e8003` and `85668ee` are not ancestors of this closure branch and were not part of the candidate |
+| Classification | Testing / Independent Acceptance / Documentation repair; MEDIUM; Full Evidence Matrix |
+| Gates applied | G0 baseline, G1 scope, G2 contract, G3 architecture/safety, G4 tests/build, G5 regression/runtime/DB, G6 evidence/persistence |
+| Repository changes allowed | This report and acceptance evidence only |
+| Repository changes made | This report plus two PNG evidence files; no product source, migration, dependency, lockfile, or formal configuration change |
 
-## Defects and next gate
+The run began from a clean `473f078` worktree. The formal `/Applications/PromptDock.app` was fully closed before the integrity baseline, and only the uniquely identified isolated candidate was launched during the acceptance window.
 
-- P0: none found.
-- P1: none found in code; the native acceptance evidence gap blocks stage promotion.
-- P2: debug macOS bundle strict signature verification fails; imported Python visual-QA script cannot run without Playwright. Neither is treated as evidence that the A1 runtime feature is broken.
+## Candidate traceability
 
-Next authorized task: close the A1 native acceptance evidence on an isolated macOS application identifier and temporary Skill library, record exact evidence, preserve `UNVERIFIED_WINDOWS_RUNTIME` if no Windows runner exists, and stop. If a product defect is found, fix it test-first on a separate `fix/...` branch and rerun the full gate. Do not begin A2 until a subsequent independent acceptance decision promotes A1.
+### Normal isolated candidate
 
-## 2026-10-19 isolated macOS native acceptance follow-up
+- Temporary root: `/tmp/promptdock-a1-native-closure.PAaHk7`.
+- Temporary Tauri config: `/tmp/promptdock-a1-native-closure.PAaHk7/tauri.acceptance.conf.json`.
+- Config SHA-256: `10c54f2130a28e459833ed7a9cabdd817f3f1569365cd34c07650e87e9bca287`.
+- Application name: `PromptDock A1 Closure PAAHk7`.
+- Unique bundle identifier: `com.promptdock.a1closure.paahk7`.
+- Isolated application-data directory: `/Users/qianduoduo/Library/Application Support/com.promptdock.a1closure.paahk7`.
+- Isolated SQLite database: `/Users/qianduoduo/Library/Application Support/com.promptdock.a1closure.paahk7/promptdock.sqlite3`; its parent data directory was absent before first launch.
+- Packaged executable SHA-256: `5036b6e3b25898018bd9d42d2adffa025f7806dcccd012e94a11ab09b31ada48`.
+- `Info.plist` SHA-256: `054037b52831685417a24458a652fd61cc92595b9f1ae78d9243413a2a5c5f89`.
+- Bundle file-manifest composite SHA-256: `97b0b1b95a12d20c63f8f6505c162f9f0f4eadfeb64d07c1dd9b7af337cb20f4`.
 
-### Follow-up decision
+### Native clipboard-failure candidate
 
-Follow-up status: **BLOCKED**.
+The same source commit, name, bundle identifier, isolated data directory, and fixture were rebuilt with a temporary-only capability override that removed `clipboard-manager:allow-write-text` from the main window while retaining only the normal core/dialog permissions required to run the acceptance UI. This exercised the real packaged button → frontend catch path → Tauri IPC permission rejection; it did not patch application source, edit the DOM, replace the clipboard API, or use a component/unit-test mock.
 
-This follow-up closed the previously missing native macOS evidence for the directory picker, real SQLite indexing, actual system-clipboard write, exact 1280×760 and 1440×820 packaged-window layouts, prompt-library regression, restart persistence, permissions, file limits, and concurrent content mutation. No P0 or P1 product-code defect was found, so no product source or migration was changed.
+- Fault config SHA-256: `efdb7abae8891ec24bfe9763da2ef0df7b542a0de2d3177f41682d7590ef7a42`.
+- Packaged executable SHA-256: `ae688efd226b568acba9779f4cf78539680a43133f5706a9f06a6478c59296f1`.
+- `Info.plist` SHA-256: `054037b52831685417a24458a652fd61cc92595b9f1ae78d9243413a2a5c5f89`.
+- Bundle file-manifest composite SHA-256: `c285cf16b1c677d9036371c31e4ef41eb07e4d127aeb6a931b7f4692d9382feb`.
+- Binary string inspection confirmed the embedded capability name `acceptance-main-no-clipboard` and its restricted permission set.
 
-The overall Phase 0 + A1 gate remains blocked for two evidence-integrity reasons:
+All temporary configs, fixtures, bundles, logs, and isolated SQLite files remained outside the repository and are not committed.
 
-1. the isolated bundle reported `Option+Space · 已注册`, but three automated/synthetic key-injection methods did not activate the Quick window while Calculator was foreground; a physical-key observation is still required and this result is not classified as a product failure;
-2. the formal user database's SHA-256 and mtime changed during the acceptance window while the already-installed formal PromptDock process was running. Process/file-handle inspection proved the candidate process used only the isolated identifier and database, but it cannot prove that the formal database itself remained byte-for-byte unchanged. The strict before/after invariant therefore failed.
+## Full evidence matrix
 
-Windows runtime remains `UNVERIFIED_WINDOWS_RUNTIME`. A2 was not started.
+| AC | Preconditions and counterexample | Action | Expected | Independently observed result | Evidence | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `TOP-AC-01` formal database remains exactly unchanged | Formal bundle ID resolved as `com.promptdock.local`; no formal/isolated process, LaunchServices entry, helper, or database handle; two checks 10 seconds apart; baseline includes DB, WAL, and SHM existence, size, mtime, and SHA-256 | Launch only `com.promptdock.a1closure.paahk7`; scan/copy/failure-check its isolated data; quit it; repeat quiescence and exact three-file comparison | The complete formal DB/WAL/SHM set is byte-for-byte and metadata-for-metadata identical | Every existence flag, size, mtime, and SHA-256 matched exactly; no candidate handle ever referenced the formal data directory | Exact table below; process/LaunchServices/`lsof` checks before, during, and after | **PASS** |
+| `TOP-AC-02` physical macOS global shortcut | Calculator was independently confirmed foreground (`PID 26461`, window `计算器`) before the user action; the isolated candidate title/ID/PID were known; synthetic events were excluded as acceptable evidence | Human user physically pressed `Option+Space`; verifier then inspected the resulting native state | The isolated Quick window appears and receives focus from a third-party foreground app | The unique `PromptDock 快速搜索` window was observed at `tauri://localhost/index.html?window=quick`; the user-provided post-state capture shows `PromptDock A1 Closure PAAHk7` as the active menu-bar app, the Quick window front/center, and an insertion caret/focus ring in its search input | [Physical Option+Space post-state](evidence/skill-hub-a1/macos-closure-user-physical-option-space.png), SHA-256 `2b8c7f7e0570604449e29069a6aca2293037681873352f41c63ec9cdeff18ecd` | **PASS** |
+| `TOP-AC-03` native clipboard failure recovery | Packaged fault candidate uses real Tauri IPC but denies only main-window clipboard write; real isolated Skill row/path already exists; no DOM/API mock | Click the real `复制路径` button, inspect visible recovery, select the displayed full path, and query SQLite afterward | Clear failure message; complete path remains manually selectable; Prompt usage does not change | UI displayed `系统剪贴板写入失败。完整路径仍保留在上方，可选中后手工复制。`; `/private/tmp/promptdock-a1-native-closure.PAaHk7/library` was selected in full; prompts and copy-count sum stayed zero | [Native clipboard failure](evidence/skill-hub-a1/macos-closure-native-clipboard-failure.png), SHA-256 `a6269b27572f6c6ee4b93bd857b9cc0573e7e244ea3a4092b66a426471aa86e8` | **PASS** |
+| `TOP-AC-04` report consistency and scope | Historical report contained an earlier top-level BLOCKED decision followed by a later BLOCKED follow-up | Rewrite the report as one current decision; preserve history only as superseded context; modify no product code | A reader can identify the current macOS and cross-platform decisions without reconciling contradictory sections | Current decision is explicitly split into task/macOS PASS and cross-platform BLOCKED; A2 remains unauthorized; only report/evidence are changed | This report plus final staged diff/status checks | **PASS** |
+| `CROSS-PLATFORM-01` Windows-native acceptance | No authorized Windows 10/11 x64 runner was available | Do not extrapolate macOS/Unix results to Windows | Windows-specific evidence remains visibly missing and blocks cross-platform promotion | `UNVERIFIED_WINDOWS_RUNTIME` retained for reparse-point/permission behavior, clipboard, layouts, and `Ctrl+Alt+Space` | Current decision and A1 matrix | **BLOCKED** |
 
-### Branch, build, and isolation traceability
+## Formal database integrity evidence
 
-- Follow-up branch: `fix/skill-hub-a1-native-acceptance`, created from clean commit `5ed6dbc` (`docs: record Skill Hub A1 independent acceptance`).
-- Temporary root: `/tmp/promptdock-a1-native.Of49La`.
-- Temporary Tauri override: `/tmp/promptdock-a1-native.Of49La/tauri.acceptance.conf.json`, SHA-256 `ba45ee2177d47b40b1c0b9c1a40c984135f82fb30b29fcb4c769bfdc83cdf578`.
-- Isolated application name: `PromptDock A1 Acceptance`.
-- Isolated application identifier: `com.promptdock.a1acceptance.of49la`.
-- Packaged executable: `src-tauri/target/debug/bundle/macos/PromptDock A1 Acceptance.app/Contents/MacOS/promptdock`, SHA-256 `07bb7ffdecbe3669d53fd29dd8efb9f36b5c837d8d3e6d231573a899f242878c`.
-- Bundle file-manifest composite SHA-256: `1af9a9362159e1aea3e66a2e404ff14cc75e0dc7af4556277399816a45893f27`.
-- Isolated application-data directory: `/Users/qianduoduo/Library/Application Support/com.promptdock.a1acceptance.of49la`.
-- Isolated database: `/Users/qianduoduo/Library/Application Support/com.promptdock.a1acceptance.of49la/promptdock.sqlite3`; the directory did not exist before the first launch.
-- Selected fixture library: `/tmp/promptdock-a1-native.Of49La/library`; PromptDock persisted its canonical path as `/private/tmp/promptdock-a1-native.Of49La/library`.
-- The repository's `src-tauri/tauri.conf.json` was not edited. Temporary configuration, fixture files, helper binaries/source, SQLite files, logs, and application bundles are not committed.
+Formal database directory: `/Users/qianduoduo/Library/Application Support/com.promptdock.local`.
 
-The isolated process was observed as:
+Baseline was captured at 2026-10-24 09:37:02 +0800 after the formal application and any candidate were absent in two independent checks ten seconds apart. Final state was captured at 10:19:10 +0800 after the isolated candidate was quit and the same quiescence/handle checks passed.
+
+| File | Exists before/after | Size before/after | mtime before/after | SHA-256 before/after | Result |
+| --- | --- | --- | --- | --- | --- |
+| `promptdock.sqlite3` | `1 / 1` | `217088 / 217088` | `2026-10-24T09:25:56+0800 / same` | `94328db618686f4f864d8f6619cdc58cd272f2b6b32166afa055d2ad102e287c / same` | PASS |
+| `promptdock.sqlite3-wal` | `1 / 1` | `24752 / 24752` | `2026-10-24T09:35:41+0800 / same` | `df089fd6fe2084ac50f48735cd4333cfc53b61dad562a65465f2074a99ae145a / same` | PASS |
+| `promptdock.sqlite3-shm` | `1 / 1` | `32768 / 32768` | `2026-10-24T09:28:55+0800 / same` | `7b0940fc0c7b6263dd0a5116e1e8ed9a4c69825edabaa2fc368c964e8d3eda35 / same` | PASS |
+
+During candidate execution, `lsof` showed only `com.promptdock.a1closure.paahk7/promptdock.sqlite3{,-wal,-shm}` for the isolated process. The formal data directory had no open handle. This run therefore closes the old ambiguity caused by a concurrently running formal app.
+
+## Physical shortcut evidence and limits
+
+1. Calculator was placed in the foreground and independently read back as `Calculator`, PID 26461, window `计算器`, frame `270,396,230,408`.
+2. The human user—not CUA, AppleScript, CoreGraphics, or another injector—pressed the physical `Option+Space` keys.
+3. The verifier observed the uniquely titled native window `PromptDock 快速搜索` associated with `PromptDock A1 Closure PAAHk7` and the Quick URL `tauri://localhost/index.html?window=quick`.
+4. The committed user-provided screenshot shows the candidate as the active macOS application and the Quick search field focused.
+
+Two timed foreground monitors did not overlap the user's later keystroke and timed out. They are not counted as successful evidence. A later press while Quick was already visible produced no obvious visual transition; that observation does not negate the independently inspected open/focused post-state. No synthetic key result is used to claim physical-key success.
+
+## Native clipboard-failure evidence and hygiene
+
+The fault was induced only through a temporary Tauri capability configuration outside the repository. Clicking the real packaged UI button caused the actual plugin invocation to be rejected by Tauri, allowing the existing production frontend catch/recovery behavior to run. The full path stayed rendered as ordinary selectable text, and an independent selection action covered the exact entire value.
+
+Read-only SQLite checks after both normal copy success and native copy failure returned:
 
 ```text
-/Users/qianduoduo/Desktop/AI_app/PromptDock/src-tauri/target/debug/bundle/macos/PromptDock A1 Acceptance.app/Contents/MacOS/promptdock
+prompts=0
+sum(prompt.copy_count)=0
+sh_libraries=1
+sh_skills=1
+sh_skill_revisions=1
+sh_skill_files=2
 ```
 
-`lsof` for that process showed only the isolated bundle and `com.promptdock.a1acceptance.of49la/promptdock.sqlite3{,-wal,-shm}`. The concurrently running formal process was separately identified as `/Applications/PromptDock.app/Contents/MacOS/promptdock` with bundle identifier `com.promptdock.local`.
+A later Web Inspector command intended only to obtain additional diagnostic text landed in the inspector document as plain text instead of executing. That attempt is invalid evidence, was discarded immediately, and is not used anywhere in the decision. The candidate was quit and cleanly relaunched; the real-button failure message, full-path selection, and unchanged SQLite counts were then reproduced. The committed failure screenshot predates the discarded attempt.
 
-### Native fixture and data results
+## A1 acceptance matrix
 
-Before central-library configuration, the newly created isolated SQLite database contained six default categories, zero prompts, and zero `sh_*` rows. No demo prompt, Skill, Agent, or event was injected.
+| Item | macOS result | Current evidence basis | Windows boundary |
+| --- | --- | --- | --- |
+| `SH-A1-01` sequential 0001→0004 upgrade, preservation, no demo rows | PASS | Fresh Rust migration/fresh-database/reopen/failure-preservation tests against real temporary SQLite files | Runtime not independently run on Windows |
+| `SH-A1-02` Unicode/multi-file local scan persists | PASS | Real isolated fixture `原生验收测试技能` with `SKILL.md` and `references/说明.txt`; real Tauri IPC/Rust validation/SQLite path; one Skill, one revision, two files persisted | Runtime not independently run on Windows |
+| `SH-A1-03` unchanged rescan is idempotent | PASS | Fresh integration suite plus prior native unchanged-rescan evidence; no duplicate revision | Runtime not independently run on Windows |
+| `SH-A1-04` changed file creates a revision and retains history | PASS | Fresh real-filesystem integration test plus prior native revision/history evidence | Runtime not independently run on Windows |
+| `SH-A1-05` invalid/conflict reasons are explicit and legal entries survive | PASS | Fresh Rust/UI suites plus prior packaged native malformed/conflict observation | Runtime not independently run on Windows |
+| `SH-A1-06` removed Skill/root becomes missing while history remains | PASS | Fresh service tests plus prior packaged native remove/rescan/restart observation | Runtime not independently run on Windows |
+| `SH-A1-07` permission and limit errors are stable; no partial revision | PASS on macOS | Fresh limit/POSIX permission tests plus prior packaged native permission and oversize-file evidence | `UNVERIFIED_WINDOWS_RUNTIME` permission semantics |
+| `SH-A1-08` escape, broken/loop symlink, and invalid preview paths are rejected | PASS on macOS/Unix | Fresh symlink/race/path tests; no outside-root read in native evidence | `UNVERIFIED_WINDOWS_RUNTIME` reparse-point semantics |
+| `SH-A1-09` continuously changing content reports `CONTENT_UPDATING` | PASS | Fresh deterministic repeated-mutation test plus prior native updating/last-good preservation evidence | Runtime not independently run on Windows |
+| `SH-A1-10` scripts and remote URLs remain inert | PASS | Fresh tests/static review plus prior native marker/socket/sentinel checks | Runtime not independently run on Windows |
+| `SH-A1-11` real list/search/filter/five-tab details; unknown is not zero | PASS | Fresh frontend contract tests and prior packaged native fixture-backed UI observation; no A2 action exposed | Layout/runtime not independently run on Windows |
+| `SH-A1-12` exact path copy succeeds and native failure is recoverable | PASS | Normal packaged copy changed to `已复制`; prompt counters stayed zero; temporary-capability packaged failure showed selectable full path and exact recovery text | Native clipboard not independently run on Windows |
+| `SH-A1-13` one rail and usable 1280×760 / 1440×820 layouts | PASS on macOS | Exact AX size readback and committed Retina screenshots; fresh build/component tests | Exact native layouts not independently run on Windows |
+| `SH-A1-14` migration/scan failure never replaces old DB with empty DB | PASS | Fresh migration/service failure tests; formal DB/WAL/SHM exact closure comparison; prior last-good native recovery evidence | Runtime not independently run on Windows |
 
-The native macOS directory picker selected the temporary library. The initial hand-triggered scan produced the following real UI/SQLite state:
+## Exact-size native layout evidence
 
-```text
-valid=2, invalid=6, conflict=2, missing=0, updating=0
-```
+The prior native run used accessibility size setters and read back the exact logical window size before each Retina capture. Those artifacts remain valid for the same source candidate and are retained in this report:
 
-The two initially valid Skills were a Unicode/multi-file text fixture and an inert URL/executable-script fixture. Invalid fixtures covered malformed YAML, empty required fields, a missing `SKILL.md`, unsupported/broken/escaping symlinks, and a multi-file package containing an unsupported cycle link. The two case-insensitive duplicate names were both retained with `SKILL_NAME_CONFLICT`.
+- [macOS isolated 1280×760](evidence/skill-hub-a1/macos-isolated-1280x760.png): AX 1280×760; PNG 2560×1520; SHA-256 `ab7a79dc920f2c53a65e6e479e0f94f0f6468a4c864f4d75ad67f15cd873392d`.
+- [macOS isolated 1440×820](evidence/skill-hub-a1/macos-isolated-1440x820.png): AX 1440×820; PNG 2880×1640; SHA-256 `859afa928f2ff961d82ae932095a37b2b45fef3042ac015a31d50ce7e9193fb8`.
 
-The persisted operation records used count-only JSON summaries and generic Chinese safe details; no absolute path or file body was stored in `safe_summary` or `safe_detail`.
+Both were visually inspected for the full window, one shared rail, fixture-backed list/detail/tabs, and absence of horizontal clipping. The 2026-10-24 closure did not alter product UI code.
 
-The following real native scan transitions were observed:
+## Fresh verification commands
 
-| Scenario | Native/UI result | SQLite result |
-| --- | --- | --- |
-| unchanged hand rescan | counts remained stable | revision count stayed 4; latest job reported `changedCount=0`, `unchangedCount=4` |
-| modify `references/说明.txt` | Unicode Skill stayed valid and preview displayed all three lines as text | exactly two revisions retained with manifest hashes `937553fbe27bf4711f1b8973c48abed1af82a510a246e4ebbc0a2da597ce84f4` and `29c0cb87161f180809c199631dafac066b2ff722a36480fdbac4acc88cf6f6da`; current revision contained `SKILL.md` and `references/说明.txt` |
-| remove the inert fixture directory | UI changed to `valid=1, invalid=6, conflict=2, missing=1` | `ENTRY_MISSING`; one last-good revision and its two file rows were retained |
-| restart isolated app | prior path, counts, detail, revisions, and missing state restored directly | persisted state was read from the same isolated SQLite database |
-| root mode changed temporarily to `000` | visible `PERMISSION_DENIED 没有权限读取中央库目录` and recovery guidance | failed scan job with `{"errorCode":"PERMISSION_DENIED"}`; revision count remained 6; permissions were restored to `0700` |
-| 10,485,761-byte file | invalid count increased and scan completed | `上限Skill` stored `FILE_TOO_LARGE`, empty `current_revision_id`, zero revision/file rows |
-| file content alternated during all stability attempts | UI showed `更新中 1`; detail showed `CONTENT_UPDATING Skill 内容持续变化，请稍后重试` | exactly one last-good revision and two file rows remained; no partial/new revision was committed |
-
-After the supplemental failure-mode scans, the cleanly stopped application left the final logical SQLite state in the database plus its WAL:
-
-```text
-status: conflict=2, invalid=7, missing=1, updating=1, valid=1
-totals: revisions=6, files=10, operation_jobs=8, operation_logs=16
-prompts=0, prompt copy_count sum=0
-```
-
-The main SQLite file SHA-256 was `60e8da87ee143bc2fe2237fe862fef4dbd8394d7e26bbd203fd7d1b17795ae6b`; the retained WAL and SHM SHA-256 values were `a203782eb2e5a9f5e75092654b595f1a00935e3f5cf3b48851060986ae5687ee` and `322f21f75821d6f0e268681f678cd651f525d01a65c1e1b6af6f6a42688d0559`. Read-only SQLite queries including the WAL produced the counts above.
-
-### Native UI, clipboard, offline, and regression evidence
-
-- One shared left navigation rail was visible. `使用分析`, `Agent 与部署`, and `同步与冲突` remained visibly disabled as later-stage entries.
-- Real search returned the indexed Unicode Skill. Its file tab showed `SKILL.md` and `references/说明.txt`; the reference preview was pure text. Version view showed both real revisions and manifests.
-- Agent detail showed `尚未登记 / 能力待验证。A1 不扫描 Agent，也不执行部署。`; usage detail showed `未采集` and explicitly stated that unknown is not zero.
-- The path-copy button changed to `已复制`. An immediate private comparison after a second click reported `clipboard_exact_match=True`, expected 48 bytes, actual 48 bytes. The first comparison was invalidated because the privilege-approval dialog replaced the system clipboard; no clipboard payload was printed. Native failure injection was not performed; the fresh frontend suite continued to pass its clipboard failure/recovery coverage.
-- Prompt-library regression in the same isolated app showed total prompts 0, today's copies 0, favorites 0, pins 0/5, offline SQLite status, and exactly the six default categories. No prompt statistic changed after Skill path copy.
-- `lsof -nP -a -p <isolated-pid> -i` returned no sockets during the initial run and after restart. The fixture's executable script was indexed with `executable=1` but never run: `/tmp/promptdock-a1-native.Of49La/SCRIPT_EXECUTED_FORBIDDEN` remained absent. The remote URL remained inert data, and an outside-root sentinel remained untouched.
-- Runtime information showed `Option+Space · 已注册`. CUA key injection, AppleScript key events, and a CoreGraphics HID-level synthetic event all left Calculator foreground and did not expose Quick. This is recorded as `BLOCKED` pending a physical-key observation, not as a failed hotkey implementation.
-
-### Exact-size layout evidence
-
-An accessibility helper targeted the verified isolated PID/window, checked that `AXPosition` and `AXSize` were settable, set each logical size, and read back the exact values before capture. Retina screenshots therefore have 2× pixel dimensions.
-
-- [macOS isolated 1280×760](evidence/skill-hub-a1/macos-isolated-1280x760.png): AX readback 1280×760; PNG 2560×1520; SHA-256 `ab7a79dc920f2c53a65e6e479e0f94f0f6468a4c864f4d75ad67f15cd873392d`.
-- [macOS isolated 1440×820](evidence/skill-hub-a1/macos-isolated-1440x820.png): AX readback 1440×820; PNG 2880×1640; SHA-256 `859afa928f2ff961d82ae932095a37b2b45fef3042ac015a31d50ce7e9193fb8`.
-
-Both captures were visually inspected: the full window was visible, there was one shared rail, the central-library path and real indexed detail rendered without horizontal overflow, and no formal user data appeared.
-
-### Formal database integrity check
-
-Formal database path: `/Users/qianduoduo/Library/Application Support/com.promptdock.local/promptdock.sqlite3`.
-
-```text
-before: size=122880, mtime=2026-10-19T16:13:45+0800,
-        sha256=95ac7e17614848647eba63fc06a55436c34004cc9494c5fb31569209b930b9ce
-after:  size=122880, mtime=2026-10-19T16:33:45+0800,
-        sha256=66f85a6de1e76e7e53b0c6b083e7f861155df21988c4bb0bb5a09afeead1fe50
-```
-
-The formal app process had been running from `/Applications/PromptDock.app` since 09:13:43, before this follow-up began. At final inspection it did not hold the database open, while the isolated candidate's open-file list had contained only the isolated database. This supports process separation but does not satisfy the stronger byte-for-byte before/after requirement. The evidence item is therefore `BLOCKED`; the report does not claim that the candidate modified the formal database, nor that it remained unchanged.
-
-### Follow-up acceptance matrix
-
-| Item | Result | Evidence |
-| --- | --- | --- |
-| isolated build identifier/data directory and native directory picker | PASS | unique bundle ID, absent-before isolated data directory, native NSOpenPanel selection, canonical persisted path |
-| real scan/index, malformed/conflict/symlink states | PASS | native counts plus persisted Skill/revision/file rows |
-| unchanged rescan, changed file, retained revision history | PASS | native hand scans and read-only SQL checks |
-| missing state and restart persistence | PASS | native remove/rescan/relaunch and retained last-good revision |
-| permission denied without losing last-good data | PASS | visible native error/recovery message, failed audited job, unchanged revision total |
-| file limit without partial revision | PASS | native scan plus `FILE_TOO_LARGE`, no current revision, zero revision/file rows |
-| concurrent mutation without partial revision | PASS | visible `更新中 1`, `CONTENT_UPDATING`, one retained last-good revision |
-| scripts, URLs, path escape, and network inertness | PASS | marker absent, sentinel untouched, no process network socket, stable symlink errors |
-| real detail/files/versions/search and unknown Agent/usage semantics | PASS | directly observed in packaged UI against fixture-backed rows |
-| actual system clipboard success and prompt-stat isolation | PASS | exact private clipboard comparison; prompt/copy totals stayed zero |
-| native clipboard failure/recovery injection | NOT_TESTED | frontend component coverage passed; no safe native clipboard failure injector was available |
-| exact native 1280×760 and 1440×820 layouts | PASS | AX readback and committed screenshots with hashes |
-| prompt-library/category regression | PASS | zero-state prompt UI, six default categories, offline indicator |
-| Option+Space from a foreground third-party app | BLOCKED | registration visible; synthetic events did not trigger; physical key observation required |
-| formal user database unchanged | BLOCKED | isolated handles were correct, but formal database hash and mtime changed during the window |
-| Windows 10/11 x64 runtime | NOT_TESTED | `UNVERIFIED_WINDOWS_RUNTIME` |
-
-### Fresh verification commands
-
-All commands below were rerun on `fix/skill-hub-a1-native-acceptance` after native evidence collection; no historical result was substituted.
+Every required command below was rerun on the exact closure branch and source candidate; no historical green result was substituted.
 
 | Command | Result |
 | --- | --- |
-| `pnpm format:check` | PASS; all matched files used Prettier style |
-| `pnpm typecheck` | PASS; exit 0 |
+| `pnpm format:check` | PASS; exit 0; all matched files use Prettier formatting |
+| `pnpm typecheck` | PASS; `vue-tsc --noEmit`, exit 0 |
 | `pnpm test:run` | PASS; 22 files, 281 tests, 0 failed |
-| `pnpm build` | PASS; typecheck plus Vite production build, 2,437 modules |
+| `pnpm build` | PASS; Vite production build completed, 2,437 modules transformed |
 | `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` | PASS; exit 0 |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | PASS; 109 tests, 0 failed |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | PASS; 109 tests, 0 failed; binary/doc-test targets passed |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings` | PASS; exit 0 with warnings denied |
 | `cargo build --manifest-path src-tauri/Cargo.toml --locked --offline` | PASS; exit 0 |
-| `pnpm tauri build --debug --bundles app --config /tmp/promptdock-a1-native.Of49La/tauri.acceptance.conf.json` | PASS; isolated macOS application bundle generated, approximately 41 MiB |
-| `codesign --verify --deep --strict <isolated app>` | FAIL, known P2; debug bundle reports `code has no resources but signature indicates they must be present` |
-| `git diff --check` | PASS for follow-up changes |
+| `pnpm tauri build --debug --bundles app --config /tmp/promptdock-a1-native-closure.PAaHk7/tauri.acceptance.conf.json` | PASS; isolated `.app` generated, approximately 40.88 MiB |
+| same Tauri build with temporary no-clipboard main capability | PASS; same source/ID rebuilt for real native failure-path acceptance |
 
-The Rust run explicitly passed the real-filesystem tests for fresh/migrated databases, stable and changed rescans, missing retention, permissions, distinct size/file-count limits, preview limits, repeated mutation, symlink escape/broken/loop/in-root cases, post-index symlink swaps, executable scripts and remote URLs as inert data, prompt/Skill isolation, safe audited operations, and root/file/intermediate replacement races.
+The Rust run covered real-filesystem database migration/reopen, stable and changed rescans, missing retention, permissions and all configured limits, repeated mutation, path/symlink/race defenses, inert scripts/URLs, prompt/Skill isolation, and failure-preserving transactions. Final documentation checks and `git diff --check` are recorded in the repository commit containing this report.
 
-### Remaining defects and minimum independent rerun
+## Gate results
+
+| Gate | Result | Evidence |
+| --- | --- | --- |
+| G0 Baseline | PASS | Exact branch/commit recorded; clean start; formal app quiescence and three-file baseline captured |
+| G1 Scope | PASS | Only report/evidence changed; no A2, network, source, migration, lockfile, or user-data mutation |
+| G2 Contract | PASS on macOS | SH-A1-01–14 matrix complete; all three closure ACs pass |
+| G3 Architecture and safety | PASS | Unique bundle/data ID; shared production architecture unchanged; real SQLite/IPC; no formal DB handle; no DOM/API mock counted |
+| G4 Tests and build | PASS | All required frontend/Rust format, type, test, lint, offline build, and Tauri package commands pass |
+| G5 Regression/runtime/DB | PASS on macOS | Native UI/clipboard/shortcut plus exact formal DB/WAL/SHM comparison; prompt counters remain unchanged |
+| G6 Evidence/persistence | PASS for this task | Full matrix, hashes, counterexamples, evidence images, and single decision are persisted |
+| Cross-platform release gate | BLOCKED | Windows-native acceptance is missing |
+
+## Counterexamples explicitly checked
+
+- Formal app/helper still running or auto-restarting: rejected by two quiescence checks and final checks.
+- Candidate accidentally using `com.promptdock.local` or the formal DB: rejected by bundle-ID, process-path, app-data, LaunchServices, and `lsof` evidence.
+- WAL/SHM silently ignored: rejected; all three formal files were compared for existence, size, mtime, and SHA-256.
+- A synthetic keyboard event presented as physical evidence: rejected; only the user's physical action plus independently inspected post-state is accepted.
+- Component/unit failure mock or a manually edited DOM presented as native clipboard failure: rejected; the accepted path is the real packaged button and Tauri permission denial.
+- Failure injection corrupting or changing Prompt statistics: rejected by read-only SQLite counts after failure.
+- Later product commits accidentally included: rejected by exact ancestry/base selection from `473f078`; `30e8003` and `85668ee` are excluded.
+- macOS/Unix behavior extrapolated to Windows: rejected; the Windows boundary remains explicit and blocking.
+
+## Data and safety boundaries
+
+- The production facts remain in `app_data_dir/promptdock.sqlite3`; Skill bodies/files remain in the explicitly selected local central library.
+- The closure fixture path was `/private/tmp/promptdock-a1-native-closure.PAaHk7/library` and contained one real Unicode multi-file Skill.
+- No user database was opened by the isolated candidate. The formal DB/WAL/SHM bytes and metadata were unchanged.
+- No network API, telemetry, updater, cloud database, model call, automatic paste, Agent scan, Link/Sync, import, deployment, or A2–E path was added or exercised.
+- The isolated candidate was stopped at the end; final checks found no formal or isolated process, LaunchServices entry, or DB handle.
+- The screenshots contain only acceptance evidence intentionally captured/provided for this task. Clipboard contents were compared without printing payloads.
+
+## Defects, residual risk, and next gate
 
 - P0: none found.
-- P1 product defect: none found.
-- P1 evidence blockers: physical `Option+Space` observation is missing; formal database before/after bytes were not stable because the already-running formal app was not quiescent.
-- P2: strict verification of the debug macOS bundle's signature fails; native clipboard failure injection was not performed; Windows runtime is unverified.
+- P1 product defect on macOS: none found.
+- P1 cross-platform evidence blocker: Windows 10/11 x64 native acceptance is absent, so the overall Phase 0+A1 gate remains **BLOCKED**.
+- P2 evidence-harness limitation: in the 2026-10-24 automation session, the native directory picker opened and navigated to the fixture but its `Open` control remained disabled under automation. This is not classified as a product failure; the prior independent run already contains successful native picker evidence for the same source candidate, and the closure setup used real Tauri IPC/Rust validation/SQLite rather than a UI-state edit.
+- P2 packaging note: the debug bundle is an acceptance artifact, not a signed/notarized distributable. The historical strict `codesign` failure remains non-blocking and is not upgraded to fresh evidence here.
 
-Minimum independent rerun:
+Minimum next authorized task: run a separate Windows 10/11 x64 acceptance against the same frozen Phase 0+A1 candidate, covering native directory/reparse semantics, actual clipboard success/failure recovery, 1280×760 and 1440×820 layouts, database preservation, and physical `Ctrl+Alt+Space`. Until that independent task passes, preserve `UNVERIFIED_WINDOWS_RUNTIME`, keep the cross-platform gate **BLOCKED**, and do not begin A2.
 
-1. have the user or independent verifier fully quit the formal `com.promptdock.local` app, then record the formal database file plus any WAL/SHM hashes and mtimes;
-2. launch only the isolated `com.promptdock.a1acceptance.of49la` bundle and verify its path/data directory;
-3. with Calculator or a browser foreground, physically press `Option+Space` and verify that the isolated Quick window appears and receives focus;
-4. quit the isolated app, re-hash the formal database/WAL/SHM set, and require exact equality;
-5. preserve Windows as `UNVERIFIED_WINDOWS_RUNTIME` unless a Windows 10/11 x64 runner is separately authorized and available.
+## Superseded historical status
 
-Until those steps close the two blockers, the recommendation is **BLOCKED** and A2 remains unauthorized.
+The 2026-10-19 report at commit `473f078` first recorded a broad Phase 0+A1 **BLOCKED** decision and then an isolated macOS follow-up that remained **BLOCKED** because:
+
+1. no human physical `Option+Space` observation had been captured;
+2. the formal app was still running, so its database changed during the window and exact before/after integrity could not be proven; and
+3. native clipboard failure recovery had not been exercised through packaged Tauri IPC.
+
+Those three macOS blockers are closed by the 2026-10-24 evidence above. The old BLOCKED conclusion is therefore superseded for macOS only. Its Windows boundary remains current, which is why the cross-platform Phase 0+A1 decision is still **BLOCKED**.
