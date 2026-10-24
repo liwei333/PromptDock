@@ -333,7 +333,7 @@ async fn fresh_database_has_only_six_default_categories_and_no_import_facts() {
 }
 
 #[tokio::test]
-async fn import_operation_creation_is_idempotent_and_binding_is_immutable() {
+async fn import_operation_creation_is_idempotent_by_key_and_binding_is_immutable() {
     let directory = tempdir().expect("temporary directory");
     let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
         .await
@@ -354,10 +354,12 @@ async fn import_operation_creation_is_idempotent_and_binding_is_immutable() {
     assert_eq!(created.operation.state, ImportOperationState::Prepared);
     assert_eq!(created.operation.binding, request.binding);
 
+    let mut retry_request = request.clone();
+    retry_request.id = "10000000-0000-4000-8000-000000000114".to_string();
     let retried = repository
-        .create_import_operation(request.clone())
+        .create_import_operation(retry_request)
         .await
-        .expect("idempotent retry");
+        .expect("idempotent retry with a new operation id");
     assert!(!retried.created);
     assert_eq!(retried.operation.id, created.operation.id);
     assert_eq!(
@@ -404,6 +406,28 @@ async fn import_operation_creation_is_idempotent_and_binding_is_immutable() {
             .code(),
         "IMPORT_OPERATION_CONFLICT"
     );
+
+    let mut occupied_id = request.clone();
+    occupied_id.idempotency_key = "different-key-for-occupied-id".to_string();
+    assert_eq!(
+        repository
+            .create_import_operation(occupied_id)
+            .await
+            .expect_err("operation id belongs to a different idempotency key")
+            .code(),
+        "IMPORT_OPERATION_CONFLICT"
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("facts unchanged after conflicts");
+    assert_eq!(fact_counts, (1, 1));
+    println!(
+        "sqlite_evidence sequential_operation_id={} operations={} prepared_events={}",
+        created.operation.id, fact_counts.0, fact_counts.1
+    );
     assert!(
         sqlx::query("UPDATE sh_import_operations SET plan_hash = ? WHERE id = ?")
             .bind(HASH_B)
@@ -423,6 +447,106 @@ async fn import_operation_creation_is_idempotent_and_binding_is_immutable() {
             .plan_hash,
         HASH_A
     );
+}
+
+#[tokio::test]
+async fn operation_id_and_idempotency_key_cannot_point_to_different_existing_operations() {
+    let directory = tempdir().expect("temporary directory");
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    insert_library(database.pool()).await;
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let first_request = new_operation(
+        "10000000-0000-4000-8000-000000000118",
+        "split-identity-first-key",
+    );
+    let occupied_id_request = new_operation(
+        "10000000-0000-4000-8000-000000000119",
+        "split-identity-second-key",
+    );
+    repository
+        .create_import_operation(first_request.clone())
+        .await
+        .expect("create first operation");
+    repository
+        .create_import_operation(occupied_id_request.clone())
+        .await
+        .expect("create occupied id operation");
+
+    let split_identity_request = NewImportOperation {
+        id: occupied_id_request.id,
+        idempotency_key: first_request.idempotency_key,
+        binding: first_request.binding,
+        recovery_metadata: first_request.recovery_metadata,
+    };
+    assert_eq!(
+        repository
+            .create_import_operation(split_identity_request)
+            .await
+            .expect_err("id and idempotency key resolve to different operations")
+            .code(),
+        "IMPORT_OPERATION_CONFLICT"
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("split identity conflict leaves facts unchanged");
+    assert_eq!(fact_counts, (2, 2));
+}
+
+#[tokio::test]
+async fn idempotent_retry_after_progress_returns_current_operation_without_resetting_it() {
+    let directory = tempdir().expect("temporary directory");
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    insert_library(database.pool()).await;
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let first_request = new_operation(
+        "10000000-0000-4000-8000-000000000115",
+        "retry-after-progress",
+    );
+    let created = repository
+        .create_import_operation(first_request.clone())
+        .await
+        .expect("create operation");
+    let progressed = repository
+        .transition_import_operation(
+            &created.operation.id,
+            transition(
+                ImportOperationState::Prepared,
+                ImportOperationState::BackedUp,
+                "backup-complete",
+            ),
+        )
+        .await
+        .expect("advance operation");
+
+    let mut retry_request = first_request;
+    retry_request.id = "10000000-0000-4000-8000-000000000116".to_string();
+    retry_request.recovery_metadata = json!({"journalVersion": 1, "incoming": "ignored"});
+    let retried = repository
+        .create_import_operation(retry_request)
+        .await
+        .expect("retry returns current operation");
+
+    assert!(!retried.created);
+    assert_eq!(retried.operation.id, created.operation.id);
+    assert_eq!(retried.operation.state, ImportOperationState::BackedUp);
+    assert_eq!(
+        retried.operation.recovery_metadata,
+        progressed.recovery_metadata
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("single progressed operation and two events");
+    assert_eq!(fact_counts, (1, 2));
 }
 
 #[tokio::test]
@@ -1025,34 +1149,31 @@ async fn concurrent_idempotent_creation_across_two_connections_has_one_fact() {
         .expect("second connection");
     let first = SkillHubRepository::new(database.pool().clone());
     let second = SkillHubRepository::new(second_pool.clone());
-    let request = new_operation(
+    let left_request = new_operation(
         "10000000-0000-4000-8000-000000000109",
         "concurrent-idempotency",
     );
+    let mut right_request = left_request.clone();
+    right_request.id = "10000000-0000-4000-8000-000000000117".to_string();
 
     let (left, right) = tokio::join!(
-        first.create_import_operation(request.clone()),
-        second.create_import_operation(request.clone())
+        first.create_import_operation(left_request),
+        second.create_import_operation(right_request)
     );
     let left = left.expect("first concurrent result");
     let right = right.expect("second concurrent result");
     assert_ne!(left.created, right.created);
     assert_eq!(left.operation.id, right.operation.id);
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_import_operations WHERE idempotency_key = 'concurrent-idempotency'")
-            .fetch_one(database.pool())
-            .await
-            .expect("single operation fact"),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ?"
-        )
-        .bind(&left.operation.id)
-        .fetch_one(database.pool())
-        .await
-        .expect("single prepared event"),
-        1
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations WHERE idempotency_key = 'concurrent-idempotency'), (SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ? AND sequence = 0)",
+    )
+    .bind(&left.operation.id)
+    .fetch_one(database.pool())
+    .await
+    .expect("single concurrent operation and prepared event");
+    assert_eq!(fact_counts, (1, 1));
+    println!(
+        "sqlite_evidence concurrent_operation_id={} operations={} prepared_events={}",
+        left.operation.id, fact_counts.0, fact_counts.1
     );
 }

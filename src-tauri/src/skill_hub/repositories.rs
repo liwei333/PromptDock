@@ -76,10 +76,24 @@ impl SkillHubRepository {
                 ));
             };
             let existing = map_import_operation(&existing_row)?;
-            if existing.id != request.id || existing.binding != request.binding {
+            if existing.binding != request.binding {
                 return Err(AppError::skill_hub(
                     "IMPORT_OPERATION_CONFLICT",
                     "幂等键已绑定到不同的导入计划",
+                ));
+            }
+            if existing.id != request.id
+                && sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM sh_import_operations WHERE id = ? LIMIT 1",
+                )
+                .bind(&request.id)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .is_some()
+            {
+                return Err(AppError::skill_hub(
+                    "IMPORT_OPERATION_CONFLICT",
+                    "导入操作 ID 已被其他幂等请求占用",
                 ));
             }
             transaction.commit().await?;
