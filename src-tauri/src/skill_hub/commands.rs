@@ -9,7 +9,6 @@ use super::{
         ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery,
         SkillScanReport, SkillSummary,
     },
-    import_plans::ImportPlanBinding,
     services::SkillHubService,
 };
 
@@ -129,21 +128,13 @@ pub async fn skill_hub_preview_local_import(
     path: String,
 ) -> CommandResult<ImportPreviewPlanResult> {
     let plan = service(&state).preview_local_import(path).await?;
-    let binding = ImportPlanBinding {
-        source_identity: plan.source.identity.clone(),
-        source_manifest_hash: plan.source.manifest_hash.clone(),
-        library_id: plan.library_id.clone(),
-        library_identity: plan.library_identity.clone(),
-        baseline_hash: plan.baseline_hash.clone(),
-        plan_hash: plan.plan_hash.clone(),
-    };
     let mut store = state.import_preview_plans.lock().map_err(|_| {
         crate::domain::errors::AppError::skill_hub(
             "PLAN_EXPIRED",
             "导入预览计划缓存不可用，请重新预览",
         )
     })?;
-    let issued = store.insert(binding);
+    let issued = store.insert(plan.clone());
     let remaining = issued
         .expires_at
         .saturating_duration_since(std::time::Instant::now());

@@ -188,7 +188,7 @@ pub enum ImportClassification {
     AlreadyManaged,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSourceSummary {
     pub display_path: String,
@@ -204,7 +204,7 @@ pub struct ImportSourceSummary {
     pub metadata: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportTargetSummary {
     pub proposed_folder: String,
@@ -213,7 +213,7 @@ pub struct ImportTargetSummary {
     pub existing_manifest_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportOwnership {
     pub source: String,
@@ -237,7 +237,7 @@ pub struct ImportDiffEntry {
     pub target_previewable: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportDiff {
     pub added: Vec<ImportDiffEntry>,
@@ -245,7 +245,7 @@ pub struct ImportDiff {
     pub removed: Vec<ImportDiffEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreviewPlanCore {
     pub plan_hash: String,

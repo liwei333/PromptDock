@@ -1,7 +1,7 @@
 use std::{
     fs,
     sync::{
-        Arc,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -19,8 +19,12 @@ use crate::{
     services::backup_service::{ImportMode, commit_import, export_document},
     skill_hub::{
         commands::skill_hub_change_event,
-        domain::{ImportClassification, LibraryStatus, SkillListQuery, SkillStatus},
-        import_plans::{ImportPlanBinding, ImportPlanStore},
+        domain::{
+            ImportClassification, ImportDiff, ImportDiffEntry, ImportOwnership,
+            ImportPreviewPlanCore, ImportSourceSummary, ImportTargetSummary, LibraryStatus,
+            SkillFile, SkillListQuery, SkillStatus,
+        },
+        import_plans::ImportPlanStore,
         repositories::SkillHubRepository,
         services::{FsRacePoint, ScanConfig, SkillHubService},
     },
@@ -70,6 +74,87 @@ fn write_skill(root: &std::path::Path, folder: &str, frontmatter: &str, body: &s
         format!("---\n{frontmatter}\n---\n{body}"),
     )
     .expect("write SKILL.md");
+}
+
+fn import_plan_for_test(suffix: &str) -> ImportPreviewPlanCore {
+    ImportPreviewPlanCore {
+        plan_hash: format!("plan-hash-{suffix}"),
+        source: ImportSourceSummary {
+            display_path: format!("/display/source/{suffix}/Skill {suffix}"),
+            canonical_path: format!("/canonical/source/{suffix}/skill-{suffix}"),
+            identity: format!("source-identity-{suffix}"),
+            folder: format!("skill-{suffix}"),
+            name: Some(format!("Skill {suffix}")),
+            description: Some(format!("Description {suffix}")),
+            manifest_hash: format!("manifest-hash-{suffix}"),
+            file_count: 2,
+            total_bytes: 33,
+            files: vec![
+                SkillFile {
+                    relative_path: "SKILL.md".to_string(),
+                    sha256: format!("skill-md-hash-{suffix}"),
+                    size_bytes: 21,
+                    executable: false,
+                    kind: "markdown".to_string(),
+                    previewable: true,
+                },
+                SkillFile {
+                    relative_path: "scripts/run.sh".to_string(),
+                    sha256: format!("script-hash-{suffix}"),
+                    size_bytes: 12,
+                    executable: true,
+                    kind: "script".to_string(),
+                    previewable: true,
+                },
+            ],
+            metadata: serde_json::json!({"category": "workflow", "suffix": suffix}),
+        },
+        classification: ImportClassification::NameConflict,
+        target: ImportTargetSummary {
+            proposed_folder: format!("target-{suffix}"),
+            existing_skill_id: Some(format!("existing-skill-{suffix}")),
+            existing_folder: Some(format!("existing-folder-{suffix}")),
+            existing_manifest_hash: Some(format!("existing-manifest-{suffix}")),
+        },
+        ownership: ImportOwnership {
+            source: "external".to_string(),
+            target: "managed".to_string(),
+            reason: format!("ownership-reason-{suffix}"),
+        },
+        diff: ImportDiff {
+            added: vec![ImportDiffEntry {
+                relative_path: "scripts/run.sh".to_string(),
+                source_sha256: Some(format!("script-hash-{suffix}")),
+                target_sha256: None,
+                source_size_bytes: Some(12),
+                target_size_bytes: None,
+                source_executable: Some(true),
+                target_executable: None,
+                source_kind: Some("script".to_string()),
+                target_kind: None,
+                source_previewable: Some(true),
+                target_previewable: None,
+            }],
+            modified: vec![ImportDiffEntry {
+                relative_path: "SKILL.md".to_string(),
+                source_sha256: Some(format!("skill-md-hash-{suffix}")),
+                target_sha256: Some(format!("old-skill-md-hash-{suffix}")),
+                source_size_bytes: Some(21),
+                target_size_bytes: Some(19),
+                source_executable: Some(false),
+                target_executable: Some(false),
+                source_kind: Some("markdown".to_string()),
+                target_kind: Some("markdown".to_string()),
+                source_previewable: Some(true),
+                target_previewable: Some(true),
+            }],
+            removed: Vec::new(),
+        },
+        warnings: vec![format!("warning-{suffix}")],
+        library_id: format!("library-{suffix}"),
+        library_identity: format!("library-identity-{suffix}"),
+        baseline_hash: format!("baseline-hash-{suffix}"),
+    }
 }
 
 fn manifest_for_test(root: &std::path::Path) -> Vec<(String, String, u64)> {
@@ -885,43 +970,180 @@ async fn local_import_preview_rejects_links_and_treats_scripts_and_urls_as_inert
 }
 
 #[test]
-fn import_preview_tokens_are_opaque_bounded_expiring_and_cancellable() {
+fn import_preview_plan_round_trips_every_authoritative_field_and_lifecycle() {
     let ttl = std::time::Duration::from_secs(300);
     let now = std::time::Instant::now();
-    let mut store = ImportPlanStore::new(ttl, 2);
-    let binding = |suffix: &str| ImportPlanBinding {
-        source_identity: format!("source-{suffix}"),
-        source_manifest_hash: format!("manifest-{suffix}"),
-        library_id: "library".to_string(),
-        library_identity: "library-identity".to_string(),
-        baseline_hash: format!("baseline-{suffix}"),
-        plan_hash: format!("plan-{suffix}"),
-    };
+    let plan = import_plan_for_test("round-trip");
+    let mut store = ImportPlanStore::new(ttl, 32);
 
-    let first = store.insert_at(binding("one"), now);
-    let second = store.insert_at(binding("two"), now + std::time::Duration::from_secs(1));
-    let third_binding = binding("three");
-    let third = store.insert_at(
-        third_binding.clone(),
-        now + std::time::Duration::from_secs(2),
+    let issued = store.insert_at(plan.clone(), now);
+    let consumed = store
+        .take_at(&issued.token, now)
+        .expect("valid token returns its authoritative plan");
+
+    assert_eq!(consumed.plan, plan);
+    assert_eq!(consumed.created_at, now);
+    assert_eq!(consumed.expires_at, now + ttl);
+    assert_eq!(issued.expires_at, consumed.expires_at);
+}
+
+#[test]
+fn import_preview_store_is_not_changed_by_mutating_a_caller_copy() {
+    let now = std::time::Instant::now();
+    let plan = import_plan_for_test("immutable");
+    let expected = plan.clone();
+    let mut caller_response = plan.clone();
+    let mut store = ImportPlanStore::default();
+
+    let issued = store.insert_at(plan, now);
+    caller_response.source.canonical_path = "/tampered/path".to_string();
+    caller_response.source.files.clear();
+    caller_response.classification = ImportClassification::New;
+    caller_response.target.proposed_folder = "tampered-target".to_string();
+    caller_response.plan_hash = "tampered-plan-hash".to_string();
+
+    let consumed = store
+        .take_at(&issued.token, now)
+        .expect("stored plan remains available");
+    assert_eq!(consumed.plan, expected);
+    assert_ne!(consumed.plan, caller_response);
+}
+
+#[test]
+fn import_preview_take_is_atomic_for_two_concurrent_consumers() {
+    let now = std::time::Instant::now();
+    let mut initial_store = ImportPlanStore::default();
+    let issued = initial_store.insert_at(import_plan_for_test("concurrent"), now);
+    let token = issued.token;
+    let store = Arc::new(Mutex::new(initial_store));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut workers = Vec::new();
+
+    for _ in 0..2 {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let token = token.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            store
+                .lock()
+                .expect("store lock")
+                .take_at(&token, now)
+                .is_some()
+        }));
+    }
+
+    barrier.wait();
+    let success_count = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("consumer thread"))
+        .filter(|success| *success)
+        .count();
+
+    assert_eq!(success_count, 1);
+}
+
+#[test]
+fn import_preview_tokens_are_single_use_and_cancellation_is_single_use() {
+    let now = std::time::Instant::now();
+    let mut store = ImportPlanStore::default();
+    let consumed = store.insert_at(import_plan_for_test("consumed"), now);
+    let cancelled = store.insert_at(import_plan_for_test("cancelled"), now);
+
+    assert!(store.take_at(&consumed.token, now).is_some());
+    assert!(store.take_at(&consumed.token, now).is_none());
+    assert!(!store.cancel_at(&consumed.token, now));
+
+    assert!(store.cancel_at(&cancelled.token, now));
+    assert!(!store.cancel_at(&cancelled.token, now));
+    assert!(store.take_at(&cancelled.token, now).is_none());
+}
+
+#[test]
+fn import_preview_tokens_enforce_ttl_boundary_and_prune_before_capacity() {
+    let ttl = std::time::Duration::from_secs(5);
+    let now = std::time::Instant::now();
+    let just_before_expiry = now + ttl - std::time::Duration::from_nanos(1);
+    let mut boundary_store = ImportPlanStore::new(ttl, 2);
+    let before = boundary_store.insert_at(import_plan_for_test("before-expiry"), now);
+    assert!(
+        boundary_store
+            .take_at(&before.token, just_before_expiry)
+            .is_some()
     );
 
-    assert_ne!(first.token, second.token);
-    assert_ne!(second.token, third.token);
-    assert_eq!(first.token.split('-').count(), 5);
-    assert_eq!(store.len(), 2);
-    assert!(!store.contains_at(&first.token, now + std::time::Duration::from_secs(2)));
-    assert_eq!(
-        store.get_at(&third.token, now + std::time::Duration::from_secs(2)),
-        Some(third_binding)
+    let at_boundary = boundary_store.insert_at(import_plan_for_test("at-boundary"), now);
+    assert!(
+        boundary_store
+            .take_at(&at_boundary.token, now + ttl)
+            .is_none()
     );
-    let mut restarted = ImportPlanStore::new(ttl, 2);
-    assert!(!restarted.contains_at(&third.token, now));
-    assert!(store.cancel(&second.token));
-    assert!(!store.cancel(&second.token));
-    assert!(!store.contains_at(&third.token, now + std::time::Duration::from_secs(2) + ttl,));
-    assert_eq!(store.len(), 0);
+    let expired_cancel = boundary_store.insert_at(import_plan_for_test("expired-cancel"), now);
+    assert!(!boundary_store.cancel_at(&expired_cancel.token, now + ttl));
+    assert!(boundary_store.is_empty());
+
+    let mut capacity_store = ImportPlanStore::new(ttl, 2);
+    let expired = capacity_store.insert_at(import_plan_for_test("expired"), now);
+    let live = capacity_store.insert_at(
+        import_plan_for_test("live"),
+        now + std::time::Duration::from_secs(4),
+    );
+    let newest = capacity_store.insert_at(
+        import_plan_for_test("newest"),
+        now + std::time::Duration::from_secs(6),
+    );
+
+    assert_eq!(capacity_store.len(), 2);
+    assert!(!capacity_store.contains_at(&expired.token, now + std::time::Duration::from_secs(6)));
+    assert!(capacity_store.contains_at(&live.token, now + std::time::Duration::from_secs(6)));
+    assert!(capacity_store.contains_at(&newest.token, now + std::time::Duration::from_secs(6)));
+}
+
+#[test]
+fn import_preview_store_keeps_the_latest_32_complete_plans_and_loses_them_on_restart() {
+    let now = std::time::Instant::now();
+    let mut store = ImportPlanStore::default();
+    let mut issued = Vec::new();
+
+    assert_eq!(store.ttl(), std::time::Duration::from_secs(5 * 60));
+    for index in 0..33 {
+        let at = now + std::time::Duration::from_secs(index);
+        let plan = import_plan_for_test(&format!("capacity-{index}"));
+        issued.push((store.insert_at(plan.clone(), at), plan));
+    }
+
+    let consume_at = now + std::time::Duration::from_secs(33);
+    assert_eq!(store.len(), 32);
+    assert!(!store.contains_at(&issued[0].0.token, consume_at));
+    for (token, expected) in issued.iter().skip(1) {
+        let consumed = store
+            .take_at(&token.token, consume_at)
+            .expect("latest 32 plans remain available");
+        assert_eq!(&consumed.plan, expected);
+    }
     assert!(store.is_empty());
+
+    let mut original = ImportPlanStore::default();
+    let old = original.insert_at(import_plan_for_test("restart"), now);
+    let mut restarted = ImportPlanStore::default();
+    assert!(restarted.take_at(&old.token, now).is_none());
+}
+
+#[test]
+fn import_preview_tokens_are_opaque_uuid_values() {
+    let now = std::time::Instant::now();
+    let plan = import_plan_for_test("SuperSecretSkill");
+    let source_path = plan.source.canonical_path.clone();
+    let skill_name = plan.source.name.clone().expect("fixture name");
+    let plan_hash = plan.plan_hash.clone();
+    let mut store = ImportPlanStore::default();
+
+    let issued = store.insert_at(plan, now);
+
+    uuid::Uuid::parse_str(&issued.token).expect("token is a valid UUID");
+    assert!(!issued.token.contains(&source_path));
+    assert!(!issued.token.contains(&skill_name));
+    assert!(!issued.token.contains(&plan_hash));
 }
 
 #[tokio::test]

@@ -5,15 +5,7 @@ use std::{
 
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportPlanBinding {
-    pub source_identity: String,
-    pub source_manifest_hash: String,
-    pub library_id: String,
-    pub library_identity: String,
-    pub baseline_hash: String,
-    pub plan_hash: String,
-}
+use super::domain::ImportPreviewPlanCore;
 
 #[derive(Debug, Clone)]
 pub struct IssuedImportPlanToken {
@@ -22,17 +14,17 @@ pub struct IssuedImportPlanToken {
 }
 
 #[derive(Debug, Clone)]
-struct StoredImportPlan {
-    binding: ImportPlanBinding,
-    created_at: Instant,
-    expires_at: Instant,
+pub struct AuthoritativeImportPlan {
+    pub plan: ImportPreviewPlanCore,
+    pub created_at: Instant,
+    pub expires_at: Instant,
 }
 
 #[derive(Debug)]
 pub struct ImportPlanStore {
     ttl: Duration,
     max_entries: usize,
-    plans: HashMap<String, StoredImportPlan>,
+    plans: HashMap<String, AuthoritativeImportPlan>,
 }
 
 impl ImportPlanStore {
@@ -44,7 +36,11 @@ impl ImportPlanStore {
         }
     }
 
-    pub fn insert_at(&mut self, binding: ImportPlanBinding, now: Instant) -> IssuedImportPlanToken {
+    pub fn insert_at(
+        &mut self,
+        plan: ImportPreviewPlanCore,
+        now: Instant,
+    ) -> IssuedImportPlanToken {
         self.prune_at(now);
         while self.plans.len() >= self.max_entries {
             let Some(oldest) = self
@@ -66,8 +62,8 @@ impl ImportPlanStore {
         let expires_at = now + self.ttl;
         self.plans.insert(
             token.clone(),
-            StoredImportPlan {
-                binding,
+            AuthoritativeImportPlan {
+                plan,
                 created_at: now,
                 expires_at,
             },
@@ -75,21 +71,31 @@ impl ImportPlanStore {
         IssuedImportPlanToken { token, expires_at }
     }
 
-    pub fn insert(&mut self, binding: ImportPlanBinding) -> IssuedImportPlanToken {
-        self.insert_at(binding, Instant::now())
+    pub fn insert(&mut self, plan: ImportPreviewPlanCore) -> IssuedImportPlanToken {
+        self.insert_at(plan, Instant::now())
     }
 
-    pub fn get_at(&mut self, token: &str, now: Instant) -> Option<ImportPlanBinding> {
+    pub fn take_at(&mut self, token: &str, now: Instant) -> Option<AuthoritativeImportPlan> {
         self.prune_at(now);
-        self.plans.get(token).map(|plan| plan.binding.clone())
+        self.plans.remove(token)
+    }
+
+    pub fn take(&mut self, token: &str) -> Option<AuthoritativeImportPlan> {
+        self.take_at(token, Instant::now())
     }
 
     pub fn contains_at(&mut self, token: &str, now: Instant) -> bool {
-        self.get_at(token, now).is_some()
+        self.prune_at(now);
+        self.plans.contains_key(token)
+    }
+
+    pub fn cancel_at(&mut self, token: &str, now: Instant) -> bool {
+        self.prune_at(now);
+        self.plans.remove(token).is_some()
     }
 
     pub fn cancel(&mut self, token: &str) -> bool {
-        self.plans.remove(token).is_some()
+        self.cancel_at(token, Instant::now())
     }
 
     pub fn len(&self) -> usize {
