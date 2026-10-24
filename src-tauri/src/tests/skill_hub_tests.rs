@@ -117,6 +117,8 @@ async fn sqlite_fact_counts(pool: &sqlx::SqlitePool) -> Vec<(String, i64)> {
         "sh_skill_files",
         "sh_operation_jobs",
         "sh_operation_logs",
+        "sh_import_operations",
+        "sh_import_operation_events",
     ] {
         let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(pool)
@@ -936,6 +938,8 @@ async fn fresh_database_has_skill_hub_schema_without_demo_rows() {
         "sh_skill_files",
         "sh_operation_jobs",
         "sh_operation_logs",
+        "sh_import_operations",
+        "sh_import_operation_events",
     ] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(database.pool())
@@ -988,7 +992,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
     );
     pool.close().await;
 
-    let database = Database::connect_path(&path).await.expect("migrate to v4");
+    let database = Database::connect_path(&path).await.expect("migrate to v5");
     let prompt: (i64, Option<i64>) =
         sqlx::query_as("SELECT copy_count, pin_order FROM prompts WHERE id = 'prompt-v3'")
             .fetch_one(database.pool())
@@ -1018,19 +1022,19 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
         .expect("daily stats"),
         4
     );
-    let v4_migrations: Vec<(i64, Vec<u8>)> =
+    let v5_migrations: Vec<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
             .fetch_all(database.pool())
             .await
-            .expect("v4 migration history and checksums");
+            .expect("v5 migration history and checksums");
     assert_eq!(
-        v4_migrations
+        v5_migrations
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4]
+        vec![1, 2, 3, 4, 5]
     );
-    assert_eq!(&v4_migrations[..3], v3_migrations.as_slice());
+    assert_eq!(&v5_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_skills")
             .fetch_one(database.pool())
@@ -1048,7 +1052,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        4
+        5
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
@@ -1064,6 +1068,8 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
         "sh_skill_files",
         "sh_operation_jobs",
         "sh_operation_logs",
+        "sh_import_operations",
+        "sh_import_operation_events",
     ] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(reopened.pool())

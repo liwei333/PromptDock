@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::domain::errors::AppError;
 
 use super::domain::{
-    CandidateScan, ImportBaseline, ImportBaselineSkill, LibraryStatus, SkillDetail, SkillFile,
+    CandidateScan, ImportBaseline, ImportBaselineSkill, ImportOperation, ImportOperationBinding,
+    ImportOperationCreateOutcome, ImportOperationEvent, ImportOperationKind, ImportOperationState,
+    ImportOperationTransition, LibraryStatus, NewImportOperation, SkillDetail, SkillFile,
     SkillLibrary, SkillListQuery, SkillRevision, SkillScanReport, SkillStatus, SkillSummary,
 };
 
@@ -24,6 +26,222 @@ impl SkillHubRepository {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub async fn create_import_operation(
+        &self,
+        request: NewImportOperation,
+    ) -> Result<ImportOperationCreateOutcome, AppError> {
+        request.validate()?;
+        let now = Utc::now().timestamp_millis();
+        let source_manifest_json = serde_json::to_string(&request.binding.source_manifest)?;
+        let baseline_manifest_json = serde_json::to_string(&request.binding.baseline_manifest)?;
+        let recovery_metadata_json = serde_json::to_string(&request.recovery_metadata)?;
+        let mut transaction = self.pool.begin().await?;
+        let insert = sqlx::query(
+            "INSERT INTO sh_import_operations (id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, created_at, updated_at) VALUES (?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(&request.id)
+        .bind(&request.idempotency_key)
+        .bind(&request.binding.plan_hash)
+        .bind(&request.binding.source_identity)
+        .bind(&request.binding.source_manifest_hash)
+        .bind(source_manifest_json)
+        .bind(&request.binding.library_id)
+        .bind(&request.binding.library_identity)
+        .bind(&request.binding.baseline_identity)
+        .bind(&request.binding.baseline_hash)
+        .bind(baseline_manifest_json)
+        .bind(recovery_metadata_json)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            AppError::skill_hub(
+                "IMPORT_OPERATION_INVALID",
+                "导入操作绑定无法持久化，请检查中央库与绑定约束",
+            )
+        })?;
+
+        if insert.rows_affected() == 0 {
+            let existing_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY)
+                .bind(&request.idempotency_key)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            let Some(existing_row) = existing_row else {
+                return Err(AppError::skill_hub(
+                    "IMPORT_OPERATION_CONFLICT",
+                    "导入操作 ID 已被其他幂等请求占用",
+                ));
+            };
+            let existing = map_import_operation(&existing_row)?;
+            if existing.id != request.id || existing.binding != request.binding {
+                return Err(AppError::skill_hub(
+                    "IMPORT_OPERATION_CONFLICT",
+                    "幂等键已绑定到不同的导入计划",
+                ));
+            }
+            transaction.commit().await?;
+            return Ok(ImportOperationCreateOutcome {
+                operation: existing,
+                created: false,
+            });
+        }
+
+        insert_import_operation_event(
+            &mut transaction,
+            &request.id,
+            0,
+            None,
+            ImportOperationState::Prepared,
+            "IMPORT_PREPARED",
+            &json!({}),
+            now,
+        )
+        .await?;
+        let operation_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(&request.id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let operation = map_import_operation(&operation_row)?;
+        transaction.commit().await?;
+        Ok(ImportOperationCreateOutcome {
+            operation,
+            created: true,
+        })
+    }
+
+    pub async fn get_import_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<ImportOperation>, AppError> {
+        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(operation_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(map_import_operation).transpose()
+    }
+
+    pub async fn find_import_operation_by_idempotency_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<ImportOperation>, AppError> {
+        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY)
+            .bind(idempotency_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(map_import_operation).transpose()
+    }
+
+    pub async fn transition_import_operation(
+        &self,
+        operation_id: &str,
+        request: ImportOperationTransition,
+    ) -> Result<ImportOperation, AppError> {
+        request.validate()?;
+        let recovery_metadata_json = serde_json::to_string(&request.recovery_metadata)?;
+        let mut transaction = self.pool.begin().await?;
+        let current_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(operation_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(AppError::NotFound("导入操作"))?;
+        let current = map_import_operation(&current_row)?;
+        if current.state != request.expected_state
+            || !current
+                .state
+                .permits(request.next_state, current.recovery_from_state)
+        {
+            return Err(AppError::skill_hub(
+                "IMPORT_STATE_CONFLICT",
+                "导入操作状态已变化或目标跳转不合法",
+            ));
+        }
+
+        let now = Utc::now()
+            .timestamp_millis()
+            .max(current.updated_at.saturating_add(1));
+        let recovery_from_state = if request.next_state == ImportOperationState::RecoveryRequired {
+            Some(current.state.as_str())
+        } else {
+            None
+        };
+        let (error_code, error_summary) = request
+            .failure
+            .as_ref()
+            .map(|failure| {
+                (
+                    Some(failure.code.as_str()),
+                    Some(failure.safe_summary.as_str()),
+                )
+            })
+            .unwrap_or((None, None));
+        let finished_at = request.next_state.is_terminal().then_some(now);
+        let update = sqlx::query(
+            "UPDATE sh_import_operations SET state = ?, recovery_from_state = ?, recovery_metadata_json = ?, error_code = ?, error_summary = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state = ?",
+        )
+        .bind(request.next_state.as_str())
+        .bind(recovery_from_state)
+        .bind(recovery_metadata_json)
+        .bind(error_code)
+        .bind(error_summary)
+        .bind(now)
+        .bind(finished_at)
+        .bind(operation_id)
+        .bind(current.state.as_str())
+        .execute(&mut *transaction)
+        .await?;
+        if update.rows_affected() != 1 {
+            return Err(AppError::skill_hub(
+                "IMPORT_STATE_CONFLICT",
+                "导入操作状态已被并发更新",
+            ));
+        }
+
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM sh_import_operation_events WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let safe_detail = request
+            .failure
+            .as_ref()
+            .map(|failure| json!({"errorCode": failure.code}))
+            .unwrap_or_else(|| json!({}));
+        insert_import_operation_event(
+            &mut transaction,
+            operation_id,
+            sequence,
+            Some(current.state),
+            request.next_state,
+            import_transition_event_code(current.state, request.next_state),
+            &safe_detail,
+            now,
+        )
+        .await?;
+
+        let updated_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(operation_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let updated = map_import_operation(&updated_row)?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    pub async fn list_import_operation_events(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<ImportOperationEvent>, AppError> {
+        let rows = sqlx::query(
+            "SELECT id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at FROM sh_import_operation_events WHERE operation_id = ? ORDER BY sequence ASC",
+        )
+        .bind(operation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_import_operation_event).collect()
     }
 
     pub async fn get_library(&self) -> Result<Option<SkillLibrary>, AppError> {
@@ -616,6 +834,127 @@ fn escape_like(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+const IMPORT_OPERATION_SELECT_BY_ID: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE id = ? LIMIT 1";
+const IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE idempotency_key = ? LIMIT 1";
+
+fn map_import_operation(row: &sqlx::sqlite::SqliteRow) -> Result<ImportOperation, AppError> {
+    let source_manifest_json: String = row.get("source_manifest_json");
+    let baseline_manifest_json: String = row.get("baseline_manifest_json");
+    let recovery_metadata_json: String = row.get("recovery_metadata_json");
+    let recovery_from_state = row
+        .get::<Option<String>, _>("recovery_from_state")
+        .as_deref()
+        .map(ImportOperationState::parse)
+        .transpose()?;
+    Ok(ImportOperation {
+        id: row.get("id"),
+        kind: ImportOperationKind::parse(row.get::<String, _>("kind").as_str())?,
+        idempotency_key: row.get("idempotency_key"),
+        binding: ImportOperationBinding {
+            plan_hash: row.get("plan_hash"),
+            source_identity: row.get("source_identity"),
+            source_manifest_hash: row.get("source_manifest_hash"),
+            source_manifest: parse_json_object(&source_manifest_json, "来源 manifest")?,
+            library_id: row.get("library_id"),
+            library_identity: row.get("library_identity"),
+            baseline_identity: row.get("baseline_identity"),
+            baseline_hash: row.get("baseline_hash"),
+            baseline_manifest: parse_json_object(&baseline_manifest_json, "基线 manifest")?,
+        },
+        recovery_metadata: parse_json_object(&recovery_metadata_json, "恢复元数据")?,
+        state: ImportOperationState::parse(row.get::<String, _>("state").as_str())?,
+        recovery_from_state,
+        error_code: row.get("error_code"),
+        error_summary: row.get("error_summary"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+        finished_at: row.get("finished_at"),
+    })
+}
+
+fn map_import_operation_event(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<ImportOperationEvent, AppError> {
+    let from_state = row
+        .get::<Option<String>, _>("from_state")
+        .as_deref()
+        .map(ImportOperationState::parse)
+        .transpose()?;
+    let safe_detail_json: String = row.get("safe_detail_json");
+    Ok(ImportOperationEvent {
+        id: row.get("id"),
+        operation_id: row.get("operation_id"),
+        sequence: row.get("sequence"),
+        from_state,
+        to_state: ImportOperationState::parse(row.get::<String, _>("to_state").as_str())?,
+        code: row.get("code"),
+        safe_detail: parse_json_object(&safe_detail_json, "导入操作事件")?,
+        occurred_at: row.get("occurred_at"),
+    })
+}
+
+fn parse_json_object(value: &str, label: &str) -> Result<Value, AppError> {
+    let value: Value = serde_json::from_str(value)
+        .map_err(|_| AppError::skill_hub("DATABASE_ERROR", format!("{label}索引无效")))?;
+    if !value.is_object() {
+        return Err(AppError::skill_hub(
+            "DATABASE_ERROR",
+            format!("{label}索引不是对象"),
+        ));
+    }
+    Ok(value)
+}
+
+fn import_transition_event_code(
+    from_state: ImportOperationState,
+    to_state: ImportOperationState,
+) -> &'static str {
+    if from_state == ImportOperationState::RecoveryRequired {
+        return match to_state {
+            ImportOperationState::Failed => "IMPORT_FAILED",
+            ImportOperationState::Cancelled => "IMPORT_CANCELLED",
+            _ => "IMPORT_RECOVERY_RESUMED",
+        };
+    }
+    match to_state {
+        ImportOperationState::Prepared => "IMPORT_PREPARED",
+        ImportOperationState::BackedUp => "IMPORT_BACKED_UP",
+        ImportOperationState::Staged => "IMPORT_STAGED",
+        ImportOperationState::Switching => "IMPORT_SWITCHING",
+        ImportOperationState::FsVerified => "IMPORT_FS_VERIFIED",
+        ImportOperationState::DbCommitted => "IMPORT_DB_COMMITTED",
+        ImportOperationState::CleanupDone => "IMPORT_CLEANUP_DONE",
+        ImportOperationState::RecoveryRequired => "IMPORT_RECOVERY_REQUIRED",
+        ImportOperationState::Failed => "IMPORT_FAILED",
+        ImportOperationState::Cancelled => "IMPORT_CANCELLED",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_import_operation_event(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    operation_id: &str,
+    sequence: i64,
+    from_state: Option<ImportOperationState>,
+    to_state: ImportOperationState,
+    code: &str,
+    safe_detail: &Value,
+    occurred_at: i64,
+) -> Result<(), AppError> {
+    sqlx::query("INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(operation_id)
+        .bind(sequence)
+        .bind(from_state.map(ImportOperationState::as_str))
+        .bind(to_state.as_str())
+        .bind(code)
+        .bind(serde_json::to_string(safe_detail)?)
+        .bind(occurred_at)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 async fn insert_log(
