@@ -1,5 +1,7 @@
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
+
 use crate::domain::errors::AppError;
 
 use super::{
@@ -43,14 +45,54 @@ pub(crate) async fn consume_and_revalidate(
     let current_plan = service
         .preview_local_import(stored_plan.source.canonical_path.clone())
         .await?;
-    if current_plan != stored_plan {
+    if !plans_match_for_revalidation(&stored_plan, &current_plan) {
         return Err(AppError::skill_hub(
             "BASE_STALE",
             "导入来源或中央库事实已变化，请重新预览",
         ));
     }
 
-    Ok(ValidatedImportPlan { plan: current_plan })
+    Ok(ValidatedImportPlan { plan: stored_plan })
+}
+
+fn plans_match_for_revalidation(
+    stored_plan: &ImportPreviewPlanCore,
+    current_plan: &ImportPreviewPlanCore,
+) -> bool {
+    if stored_plan.source.display_path == current_plan.source.display_path {
+        return stored_plan == current_plan;
+    }
+
+    if !plan_hash_is_valid(stored_plan) || !plan_hash_is_valid(current_plan) {
+        return false;
+    }
+
+    let mut normalized_current = current_plan.clone();
+    normalized_current
+        .source
+        .display_path
+        .clone_from(&stored_plan.source.display_path);
+    normalized_current
+        .plan_hash
+        .clone_from(&stored_plan.plan_hash);
+    &normalized_current == stored_plan
+}
+
+fn plan_hash_is_valid(plan: &ImportPreviewPlanCore) -> bool {
+    let Ok(plan_bytes) = serde_json::to_vec(&(
+        &plan.source,
+        plan.classification,
+        &plan.target,
+        &plan.ownership,
+        &plan.diff,
+        &plan.warnings,
+        &plan.library_id,
+        &plan.library_identity,
+        &plan.baseline_hash,
+    )) else {
+        return false;
+    };
+    format!("{:x}", Sha256::digest(&plan_bytes)) == plan.plan_hash
 }
 
 fn plan_expired() -> AppError {

@@ -125,6 +125,22 @@ async fn issue_plan(
     (token, plan)
 }
 
+fn refresh_plan_hash(plan: &mut ImportPreviewPlanCore) {
+    let plan_bytes = serde_json::to_vec(&(
+        &plan.source,
+        plan.classification,
+        &plan.target,
+        &plan.ownership,
+        &plan.diff,
+        &plan.warnings,
+        &plan.library_id,
+        &plan.library_identity,
+        &plan.baseline_hash,
+    ))
+    .expect("serialize preview plan");
+    plan.plan_hash = format!("{:x}", Sha256::digest(&plan_bytes));
+}
+
 fn assert_plan_expired(error: &crate::domain::errors::AppError, secrets: &[&str]) {
     assert_eq!(error.code(), "PLAN_EXPIRED");
     let message = error.to_string();
@@ -187,6 +203,142 @@ async fn preflight_consumes_and_revalidates_an_unchanged_new_plan_without_side_e
         library_before.len(),
     );
     assert_eq!(facts_after, facts_before);
+}
+
+#[tokio::test]
+async fn preflight_accepts_a_real_noncanonical_display_path_and_preserves_the_stored_plan() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    let display_parent = incoming.join("display-parent");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    fs::create_dir(&display_parent).expect("create display parent");
+    write_skill(
+        &incoming,
+        "new-skill",
+        "New Skill",
+        "Noncanonical display path",
+        "private body must not leak",
+    );
+    fs::write(incoming.join("new-skill/asset.txt"), "private asset").expect("asset");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = configured_service(&database, &library).await;
+    let store = Mutex::new(ImportPlanStore::default());
+    let source = incoming.join("new-skill");
+    let display_source = display_parent.join("..").join("new-skill");
+    assert!(display_source.is_absolute());
+    let display_path = display_source.to_string_lossy().into_owned();
+    let original = service
+        .preview_local_import(display_path.clone())
+        .await
+        .expect("create production-equivalent preview plan");
+    assert_eq!(original.classification, ImportClassification::New);
+    assert_eq!(original.source.display_path, display_path);
+    assert_ne!(
+        original.source.display_path, original.source.canonical_path,
+        "fixture must exercise a noncanonical display spelling"
+    );
+    assert_eq!(
+        original.source.canonical_path,
+        fs::canonicalize(&source)
+            .expect("canonical source")
+            .to_string_lossy()
+    );
+    let canonical_preview = service
+        .preview_local_import(original.source.canonical_path.clone())
+        .await
+        .expect("preview canonical spelling");
+    assert_ne!(
+        original.plan_hash, canonical_preview.plan_hash,
+        "display path spelling must be the only reason these valid hashes differ"
+    );
+    let issued = store.lock().expect("plan store").insert(original.clone());
+    let source_before = fixture_manifest(&source);
+    let library_before = fixture_manifest(&library);
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+    assert_eq!(
+        facts_before
+            .iter()
+            .find(|(table, _)| table == "sh_import_operations")
+            .map(|(_, count)| *count),
+        Some(0)
+    );
+    assert_eq!(
+        facts_before
+            .iter()
+            .find(|(table, _)| table == "sh_import_operation_events")
+            .map(|(_, count)| *count),
+        Some(0)
+    );
+
+    let validated = consume_and_revalidate(&store, &service, &issued.token)
+        .await
+        .expect("display-only path normalization must remain valid");
+    assert_eq!(validated.plan(), &original);
+    assert_eq!(validated.into_plan(), original);
+    assert!(
+        !store
+            .lock()
+            .expect("plan store")
+            .contains_at(&issued.token, std::time::Instant::now())
+    );
+    assert_eq!(fixture_manifest(&source), source_before);
+    assert_eq!(fixture_manifest(&library), library_before);
+    let facts_after = sqlite_fact_counts(database.pool()).await;
+    eprintln!(
+        "preflight_evidence noncanonical_display source_files={} central_files={} facts_before={facts_before:?} facts_after={facts_after:?}",
+        source_before.len(),
+        library_before.len(),
+    );
+    assert_eq!(facts_after, facts_before);
+}
+
+#[tokio::test]
+async fn preflight_rejects_a_material_warning_change_even_with_a_matching_plan_hash() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    write_skill(
+        &incoming,
+        "new-skill",
+        "New Skill",
+        "Material warning comparison",
+        "private body must not leak",
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = configured_service(&database, &library).await;
+    let store = Mutex::new(ImportPlanStore::default());
+    let source = incoming.join("new-skill");
+    let source_secret = source.to_string_lossy().into_owned();
+    let mut stored_plan = service
+        .preview_local_import(source_secret.clone())
+        .await
+        .expect("create authoritative preview plan");
+    stored_plan
+        .warnings
+        .push("material server-side warning changed".to_string());
+    refresh_plan_hash(&mut stored_plan);
+    let issued = store.lock().expect("plan store").insert(stored_plan);
+
+    let error = consume_and_revalidate(&store, &service, &issued.token)
+        .await
+        .expect_err("material warning mismatch must invalidate the plan");
+    assert_eq!(error.code(), "BASE_STALE");
+    assert!(!error.to_string().contains(&issued.token));
+    assert!(!error.to_string().contains(&source_secret));
+    let retry = consume_and_revalidate(&store, &service, &issued.token)
+        .await
+        .expect_err("failed material comparison must still consume the token");
+    assert_plan_expired(&retry, &[&issued.token, &source_secret]);
 }
 
 #[tokio::test]
