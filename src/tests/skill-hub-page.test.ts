@@ -4,11 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   SkillDetail,
+  SkillImportPreviewPlan,
   SkillLibrary,
   SkillSummary,
 } from "@/features/skill-hub/types";
 
 const {
+  chooseLocalSkillDirectory,
   chooseSkillLibraryDirectory,
   copySkillLibraryPath,
   eventState,
@@ -19,6 +21,7 @@ const {
   const eventState: { handler: null | (() => void) } = { handler: null };
   const unlisten = vi.fn();
   return {
+    chooseLocalSkillDirectory: vi.fn(),
     chooseSkillLibraryDirectory: vi.fn(),
     copySkillLibraryPath: vi.fn(),
     eventState,
@@ -33,6 +36,8 @@ const {
       listSkills: vi.fn(),
       getSkill: vi.fn(),
       previewFile: vi.fn(),
+      previewLocalImport: vi.fn(),
+      cancelImportPreview: vi.fn(),
     },
     unlisten,
   };
@@ -44,6 +49,7 @@ vi.mock("@/features/skill-hub/api", async (importOriginal) => {
     await importOriginal<typeof import("@/features/skill-hub/api")>();
   return {
     ...original,
+    chooseLocalSkillDirectory,
     chooseSkillLibraryDirectory,
     copySkillLibraryPath,
     skillHubApi,
@@ -140,6 +146,69 @@ const detail: SkillDetail = {
   lastSeenAt: 1_700_000_000_000,
 };
 
+const importPlan: SkillImportPreviewPlan = {
+  planToken: "opaque-plan-token",
+  expiresAt: Date.now() + 60_000,
+  planHash: "a".repeat(64),
+  source: {
+    displayPath: "/tmp/external/writer-two",
+    canonicalPath: "/private/tmp/external/writer-two",
+    identity: "handle:source",
+    folder: "writer-two",
+    name: "Writer Two",
+    description: "External Skill",
+    manifestHash: "b".repeat(64),
+    fileCount: 2,
+    totalBytes: 128,
+    files: [
+      {
+        relativePath: "SKILL.md",
+        sha256: "b".repeat(64),
+        sizeBytes: 128,
+        executable: false,
+        kind: "text",
+        previewable: true,
+      },
+    ],
+    metadata: { name: "Writer Two", unknown: "kept" },
+  },
+  classification: "new",
+  target: {
+    proposedFolder: "writer-two",
+    existingSkillId: null,
+    existingFolder: null,
+    existingManifestHash: null,
+  },
+  ownership: {
+    source: "external",
+    target: "unoccupied",
+    reason: "来源不属于中央库，目标未占用。",
+  },
+  diff: {
+    added: [
+      {
+        relativePath: "SKILL.md",
+        sourceSha256: "c".repeat(64),
+        targetSha256: null,
+        sourceSizeBytes: 100,
+        targetSizeBytes: null,
+        sourceExecutable: false,
+        targetExecutable: null,
+        sourceKind: "text",
+        targetKind: null,
+        sourcePreviewable: true,
+        targetPreviewable: null,
+      },
+    ],
+    modified: [],
+    removed: [],
+  },
+  warnings: ["当前仅预览，不会修改来源或中央库。"],
+  libraryId: "library-1",
+  libraryIdentity: "dev:ino",
+  baselineHash: "d".repeat(64),
+};
+
 async function mountPage() {
   const wrapper = mount(SkillHubPage, {
     attachTo: document.body,
@@ -176,6 +245,9 @@ describe("Skill Hub A1 page", () => {
       sizeBytes: 42,
       content: "<script>alert('never')</script>",
     });
+    skillHubApi.previewLocalImport.mockResolvedValue(importPlan);
+    skillHubApi.cancelImportPreview.mockResolvedValue({ cancelled: true });
+    chooseLocalSkillDirectory.mockResolvedValue(null);
     chooseSkillLibraryDirectory.mockResolvedValue(null);
     copySkillLibraryPath.mockResolvedValue(undefined);
   });
@@ -195,6 +267,45 @@ describe("Skill Hub A1 page", () => {
       .trigger("click");
     await flushPromises();
     expect(skillHubApi.configureLibrary).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("keeps local picker cancellation neutral and opens a read-only import preview", async () => {
+    const wrapper = await mountPage();
+    const importButton = wrapper.get('[data-test="skill-import-local"]');
+
+    await importButton.trigger("click");
+    await flushPromises();
+    expect(skillHubApi.previewLocalImport).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    (importButton.element as HTMLElement).focus();
+    chooseLocalSkillDirectory.mockImplementationOnce(async () => {
+      (importButton.element as HTMLElement).blur();
+      return "/tmp/external/writer-two";
+    });
+    await importButton.trigger("click");
+    await flushPromises();
+    expect(skillHubApi.previewLocalImport).toHaveBeenCalledWith(
+      "/tmp/external/writer-two",
+    );
+    expect(document.body.textContent).toContain("可导入的新 Skill");
+    expect(document.body.textContent).toContain(
+      "当前仅预览，不会修改来源或中央库",
+    );
+    expect(document.body.textContent).not.toContain("确认导入");
+
+    document.body
+      .querySelector<HTMLButtonElement>(
+        '[data-test="close-skill-import-preview"]',
+      )
+      ?.click();
+    await flushPromises();
+    expect(skillHubApi.cancelImportPreview).toHaveBeenCalledWith(
+      "opaque-plan-token",
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(importButton.element);
     wrapper.unmount();
   });
 

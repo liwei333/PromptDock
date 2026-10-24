@@ -208,6 +208,8 @@ pub fn run() {
             skill_hub_commands::skill_hub_list_skills,
             skill_hub_commands::skill_hub_get_skill,
             skill_hub_commands::skill_hub_preview_file,
+            skill_hub_commands::skill_hub_preview_local_import,
+            skill_hub_commands::skill_hub_cancel_import_preview,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PromptDock");

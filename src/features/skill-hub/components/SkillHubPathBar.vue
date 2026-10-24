@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { Check, Clipboard, FolderOpen, RefreshCw } from "lucide-vue-next";
+import {
+  Check,
+  Clipboard,
+  FolderOpen,
+  PackageSearch,
+  RefreshCw,
+} from "lucide-vue-next";
 
 import PdButton from "@/components/ui/PdButton.vue";
 import type { SkillLibrary } from "../types";
@@ -8,14 +14,23 @@ defineProps<{
   library: SkillLibrary;
   configuring: boolean;
   scanning: boolean;
+  importing: boolean;
   copyState: "idle" | "copied" | "error";
 }>();
 
-defineEmits<{
+const emit = defineEmits<{
   choose: [];
   copy: [];
+  import: [trigger: HTMLElement | null];
   scan: [];
 }>();
+
+function requestImport(event: MouseEvent): void {
+  emit(
+    "import",
+    event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+  );
+}
 
 function formatTime(value: number | null): string {
   if (value === null) return "尚未扫描";
@@ -48,7 +63,7 @@ function formatTime(value: number | null): string {
       <PdButton
         size="sm"
         data-test="skill-change-library"
-        :disabled="configuring || scanning"
+        :disabled="configuring || scanning || importing"
         @click="$emit('choose')"
       >
         <template #leading><FolderOpen aria-hidden="true" /></template>
@@ -57,7 +72,7 @@ function formatTime(value: number | null): string {
       <PdButton
         size="sm"
         data-test="skill-copy-path"
-        :disabled="configuring"
+        :disabled="configuring || importing"
         @click="$emit('copy')"
       >
         <template #leading>
@@ -67,11 +82,21 @@ function formatTime(value: number | null): string {
         {{ copyState === "copied" ? "已复制" : "复制路径" }}
       </PdButton>
       <PdButton
+        size="sm"
+        data-test="skill-import-local"
+        :loading="importing"
+        :disabled="configuring || scanning"
+        @click="requestImport"
+      >
+        <template #leading><PackageSearch aria-hidden="true" /></template>
+        {{ importing ? "正在预览" : "导入本地 Skill" }}
+      </PdButton>
+      <PdButton
         variant="primary"
         size="sm"
         data-test="skill-manual-scan"
         :loading="scanning"
-        :disabled="configuring"
+        :disabled="configuring || importing"
         @click="$emit('scan')"
       >
         <template #leading><RefreshCw aria-hidden="true" /></template>

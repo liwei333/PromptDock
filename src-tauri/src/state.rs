@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::services::backup_service::BackupDocument;
+use crate::skill_hub::import_plans::ImportPlanStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -116,6 +117,7 @@ pub struct AppState {
     pub database_path: PathBuf,
     pub shortcut: Arc<RwLock<ShortcutStatus>>,
     pub pending_imports: Arc<Mutex<HashMap<String, PendingImport>>>,
+    pub import_preview_plans: Arc<Mutex<ImportPlanStore>>,
     pub mode_transition: Arc<tokio::sync::Mutex<()>>,
     pub pending_main_intent: Arc<tokio::sync::Mutex<MainIntentSlot>>,
 }
@@ -127,6 +129,7 @@ impl AppState {
             database_path,
             shortcut: Arc::new(RwLock::new(ShortcutStatus::default())),
             pending_imports: Arc::new(Mutex::new(HashMap::new())),
+            import_preview_plans: Arc::new(Mutex::new(ImportPlanStore::default())),
             mode_transition: Arc::new(tokio::sync::Mutex::new(())),
             pending_main_intent: Arc::new(tokio::sync::Mutex::new(MainIntentSlot::default())),
         }

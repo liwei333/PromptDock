@@ -15,6 +15,8 @@ const { skillHubApi } = vi.hoisted(() => ({
     listSkills: vi.fn(),
     getSkill: vi.fn(),
     previewFile: vi.fn(),
+    previewLocalImport: vi.fn(),
+    cancelImportPreview: vi.fn(),
   },
 }));
 
@@ -355,5 +357,89 @@ describe("Skill Hub store", () => {
       message: "root moved",
     });
     expect(store.scanning).toBe(false);
+  });
+
+  it("keeps only the latest local import preview and cancels a stale returned token", async () => {
+    const store = useSkillHubStore();
+    await store.load();
+    const oldPreview = deferred<any>();
+    const newPreview = deferred<any>();
+    skillHubApi.previewLocalImport
+      .mockReturnValueOnce(oldPreview.promise)
+      .mockReturnValueOnce(newPreview.promise);
+    skillHubApi.cancelImportPreview.mockResolvedValue({ cancelled: true });
+
+    const first = store.previewLocalImport("/tmp/old");
+    const second = store.previewLocalImport("/tmp/new");
+    newPreview.resolve({
+      planToken: "new-token",
+      expiresAt: Date.now() + 60_000,
+      planHash: "new-plan",
+      source: { displayPath: "/tmp/new", name: "New" },
+      classification: "new",
+      target: {},
+      ownership: {},
+      diff: { added: [], modified: [], removed: [] },
+      warnings: [],
+    });
+    await second;
+    oldPreview.resolve({
+      planToken: "old-token",
+      expiresAt: Date.now() + 60_000,
+      planHash: "old-plan",
+      source: { displayPath: "/tmp/old", name: "Old" },
+      classification: "new",
+      target: {},
+      ownership: {},
+      diff: { added: [], modified: [], removed: [] },
+      warnings: [],
+    });
+    await first;
+
+    expect(store.importPreview?.planToken).toBe("new-token");
+    expect(skillHubApi.cancelImportPreview).toHaveBeenCalledWith("old-token");
+  });
+
+  it("invalidates in-flight import previews and cancels active plans on close or expiry", async () => {
+    const store = useSkillHubStore();
+    await store.load();
+    const inFlight = deferred<any>();
+    skillHubApi.previewLocalImport.mockReturnValueOnce(inFlight.promise);
+    skillHubApi.cancelImportPreview.mockResolvedValue({ cancelled: true });
+
+    const request = store.previewLocalImport("/tmp/in-flight");
+    await store.closeImportPreview();
+    inFlight.resolve({
+      planToken: "late-token",
+      expiresAt: Date.now() + 60_000,
+      planHash: "late-plan",
+      source: {},
+      classification: "new",
+      target: {},
+      ownership: {},
+      diff: { added: [], modified: [], removed: [] },
+      warnings: [],
+    });
+    await request;
+    expect(store.importPreviewOpen).toBe(false);
+    expect(skillHubApi.cancelImportPreview).toHaveBeenCalledWith("late-token");
+
+    skillHubApi.previewLocalImport.mockResolvedValueOnce({
+      planToken: "active-token",
+      expiresAt: Date.now() + 60_000,
+      planHash: "active-plan",
+      source: {},
+      classification: "new",
+      target: {},
+      ownership: {},
+      diff: { added: [], modified: [], removed: [] },
+      warnings: [],
+    });
+    await store.previewLocalImport("/tmp/active");
+    await store.expireImportPreview();
+    expect(store.importPreviewExpired).toBe(true);
+    expect(skillHubApi.cancelImportPreview).toHaveBeenLastCalledWith(
+      "active-token",
+    );
   });
 });

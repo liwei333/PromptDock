@@ -6,6 +6,7 @@ import type {
   SkillDetail,
   SkillFilePreview,
   SkillHubError,
+  SkillImportPreviewPlan,
   SkillLibrary,
   SkillListQuery,
   SkillScanReport,
@@ -25,11 +26,26 @@ export const skillHubApi = {
       skillId,
       relativePath,
     }),
+  previewLocalImport: (path: string) =>
+    invoke<SkillImportPreviewPlan>("skill_hub_preview_local_import", { path }),
+  cancelImportPreview: (token: string) =>
+    invoke<{ cancelled: boolean }>("skill_hub_cancel_import_preview", {
+      token,
+    }),
 };
 
 export async function chooseSkillLibraryDirectory(): Promise<string | null> {
   const selected = await open({
     title: "选择中央 Skill 库",
+    multiple: false,
+    directory: true,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function chooseLocalSkillDirectory(): Promise<string | null> {
+  const selected = await open({
+    title: "选择要预览导入的本地 Skill",
     multiple: false,
     directory: true,
   });

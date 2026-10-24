@@ -12,6 +12,7 @@ export type SkillHubErrorCode =
   | "PREVIEW_UNAVAILABLE"
   | "NOT_FOUND"
   | "DATABASE_ERROR"
+  | "PLAN_EXPIRED"
   | "UNKNOWN_ERROR";
 
 export type SkillHubError = {
@@ -118,4 +119,77 @@ export type SkillHubChangeEvent = {
   action: "configured" | "scanned" | string;
   libraryId: string;
   jobId?: string | null;
+};
+
+export type SkillImportClassification =
+  | "new"
+  | "duplicate_content"
+  | "name_conflict"
+  | "folder_conflict"
+  | "already_managed";
+
+export type SkillImportSource = {
+  displayPath: string;
+  canonicalPath: string;
+  identity: string;
+  folder: string;
+  name: string | null;
+  description: string | null;
+  manifestHash: string;
+  fileCount: number;
+  totalBytes: number;
+  files: SkillFile[];
+  metadata: unknown;
+};
+
+export type SkillImportTarget = {
+  proposedFolder: string;
+  existingSkillId: string | null;
+  existingFolder: string | null;
+  existingManifestHash: string | null;
+};
+
+export type SkillImportOwnership = {
+  source: "external" | "managed" | string;
+  target: "unoccupied" | "managed" | "occupied" | string;
+  reason: string;
+};
+
+export type SkillImportDiffEntry = {
+  relativePath: string;
+  sourceSha256: string | null;
+  targetSha256: string | null;
+  sourceSizeBytes: number | null;
+  targetSizeBytes: number | null;
+  sourceExecutable: boolean | null;
+  targetExecutable: boolean | null;
+  sourceKind: string | null;
+  targetKind: string | null;
+  sourcePreviewable: boolean | null;
+  targetPreviewable: boolean | null;
+};
+
+export type SkillImportDiff = {
+  added: SkillImportDiffEntry[];
+  modified: SkillImportDiffEntry[];
+  removed: SkillImportDiffEntry[];
+};
+
+export type SkillImportPreviewPlan = {
+  planToken: string;
+  expiresAt: number;
+  planHash: string;
+  source: SkillImportSource;
+  classification: SkillImportClassification;
+  target: SkillImportTarget;
+  ownership: SkillImportOwnership;
+  diff: SkillImportDiff;
+  warnings: string[];
+  libraryId: string;
+  libraryIdentity: string;
+  baselineHash: string;
+};
+
+export type CancelSkillImportPreviewResult = {
+  cancelled: boolean;
 };

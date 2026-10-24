@@ -6,6 +6,7 @@ import type {
   SkillDetail,
   SkillFilePreview,
   SkillHubError,
+  SkillImportPreviewPlan,
   SkillLibrary,
   SkillListQuery,
   SkillScanReport,
@@ -32,11 +33,20 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const detailError = ref<SkillHubError | null>(null);
   const previewError = ref<SkillHubError | null>(null);
   const lastScanReport = ref<SkillScanReport | null>(null);
-  const busy = computed(() => configuring.value || scanning.value);
+  const importPreview = ref<SkillImportPreviewPlan | null>(null);
+  const importPreviewOpen = ref(false);
+  const importPreviewLoading = ref(false);
+  const importPreviewExpired = ref(false);
+  const importPreviewError = ref<SkillHubError | null>(null);
+  const importPreviewSourcePath = ref("");
+  const busy = computed(
+    () => configuring.value || scanning.value || importPreviewLoading.value,
+  );
   let latestLoadRequest = 0;
   let latestListRequest = 0;
   let latestDetailRequest = 0;
   let latestPreviewRequest = 0;
+  let latestImportPreviewRequest = 0;
 
   async function load(): Promise<void> {
     const request = ++latestLoadRequest;
@@ -231,6 +241,64 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     operationError.value = null;
   }
 
+  async function previewLocalImport(path: string): Promise<void> {
+    const request = ++latestImportPreviewRequest;
+    const previousToken = importPreview.value?.planToken;
+    importPreviewOpen.value = true;
+    importPreviewLoading.value = true;
+    importPreviewExpired.value = false;
+    importPreviewError.value = null;
+    importPreviewSourcePath.value = path;
+    importPreview.value = null;
+    if (previousToken) {
+      void skillHubApi
+        .cancelImportPreview(previousToken)
+        .catch(() => undefined);
+    }
+    try {
+      const plan = await skillHubApi.previewLocalImport(path);
+      if (request !== latestImportPreviewRequest || !importPreviewOpen.value) {
+        await skillHubApi
+          .cancelImportPreview(plan.planToken)
+          .catch(() => undefined);
+        return;
+      }
+      importPreview.value = plan;
+    } catch (reason) {
+      if (request === latestImportPreviewRequest && importPreviewOpen.value) {
+        importPreviewError.value = toSkillHubError(reason);
+      }
+    } finally {
+      if (request === latestImportPreviewRequest) {
+        importPreviewLoading.value = false;
+      }
+    }
+  }
+
+  async function closeImportPreview(): Promise<void> {
+    latestImportPreviewRequest += 1;
+    const token = importPreview.value?.planToken;
+    importPreviewOpen.value = false;
+    importPreviewLoading.value = false;
+    importPreviewExpired.value = false;
+    importPreviewError.value = null;
+    importPreviewSourcePath.value = "";
+    importPreview.value = null;
+    if (token) {
+      await skillHubApi.cancelImportPreview(token).catch(() => undefined);
+    }
+  }
+
+  async function expireImportPreview(): Promise<void> {
+    latestImportPreviewRequest += 1;
+    const token = importPreview.value?.planToken;
+    importPreviewLoading.value = false;
+    importPreviewExpired.value = true;
+    if (token) {
+      await skillHubApi.cancelImportPreview(token).catch(() => undefined);
+    }
+  }
+
   return {
     library,
     skills,
@@ -251,6 +319,12 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     detailError,
     previewError,
     lastScanReport,
+    importPreview,
+    importPreviewOpen,
+    importPreviewLoading,
+    importPreviewExpired,
+    importPreviewError,
+    importPreviewSourcePath,
     busy,
     load,
     refreshList,
@@ -258,6 +332,9 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     configure,
     scan,
     previewFile,
+    previewLocalImport,
+    closeImportPreview,
+    expireImportPreview,
     clearOperationError,
   };
 });

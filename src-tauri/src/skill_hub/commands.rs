@@ -1,3 +1,4 @@
+use chrono::Utc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -5,8 +6,10 @@ use crate::{domain::errors::ErrorPayload, state::AppState};
 
 use super::{
     domain::{
-        SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery, SkillScanReport, SkillSummary,
+        ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery,
+        SkillScanReport, SkillSummary,
     },
+    import_plans::ImportPlanBinding,
     services::SkillHubService,
 };
 
@@ -30,6 +33,21 @@ pub(crate) fn skill_hub_change_event(
         library_id: library_id.into(),
         job_id,
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewPlanResult {
+    pub plan_token: String,
+    pub expires_at: i64,
+    #[serde(flatten)]
+    pub plan: ImportPreviewPlanCore,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelImportPreviewResult {
+    pub cancelled: bool,
 }
 
 fn service(state: &AppState) -> SkillHubService {
@@ -103,4 +121,54 @@ pub async fn skill_hub_preview_file(
         .preview_file(&skill_id, &relative_path)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn skill_hub_preview_local_import(
+    state: State<'_, AppState>,
+    path: String,
+) -> CommandResult<ImportPreviewPlanResult> {
+    let plan = service(&state).preview_local_import(path).await?;
+    let binding = ImportPlanBinding {
+        source_identity: plan.source.identity.clone(),
+        source_manifest_hash: plan.source.manifest_hash.clone(),
+        library_id: plan.library_id.clone(),
+        library_identity: plan.library_identity.clone(),
+        baseline_hash: plan.baseline_hash.clone(),
+        plan_hash: plan.plan_hash.clone(),
+    };
+    let mut store = state.import_preview_plans.lock().map_err(|_| {
+        crate::domain::errors::AppError::skill_hub(
+            "PLAN_EXPIRED",
+            "导入预览计划缓存不可用，请重新预览",
+        )
+    })?;
+    let issued = store.insert(binding);
+    let remaining = issued
+        .expires_at
+        .saturating_duration_since(std::time::Instant::now());
+    let ttl_millis = i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX);
+    Ok(ImportPreviewPlanResult {
+        plan_token: issued.token,
+        expires_at: Utc::now().timestamp_millis().saturating_add(ttl_millis),
+        plan,
+    })
+}
+
+#[tauri::command]
+pub fn skill_hub_cancel_import_preview(
+    state: State<'_, AppState>,
+    token: String,
+) -> CommandResult<CancelImportPreviewResult> {
+    let cancelled = state
+        .import_preview_plans
+        .lock()
+        .map_err(|_| {
+            crate::domain::errors::AppError::skill_hub(
+                "PLAN_EXPIRED",
+                "导入预览计划缓存不可用，请重新预览",
+            )
+        })?
+        .cancel(&token);
+    Ok(CancelImportPreviewResult { cancelled })
 }

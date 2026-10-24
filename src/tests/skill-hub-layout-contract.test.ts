@@ -15,9 +15,14 @@ const detail = readFileSync(
   resolve("src/features/skill-hub/components/SkillHubDetailPane.vue"),
   "utf8",
 );
+const importPreview = readFileSync(
+  resolve("src/features/skill-hub/components/SkillImportPreviewDialog.vue"),
+  "utf8",
+);
 const featureSources = [
   page,
   detail,
+  importPreview,
   readFileSync(resolve("src/features/skill-hub/api.ts"), "utf8"),
   readFileSync(resolve("src/features/skill-hub/store.ts"), "utf8"),
 ].join("\n");
@@ -35,6 +40,9 @@ describe("Skill Hub A1 static UI contract", () => {
     );
     expect(globalCss).toMatch(
       /@media \(max-width: 1180px\)[\s\S]*?\.skill-library-workbench\s*\{[^}]*grid-template-columns:/s,
+    );
+    expect(globalCss).toMatch(
+      /\.skill-import-dialog\s*\{[^}]*width:\s*min\(880px, calc\(100vw - 32px\)\)[^}]*max-height:\s*calc\(100vh - 32px\)/s,
     );
   });
 

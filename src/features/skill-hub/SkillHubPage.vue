@@ -10,12 +10,17 @@ import {
   RefreshCw,
   Search,
 } from "lucide-vue-next";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import PdBadge from "@/components/ui/PdBadge.vue";
 import PdButton from "@/components/ui/PdButton.vue";
 import PdSelect from "@/components/ui/PdSelect.vue";
-import { chooseSkillLibraryDirectory, copySkillLibraryPath } from "./api";
+import {
+  chooseLocalSkillDirectory,
+  chooseSkillLibraryDirectory,
+  copySkillLibraryPath,
+} from "./api";
+import SkillImportPreviewDialog from "./components/SkillImportPreviewDialog.vue";
 import SkillHubDetailPane from "./components/SkillHubDetailPane.vue";
 import SkillHubPathBar from "./components/SkillHubPathBar.vue";
 import { useSkillHubStore } from "./store";
@@ -27,9 +32,11 @@ const status = ref(
   store.query.statuses?.length === 1 ? store.query.statuses[0] : "",
 );
 const choosing = ref(false);
+const choosingImport = ref(false);
 const pendingPath = ref("");
 const copyState = ref<"idle" | "copied" | "error">("idle");
 const copyError = ref("");
+const importFocusTarget = ref<HTMLElement | null>(null);
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
 let stopListening: (() => void) | null = null;
@@ -121,6 +128,48 @@ async function copyPath(): Promise<void> {
   }
 }
 
+async function chooseLocalSkill(trigger: HTMLElement | null): Promise<void> {
+  if (choosingImport.value || store.busy) return;
+  importFocusTarget.value =
+    trigger ??
+    (document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null);
+  choosingImport.value = true;
+  let previewOpened = false;
+  try {
+    const path = await chooseLocalSkillDirectory();
+    if (path && !disposed) {
+      previewOpened = true;
+      await store.previewLocalImport(path);
+    }
+  } catch (reason) {
+    if (!disposed) {
+      store.operationError = {
+        code: "ROOT_UNVERIFIED",
+        message:
+          reason instanceof Error ? reason.message : "无法打开目录选择器",
+      };
+    }
+  } finally {
+    choosingImport.value = false;
+    if (!previewOpened) {
+      const target = importFocusTarget.value;
+      importFocusTarget.value = null;
+      await nextTick();
+      if (!disposed && target?.isConnected) target.focus();
+    }
+  }
+}
+
+async function dismissImportPreview(): Promise<void> {
+  const target = importFocusTarget.value;
+  importFocusTarget.value = null;
+  await store.closeImportPreview();
+  await nextTick();
+  if (!disposed && target?.isConnected) target.focus();
+}
+
 function rowStatusLabel(value: SkillStatus): string {
   return {
     valid: "有效",
@@ -176,6 +225,8 @@ onBeforeUnmount(() => {
   stopListening = null;
   if (searchTimer) window.clearTimeout(searchTimer);
   if (copyTimer) window.clearTimeout(copyTimer);
+  importFocusTarget.value = null;
+  if (store.importPreviewOpen) void store.closeImportPreview();
 });
 </script>
 
@@ -264,9 +315,11 @@ onBeforeUnmount(() => {
         :library="store.library"
         :configuring="store.configuring || choosing"
         :scanning="store.scanning"
+        :importing="choosingImport || store.importPreviewLoading"
         :copy-state="copyState"
         @choose="chooseLibrary"
         @copy="copyPath"
+        @import="chooseLocalSkill"
         @scan="store.scan()"
       />
 
@@ -482,5 +535,16 @@ onBeforeUnmount(() => {
         />
       </section>
     </section>
+
+    <SkillImportPreviewDialog
+      :open="store.importPreviewOpen"
+      :source-path="store.importPreviewSourcePath"
+      :plan="store.importPreview"
+      :loading="store.importPreviewLoading"
+      :error="store.importPreviewError"
+      :expired="store.importPreviewExpired"
+      @dismiss="dismissImportPreview"
+      @expired="store.expireImportPreview"
+    />
   </main>
 </template>

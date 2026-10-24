@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::domain::errors::AppError;
 
 use super::domain::{
-    CandidateScan, LibraryStatus, SkillDetail, SkillFile, SkillLibrary, SkillListQuery,
-    SkillRevision, SkillScanReport, SkillStatus, SkillSummary,
+    CandidateScan, ImportBaseline, ImportBaselineSkill, LibraryStatus, SkillDetail, SkillFile,
+    SkillLibrary, SkillListQuery, SkillRevision, SkillScanReport, SkillStatus, SkillSummary,
 };
 
 #[derive(Clone)]
@@ -33,6 +33,59 @@ impl SkillHubRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(map_library).transpose()
+    }
+
+    pub(crate) async fn import_baseline(&self) -> Result<ImportBaseline, AppError> {
+        let mut transaction = self.pool.begin().await?;
+        let library_row = sqlx::query(
+            "SELECT id, display_path, canonical_path, identity, status, error_code, error_message, validated_at, last_successful_scan_at, updated_at FROM sh_libraries WHERE active = 1 LIMIT 1",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| AppError::skill_hub("ROOT_UNVERIFIED", "尚未配置中央库"))?;
+        let library = map_library(&library_row)?;
+        let rows = sqlx::query(
+            "SELECT s.id, s.folder, s.name, r.manifest_hash, f.relative_path, f.sha256, f.size_bytes, f.executable, f.kind, f.previewable FROM sh_skills s LEFT JOIN sh_skill_revisions r ON r.id = s.current_revision_id LEFT JOIN sh_skill_files f ON f.revision_id = s.current_revision_id WHERE s.library_id = ? ORDER BY s.id, f.relative_path",
+        )
+        .bind(&library.id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+
+        let mut skills = BTreeMap::<String, ImportBaselineSkill>::new();
+        for row in rows {
+            let id: String = row.get("id");
+            if !skills.contains_key(&id) {
+                skills.insert(
+                    id.clone(),
+                    ImportBaselineSkill {
+                        id: id.clone(),
+                        folder: row.get("folder"),
+                        name: row.get("name"),
+                        manifest_hash: row.get("manifest_hash"),
+                        files: Vec::new(),
+                    },
+                );
+            }
+            if let Some(relative_path) = row.get::<Option<String>, _>("relative_path") {
+                skills
+                    .get_mut(&id)
+                    .expect("baseline skill inserted")
+                    .files
+                    .push(SkillFile {
+                        relative_path,
+                        sha256: row.get("sha256"),
+                        size_bytes: row.get("size_bytes"),
+                        executable: row.get("executable"),
+                        kind: row.get("kind"),
+                        previewable: row.get("previewable"),
+                    });
+            }
+        }
+        Ok(ImportBaseline {
+            library,
+            skills: skills.into_values().collect(),
+        })
     }
 
     pub async fn configure_library(

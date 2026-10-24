@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -17,15 +17,18 @@ use crate::domain::errors::AppError;
 
 use super::{
     domain::{
-        CandidateScan, LibraryStatus, ParsedFrontmatter, SkillDetail, SkillFile, SkillFilePreview,
-        SkillLibrary, SkillListQuery, SkillScanReport, SkillStatus, SkillSummary, StableSnapshot,
+        CandidateScan, ImportBaseline, ImportBaselineSkill, ImportClassification, ImportDiff,
+        ImportDiffEntry, ImportOwnership, ImportPreviewPlanCore, ImportSourceSummary,
+        ImportTargetSummary, LibraryStatus, ParsedFrontmatter, SkillDetail, SkillFile,
+        SkillFilePreview, SkillLibrary, SkillListQuery, SkillScanReport, SkillStatus, SkillSummary,
+        StableSnapshot,
     },
     repositories::SkillHubRepository,
     security::{
         DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_MAX_PREVIEW_BYTES,
-        DEFAULT_MAX_TOTAL_BYTES, classify_cap_symlink, classify_cap_symlink_at, open_verified_root,
-        safe_io_error, same_cap_identity, validate_library_root, validate_relative_path,
-        verify_stored_root,
+        DEFAULT_MAX_TOTAL_BYTES, cap_identity, classify_cap_symlink, classify_cap_symlink_at,
+        open_verified_root, safe_io_error, same_cap_identity, validate_library_root,
+        validate_relative_path, verify_stored_root,
     },
 };
 
@@ -218,6 +221,29 @@ impl SkillHubService {
         self.repository.get_skill(id).await
     }
 
+    pub async fn preview_local_import(
+        &self,
+        source_path: String,
+    ) -> Result<ImportPreviewPlanCore, AppError> {
+        let baseline = self.repository.import_baseline().await?;
+        let inspection_baseline = baseline.clone();
+        let config = self.config;
+        let stability_hook = self.stability_hook.clone();
+        let race_hook = self.race_hook.clone();
+        let inspection = tokio::task::spawn_blocking(move || {
+            inspect_import_source(
+                source_path,
+                &inspection_baseline,
+                config,
+                stability_hook,
+                race_hook,
+            )
+        })
+        .await
+        .map_err(|_| AppError::skill_hub("ROOT_UNVERIFIED", "本地 Skill 验证任务异常终止"))??;
+        build_import_plan(baseline, inspection)
+    }
+
     pub async fn preview_file(
         &self,
         skill_id: &str,
@@ -319,6 +345,464 @@ impl SkillHubService {
             content,
         })
     }
+}
+
+struct ImportSourceInspection {
+    display_path: String,
+    canonical_path: PathBuf,
+    identity: String,
+    folder: String,
+    snapshot: StableSnapshot,
+    managed_folder: Option<String>,
+    central_skills: Option<Vec<ImportBaselineSkill>>,
+    central_occupied_folders: Option<Vec<String>>,
+}
+
+fn inspect_import_source(
+    source_path: String,
+    baseline: &ImportBaseline,
+    config: ScanConfig,
+    stability_hook: Option<StabilityHook>,
+    race_hook: Option<RaceHook>,
+) -> Result<ImportSourceInspection, AppError> {
+    let validated = validate_library_root(source_path)?;
+    let selected_folder = validated
+        .canonical_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::skill_hub("SKILL_INVALID", "请选择单个 Skill 目录"))?;
+    validate_folder_component(&selected_folder)?;
+    let library_path = PathBuf::from(&baseline.library.canonical_path);
+    let library_canonical = verify_stored_root(&library_path, &baseline.library.identity)?;
+    let library_root = open_verified_root(&library_canonical, &baseline.library.identity)?;
+
+    if validated.identity == baseline.library.identity
+        || validated.canonical_path == library_canonical
+    {
+        return Err(AppError::skill_hub(
+            "SKILL_INVALID",
+            "中央库根目录不是单个 Skill，请选择其中一个一级 Skill 目录",
+        ));
+    }
+    let contained_components = validated
+        .canonical_path
+        .strip_prefix(&library_canonical)
+        .ok()
+        .map(|relative| relative.components().collect::<Vec<_>>());
+    let mut managed_folder = match contained_components.as_deref() {
+        Some([Component::Normal(value)]) => Some(value.to_string_lossy().into_owned()),
+        Some([]) => {
+            return Err(AppError::skill_hub(
+                "SKILL_INVALID",
+                "中央库根目录不是单个 Skill，请选择其中一个一级 Skill 目录",
+            ));
+        }
+        Some(_) => {
+            return Err(AppError::skill_hub(
+                "SKILL_INVALID",
+                "Skill 内部子目录不是独立 Skill，请选择完整的 Skill 根目录",
+            ));
+        }
+        None => None,
+    };
+    if managed_folder.is_none() {
+        let mut entries = library_root
+            .entries()
+            .map_err(|error| safe_io_error(&error, "中央库目录"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            if folder.starts_with('.') {
+                continue;
+            }
+            validate_folder_component(&folder)?;
+            let path = Path::new(&folder);
+            let metadata = match library_root.symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if metadata.is_dir() && cap_identity(&metadata) == validated.identity {
+                managed_folder = Some(folder);
+                break;
+            }
+        }
+    }
+    let (central_candidates, _) = scan_root(
+        &library_root,
+        &library_canonical,
+        config,
+        stability_hook.clone(),
+        race_hook.clone(),
+    )?;
+    let mut central_occupied_folders = central_candidates
+        .iter()
+        .map(|candidate| candidate.folder.clone())
+        .collect::<Vec<_>>();
+    if library_root
+        .symlink_metadata(Path::new(&selected_folder))
+        .is_ok()
+        && !central_occupied_folders.contains(&selected_folder)
+    {
+        central_occupied_folders.push(selected_folder.clone());
+        central_occupied_folders.sort();
+    }
+    let central_skills = central_candidates
+        .iter()
+        .filter_map(|candidate| {
+            let snapshot = candidate.snapshot.as_ref()?;
+            let indexed = baseline
+                .skills
+                .iter()
+                .find(|skill| skill.folder == candidate.folder);
+            Some(ImportBaselineSkill {
+                id: indexed.map(|skill| skill.id.clone()).unwrap_or_default(),
+                folder: candidate.folder.clone(),
+                name: Some(snapshot.frontmatter.name.clone()),
+                manifest_hash: Some(snapshot.manifest_hash.clone()),
+                files: snapshot.files.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let (folder, snapshot) = if let Some(folder) = managed_folder.as_deref() {
+        let candidate = central_candidates
+            .iter()
+            .find(|candidate| candidate.folder == folder)
+            .ok_or_else(|| {
+                AppError::skill_hub(
+                    "SKILL_INVALID",
+                    "所选中央库一级目录不是可管理的 Skill 根目录",
+                )
+            })?;
+        let snapshot = candidate.snapshot.clone().ok_or_else(|| {
+            AppError::skill_hub(
+                candidate.error_code.unwrap_or("SKILL_INVALID"),
+                candidate
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "所选中央 Skill 无法生成安全快照".to_string()),
+            )
+        })?;
+        let metadata = library_root
+            .symlink_metadata(Path::new(folder))
+            .map_err(|error| safe_io_error(&error, "Skill 目录"))?;
+        if !metadata.is_dir() || cap_identity(&metadata) != validated.identity {
+            return Err(AppError::skill_hub(
+                "CONTENT_UPDATING",
+                "Skill 目录身份在预览期间发生变化",
+            ));
+        }
+        (folder.to_string(), snapshot)
+    } else {
+        let parent_path = validated
+            .canonical_path
+            .parent()
+            .ok_or_else(|| AppError::skill_hub("ROOT_UNVERIFIED", "无法验证本地 Skill 父目录"))?;
+        let folder_name = validated
+            .canonical_path
+            .file_name()
+            .ok_or_else(|| AppError::skill_hub("SKILL_INVALID", "请选择单个 Skill 目录"))?;
+        let parent = Dir::open_ambient_dir(parent_path, cap_std::ambient_authority())
+            .map_err(|error| safe_io_error(&error, "本地 Skill 父目录"))?;
+        let logical = PathBuf::from(&selected_folder);
+        let skill_root = open_dir_checked_at(
+            &parent,
+            Path::new(folder_name),
+            "本地 Skill 目录",
+            Path::new(""),
+            race_hook.as_ref(),
+            FsRacePoint::BeforeOpenScanDirectory,
+            &logical,
+        )?;
+        let opened_identity = skill_root
+            .dir_metadata()
+            .map_err(|error| safe_io_error(&error, "本地 Skill 目录"))?;
+        if cap_identity(&opened_identity) != validated.identity {
+            return Err(AppError::skill_hub(
+                "CONTENT_UPDATING",
+                "本地 Skill 目录身份在预览期间发生变化",
+            ));
+        }
+        let snapshot = stable_snapshot(
+            &parent,
+            Path::new(folder_name),
+            &skill_root,
+            &validated.canonical_path,
+            Path::new(""),
+            config,
+            stability_hook.as_ref(),
+            race_hook.as_ref(),
+        )?;
+        (selected_folder, snapshot)
+    };
+    Ok(ImportSourceInspection {
+        display_path: validated.display_path,
+        canonical_path: validated.canonical_path,
+        identity: validated.identity,
+        folder,
+        snapshot,
+        managed_folder,
+        central_skills: Some(central_skills),
+        central_occupied_folders: Some(central_occupied_folders),
+    })
+}
+
+fn build_import_plan(
+    baseline: ImportBaseline,
+    inspection: ImportSourceInspection,
+) -> Result<ImportPreviewPlanCore, AppError> {
+    let fallback_occupied_folders = baseline
+        .skills
+        .iter()
+        .map(|skill| skill.folder.clone())
+        .collect::<Vec<_>>();
+    let central_skills = inspection
+        .central_skills
+        .as_deref()
+        .unwrap_or(&baseline.skills);
+    let central_occupied_folders = inspection
+        .central_occupied_folders
+        .as_deref()
+        .unwrap_or(&fallback_occupied_folders);
+    let baseline_hash = import_baseline_hash(
+        &baseline.library.id,
+        &baseline.library.identity,
+        central_skills,
+        central_occupied_folders,
+    );
+    let managed_skill = inspection
+        .managed_folder
+        .as_deref()
+        .and_then(|folder| central_skills.iter().find(|skill| skill.folder == folder));
+    let (source, classification, existing, ownership, warnings) =
+        if inspection.managed_folder.is_some() {
+            let source = source_summary_from_snapshot(&inspection, &inspection.snapshot);
+            (
+                source,
+                ImportClassification::AlreadyManaged,
+                managed_skill,
+                ImportOwnership {
+                    source: "managed".to_string(),
+                    target: "managed".to_string(),
+                    reason: "所选目录已属于当前中央库或与受管理 Skill 是同一物理对象".to_string(),
+                },
+                vec!["所选目录已经由当前中央库管理，不会生成复制操作。".to_string()],
+            )
+        } else {
+            let snapshot = &inspection.snapshot;
+            let source = source_summary_from_snapshot(&inspection, snapshot);
+            let duplicate = central_skills.iter().find(|skill| {
+                skill.manifest_hash.as_deref() == Some(snapshot.manifest_hash.as_str())
+            });
+            let folder_match = central_skills
+                .iter()
+                .find(|skill| skill.folder == inspection.folder);
+            let target_occupied = central_occupied_folders.contains(&inspection.folder);
+            let name_match = central_skills.iter().find(|skill| {
+                skill.name.as_ref().is_some_and(|name| {
+                    name.to_lowercase() == snapshot.frontmatter.name.to_lowercase()
+                }) && skill.manifest_hash.as_deref() != Some(snapshot.manifest_hash.as_str())
+            });
+            if let Some(skill) = duplicate {
+                (
+                    source,
+                    ImportClassification::DuplicateContent,
+                    Some(skill),
+                    ImportOwnership {
+                        source: "external".to_string(),
+                        target: "managed".to_string(),
+                        reason: "中央库已有完整 manifest 相同的受管理 Skill".to_string(),
+                    },
+                    vec!["中央库已存在完整内容相同的 Skill，无需复制。".to_string()],
+                )
+            } else if target_occupied {
+                (
+                    source,
+                    ImportClassification::FolderConflict,
+                    folder_match,
+                    ImportOwnership {
+                        source: "external".to_string(),
+                        target: "occupied".to_string(),
+                        reason: "建议目标文件夹已被不同内容占用".to_string(),
+                    },
+                    vec!["目标文件夹已被占用；预览不会覆盖、改名或合并。".to_string()],
+                )
+            } else if let Some(skill) = name_match {
+                (
+                    source,
+                    ImportClassification::NameConflict,
+                    Some(skill),
+                    ImportOwnership {
+                        source: "external".to_string(),
+                        target: "managed".to_string(),
+                        reason: "中央库存在同名但 manifest 不同的 Skill".to_string(),
+                    },
+                    vec!["存在同名不同内容的 Skill；预览不会覆盖、改名或合并。".to_string()],
+                )
+            } else {
+                (
+                    source,
+                    ImportClassification::New,
+                    None,
+                    ImportOwnership {
+                        source: "external".to_string(),
+                        target: "unoccupied".to_string(),
+                        reason: "未发现相同内容、同名或目标文件夹占用".to_string(),
+                    },
+                    vec!["当前仅生成预览，不会修改来源或中央库。".to_string()],
+                )
+            }
+        };
+    let source_files = inspection.snapshot.files.as_slice();
+    let target_files = existing.map(|skill| skill.files.as_slice()).unwrap_or(&[]);
+    let diff = if classification == ImportClassification::New {
+        diff_manifests(source_files, &[])
+    } else if classification == ImportClassification::AlreadyManaged {
+        ImportDiff::default()
+    } else {
+        diff_manifests(source_files, target_files)
+    };
+    let target = ImportTargetSummary {
+        proposed_folder: inspection.folder,
+        existing_skill_id: existing
+            .filter(|skill| !skill.id.is_empty())
+            .map(|skill| skill.id.clone()),
+        existing_folder: existing.map(|skill| skill.folder.clone()),
+        existing_manifest_hash: existing.and_then(|skill| skill.manifest_hash.clone()),
+    };
+    let plan_bytes = serde_json::to_vec(&(
+        &source,
+        classification,
+        &target,
+        &ownership,
+        &diff,
+        &warnings,
+        &baseline.library.id,
+        &baseline.library.identity,
+        &baseline_hash,
+    ))?;
+    Ok(ImportPreviewPlanCore {
+        plan_hash: sha256_hex(&plan_bytes),
+        source,
+        classification,
+        target,
+        ownership,
+        diff,
+        warnings,
+        library_id: baseline.library.id,
+        library_identity: baseline.library.identity,
+        baseline_hash,
+    })
+}
+
+fn source_summary_from_snapshot(
+    inspection: &ImportSourceInspection,
+    snapshot: &StableSnapshot,
+) -> ImportSourceSummary {
+    ImportSourceSummary {
+        display_path: inspection.display_path.clone(),
+        canonical_path: inspection.canonical_path.to_string_lossy().into_owned(),
+        identity: inspection.identity.clone(),
+        folder: inspection.folder.clone(),
+        name: Some(snapshot.frontmatter.name.clone()),
+        description: Some(snapshot.frontmatter.description.clone()),
+        manifest_hash: snapshot.manifest_hash.clone(),
+        file_count: snapshot.files.len(),
+        total_bytes: snapshot
+            .files
+            .iter()
+            .map(|file| file.size_bytes as u64)
+            .sum(),
+        files: snapshot.files.clone(),
+        metadata: snapshot.frontmatter.metadata.clone(),
+    }
+}
+
+fn diff_manifests(source: &[SkillFile], target: &[SkillFile]) -> ImportDiff {
+    let source_by_path = source
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect::<BTreeMap<_, _>>();
+    let target_by_path = target
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect::<BTreeMap<_, _>>();
+    let mut diff = ImportDiff::default();
+    for (path, source_file) in &source_by_path {
+        match target_by_path.get(path) {
+            None => diff.added.push(diff_entry(Some(source_file), None)),
+            Some(target_file) if **source_file != **target_file => diff
+                .modified
+                .push(diff_entry(Some(source_file), Some(target_file))),
+            Some(_) => {}
+        }
+    }
+    for (path, target_file) in &target_by_path {
+        if !source_by_path.contains_key(path) {
+            diff.removed.push(diff_entry(None, Some(target_file)));
+        }
+    }
+    diff
+}
+
+fn diff_entry(source: Option<&SkillFile>, target: Option<&SkillFile>) -> ImportDiffEntry {
+    ImportDiffEntry {
+        relative_path: source
+            .map(|file| file.relative_path.clone())
+            .or_else(|| target.map(|file| file.relative_path.clone()))
+            .expect("diff entry has one side"),
+        source_sha256: source.map(|file| file.sha256.clone()),
+        target_sha256: target.map(|file| file.sha256.clone()),
+        source_size_bytes: source.map(|file| file.size_bytes),
+        target_size_bytes: target.map(|file| file.size_bytes),
+        source_executable: source.map(|file| file.executable),
+        target_executable: target.map(|file| file.executable),
+        source_kind: source.map(|file| file.kind.clone()),
+        target_kind: target.map(|file| file.kind.clone()),
+        source_previewable: source.map(|file| file.previewable),
+        target_previewable: target.map(|file| file.previewable),
+    }
+}
+
+fn import_baseline_hash(
+    library_id: &str,
+    library_identity: &str,
+    skills: &[ImportBaselineSkill],
+    occupied_folders: &[String],
+) -> String {
+    let mut hasher = Sha256::new();
+    for value in [library_id, library_identity] {
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    for folder in occupied_folders {
+        hasher.update((folder.len() as u64).to_le_bytes());
+        hasher.update(folder.as_bytes());
+    }
+    for skill in skills {
+        for value in [
+            skill.id.as_str(),
+            skill.folder.as_str(),
+            skill.manifest_hash.as_deref().unwrap_or(""),
+        ] {
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+        for file in &skill.files {
+            for value in [file.relative_path.as_str(), file.sha256.as_str()] {
+                hasher.update((value.len() as u64).to_le_bytes());
+                hasher.update(value.as_bytes());
+            }
+            hasher.update(file.size_bytes.to_le_bytes());
+            hasher.update([u8::from(file.executable)]);
+            hasher.update((file.kind.len() as u64).to_le_bytes());
+            hasher.update(file.kind.as_bytes());
+            hasher.update([u8::from(file.previewable)]);
+        }
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn scan_root(

@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use sha2::{Digest, Sha256};
 use sqlx::{
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -18,7 +19,8 @@ use crate::{
     services::backup_service::{ImportMode, commit_import, export_document},
     skill_hub::{
         commands::skill_hub_change_event,
-        domain::{LibraryStatus, SkillListQuery, SkillStatus},
+        domain::{ImportClassification, LibraryStatus, SkillListQuery, SkillStatus},
+        import_plans::{ImportPlanBinding, ImportPlanStore},
         repositories::SkillHubRepository,
         services::{FsRacePoint, ScanConfig, SkillHubService},
     },
@@ -68,6 +70,856 @@ fn write_skill(root: &std::path::Path, folder: &str, frontmatter: &str, body: &s
         format!("---\n{frontmatter}\n---\n{body}"),
     )
     .expect("write SKILL.md");
+}
+
+fn manifest_for_test(root: &std::path::Path) -> Vec<(String, String, u64)> {
+    fn walk(
+        root: &std::path::Path,
+        current: &std::path::Path,
+        output: &mut Vec<(String, String, u64)>,
+    ) {
+        let mut entries = fs::read_dir(current)
+            .expect("read fixture tree")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect fixture tree");
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("fixture metadata");
+            if metadata.is_dir() {
+                walk(root, &path, output);
+            } else if metadata.is_file() {
+                let bytes = fs::read(&path).expect("fixture bytes");
+                output.push((
+                    path.strip_prefix(root)
+                        .expect("relative fixture path")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    bytes.len() as u64,
+                ));
+            }
+        }
+    }
+    let mut output = Vec::new();
+    walk(root, root, &mut output);
+    output
+}
+
+async fn sqlite_fact_counts(pool: &sqlx::SqlitePool) -> Vec<(String, i64)> {
+    let mut counts = Vec::new();
+    for table in [
+        "categories",
+        "prompts",
+        "sh_libraries",
+        "sh_skills",
+        "sh_skill_revisions",
+        "sh_skill_files",
+        "sh_operation_jobs",
+        "sh_operation_logs",
+    ] {
+        let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .expect("fact count");
+        counts.push((table.to_string(), count));
+    }
+    counts
+}
+
+#[tokio::test]
+async fn local_import_preview_classifies_a_stable_external_skill_as_new_without_mutation() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let source_parent = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&source_parent).expect("create source parent");
+    write_skill(
+        &source_parent,
+        "中文技能",
+        "name: 中文技能\ndescription: 安全导入预览\nunknown:\n  keep: true",
+        "访问 https://example.invalid 只作为文本。",
+    );
+    fs::create_dir_all(source_parent.join("中文技能/references")).expect("references");
+    fs::write(
+        source_parent.join("中文技能/references/说明.txt"),
+        "配套文件",
+    )
+    .expect("reference file");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure library");
+    service.scan_library().await.expect("scan empty library");
+
+    let source = source_parent.join("中文技能");
+    let source_before = manifest_for_test(&source);
+    let library_before = manifest_for_test(&library);
+    let sqlite_before = sqlite_fact_counts(database.pool()).await;
+
+    let preview = service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .expect("preview external Skill");
+
+    assert_eq!(preview.classification, ImportClassification::New);
+    assert_eq!(preview.source.name.as_deref(), Some("中文技能"));
+    assert_eq!(preview.source.file_count, 2);
+    assert_eq!(preview.source.files.len(), 2);
+    assert!(preview.source.files.iter().all(|file| {
+        !file.relative_path.is_empty() && file.sha256.len() == 64 && !file.kind.is_empty()
+    }));
+    assert_eq!(preview.diff.added.len(), 2);
+    assert!(preview.diff.modified.is_empty());
+    assert!(preview.diff.removed.is_empty());
+    assert_eq!(preview.plan_hash.len(), 64);
+    assert_eq!(manifest_for_test(&source), source_before);
+    assert_eq!(manifest_for_test(&library), library_before);
+    assert_eq!(sqlite_fact_counts(database.pool()).await, sqlite_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_classifies_duplicate_name_folder_and_managed_deterministically() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    write_skill(
+        &library,
+        "duplicate-central",
+        "name: Duplicate\ndescription: Same",
+        "same body",
+    );
+    write_skill(
+        &library,
+        "name-existing",
+        "name: Shared Name\ndescription: Existing",
+        "old body",
+    );
+    write_skill(
+        &library,
+        "occupied",
+        "name: Occupied Existing\ndescription: Existing",
+        "old occupied body",
+    );
+    write_skill(
+        &incoming,
+        "duplicate-copy",
+        "name: Duplicate\ndescription: Same",
+        "same body",
+    );
+    write_skill(
+        &incoming,
+        "name-new",
+        "name: Shared Name\ndescription: Incoming",
+        "new body",
+    );
+    write_skill(
+        &incoming,
+        "occupied",
+        "name: Different Name\ndescription: Incoming",
+        "new occupied body",
+    );
+    write_skill(
+        &incoming,
+        "new-one",
+        "name: New One\ndescription: New",
+        "new body",
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let duplicate = service
+        .preview_local_import(
+            incoming
+                .join("duplicate-copy")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .await
+        .expect("duplicate preview");
+    assert_eq!(
+        duplicate.classification,
+        ImportClassification::DuplicateContent
+    );
+    assert_eq!(
+        duplicate.target.existing_folder.as_deref(),
+        Some("duplicate-central")
+    );
+    assert!(duplicate.diff.added.is_empty());
+    assert!(duplicate.diff.modified.is_empty());
+    assert!(duplicate.diff.removed.is_empty());
+
+    let name_conflict = service
+        .preview_local_import(incoming.join("name-new").to_string_lossy().into_owned())
+        .await
+        .expect("name conflict preview");
+    assert_eq!(
+        name_conflict.classification,
+        ImportClassification::NameConflict
+    );
+    assert_eq!(
+        name_conflict.target.existing_folder.as_deref(),
+        Some("name-existing")
+    );
+    assert_eq!(name_conflict.diff.modified.len(), 1);
+
+    let folder_conflict = service
+        .preview_local_import(incoming.join("occupied").to_string_lossy().into_owned())
+        .await
+        .expect("folder conflict preview");
+    assert_eq!(
+        folder_conflict.classification,
+        ImportClassification::FolderConflict
+    );
+    assert_eq!(
+        folder_conflict.target.existing_folder.as_deref(),
+        Some("occupied")
+    );
+    assert_eq!(folder_conflict.diff.modified.len(), 1);
+
+    let managed = service
+        .preview_local_import(library.join("name-existing").to_string_lossy().into_owned())
+        .await
+        .expect("managed preview");
+    assert_eq!(managed.classification, ImportClassification::AlreadyManaged);
+    assert_eq!(managed.source.name.as_deref(), Some("Shared Name"));
+    assert!(managed.diff.added.is_empty());
+
+    let first_new = service
+        .preview_local_import(incoming.join("new-one").to_string_lossy().into_owned())
+        .await
+        .expect("first new preview");
+    let second_new = service
+        .preview_local_import(incoming.join("new-one").to_string_lossy().into_owned())
+        .await
+        .expect("second new preview");
+    assert_eq!(first_new.plan_hash, second_new.plan_hash);
+    assert_eq!(first_new.baseline_hash, second_new.baseline_hash);
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_uses_a_live_read_only_central_baseline_not_stale_index_content() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    write_skill(
+        &library,
+        "indexed",
+        "name: Original\ndescription: Original",
+        "original body",
+    );
+    write_skill(
+        &incoming,
+        "external",
+        "name: Original\ndescription: Original",
+        "original body",
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service
+        .scan_library()
+        .await
+        .expect("index original content");
+    write_skill(
+        &library,
+        "indexed",
+        "name: Changed\ndescription: Changed",
+        "changed body",
+    );
+    let central_before = manifest_for_test(&library);
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let preview = service
+        .preview_local_import(incoming.join("external").to_string_lossy().into_owned())
+        .await
+        .expect("preview against live central contents");
+
+    assert_eq!(preview.classification, ImportClassification::New);
+    assert_eq!(manifest_for_test(&library), central_before);
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_reads_a_fresh_snapshot_for_an_indexed_managed_skill() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    fs::create_dir(&library).expect("create library");
+    write_skill(
+        &library,
+        "managed",
+        "name: Managed\ndescription: Indexed description",
+        "indexed body",
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("initial scan");
+    let indexed_summary = service
+        .list_skills()
+        .await
+        .expect("indexed skills")
+        .into_iter()
+        .find(|skill| skill.folder == "managed")
+        .expect("managed skill indexed");
+    let indexed_detail = service
+        .get_skill(&indexed_summary.id)
+        .await
+        .expect("indexed detail");
+
+    write_skill(
+        &library,
+        "managed",
+        "name: Managed Current\ndescription: Current description",
+        "current body",
+    );
+    fs::create_dir_all(library.join("managed/references")).expect("references");
+    fs::write(library.join("managed/references/current.txt"), "current")
+        .expect("current reference");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let preview = service
+        .preview_local_import(library.join("managed").to_string_lossy().into_owned())
+        .await
+        .expect("managed preview");
+
+    assert_eq!(preview.classification, ImportClassification::AlreadyManaged);
+    assert_eq!(preview.source.name.as_deref(), Some("Managed Current"));
+    assert_eq!(
+        preview.source.description.as_deref(),
+        Some("Current description")
+    );
+    assert_eq!(preview.source.file_count, 2);
+    assert_eq!(preview.source.files.len(), 2);
+    assert!(
+        preview
+            .source
+            .files
+            .iter()
+            .any(|file| file.relative_path == "references/current.txt")
+    );
+    assert_ne!(
+        Some(preview.source.manifest_hash.as_str()),
+        indexed_detail.current_manifest_hash.as_deref(),
+    );
+    let detail_after = service
+        .get_skill(&indexed_summary.id)
+        .await
+        .expect("detail after preview");
+    assert_eq!(
+        detail_after.current_manifest_hash,
+        indexed_detail.current_manifest_hash
+    );
+    assert_eq!(detail_after.revisions.len(), indexed_detail.revisions.len());
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_reads_an_unindexed_first_level_central_skill_without_writes() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    fs::create_dir(&library).expect("create library");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan empty library");
+
+    write_skill(
+        &library,
+        "unindexed",
+        "name: Unindexed\ndescription: Not scanned yet",
+        "body",
+    );
+    fs::create_dir_all(library.join("unindexed/assets")).expect("assets");
+    fs::write(library.join("unindexed/assets/data.txt"), "asset").expect("asset");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let preview = service
+        .preview_local_import(library.join("unindexed").to_string_lossy().into_owned())
+        .await
+        .expect("unindexed managed preview");
+
+    assert_eq!(preview.classification, ImportClassification::AlreadyManaged);
+    assert_eq!(preview.source.folder, "unindexed");
+    assert_eq!(preview.source.name.as_deref(), Some("Unindexed"));
+    assert_eq!(preview.source.file_count, 2);
+    assert_eq!(preview.source.files.len(), 2);
+    assert_eq!(preview.source.manifest_hash.len(), 64);
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_rejects_the_central_root_and_managed_skill_subdirectories() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    fs::create_dir(&library).expect("create library");
+    write_skill(
+        &library,
+        "managed",
+        "name: Managed\ndescription: Managed",
+        "body",
+    );
+    fs::create_dir_all(library.join("managed/references")).expect("references");
+    fs::write(library.join("managed/references/nested.txt"), "nested").expect("nested");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let root_error = service
+        .preview_local_import(library.to_string_lossy().into_owned())
+        .await
+        .expect_err("central root rejected");
+    assert_eq!(root_error.code(), "SKILL_INVALID");
+    let nested_error = service
+        .preview_local_import(
+            library
+                .join("managed/references")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .await
+        .expect_err("managed subdirectory rejected");
+    assert_eq!(nested_error.code(), "SKILL_INVALID");
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_rejects_a_continuously_changing_managed_skill_without_writes() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    fs::create_dir(&library).expect("create library");
+    write_skill(
+        &library,
+        "moving",
+        "name: Moving Managed\ndescription: Moving",
+        "body",
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let baseline = SkillHubService::new(database.pool().clone());
+    baseline
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    baseline.scan_library().await.expect("initial scan");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+    let hook = Arc::new(|attempt: usize, skill_root: &std::path::Path| {
+        if skill_root.ends_with("moving") {
+            fs::write(skill_root.join("moving.txt"), format!("version-{attempt}"))
+                .expect("mutate managed source");
+        }
+    });
+    let service = SkillHubService::with_config_and_hook(
+        database.pool().clone(),
+        ScanConfig {
+            stability_attempts: 3,
+            ..ScanConfig::default()
+        },
+        hook,
+    );
+
+    let error = service
+        .preview_local_import(library.join("moving").to_string_lossy().into_owned())
+        .await
+        .expect_err("changing managed source rejected");
+
+    assert_eq!(error.code(), "CONTENT_UPDATING");
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_import_preview_diff_detects_executable_only_manifest_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    for root in [&library, &incoming] {
+        write_skill(
+            root,
+            "exec-skill",
+            "name: Exec Skill\ndescription: Executable diff",
+            "body",
+        );
+        fs::create_dir_all(root.join("exec-skill/scripts")).expect("scripts");
+        fs::write(
+            root.join("exec-skill/scripts/run.sh"),
+            "#!/bin/sh\necho safe\n",
+        )
+        .expect("script");
+    }
+    fs::set_permissions(
+        library.join("exec-skill/scripts/run.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("central mode");
+    fs::set_permissions(
+        incoming.join("exec-skill/scripts/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("source mode");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan");
+
+    let preview = service
+        .preview_local_import(incoming.join("exec-skill").to_string_lossy().into_owned())
+        .await
+        .expect("executable diff preview");
+
+    assert_eq!(preview.classification, ImportClassification::FolderConflict);
+    assert_ne!(
+        Some(preview.source.manifest_hash.as_str()),
+        preview.target.existing_manifest_hash.as_deref(),
+    );
+    assert_eq!(preview.diff.modified.len(), 1);
+    assert_eq!(preview.diff.modified[0].relative_path, "scripts/run.sh");
+    assert_eq!(preview.diff.modified[0].source_executable, Some(true));
+    assert_eq!(preview.diff.modified[0].target_executable, Some(false));
+    assert_eq!(
+        preview.diff.modified[0].source_kind.as_deref(),
+        Some("script")
+    );
+    assert_eq!(
+        preview.diff.modified[0].target_kind.as_deref(),
+        Some("script")
+    );
+    assert_eq!(preview.diff.modified[0].source_previewable, Some(true));
+    assert_eq!(preview.diff.modified[0].target_previewable, Some(true));
+}
+
+#[tokio::test]
+async fn local_import_preview_rejects_continuously_changing_source_without_plan_or_db_writes() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    write_skill(
+        &incoming,
+        "moving",
+        "name: Moving\ndescription: Moving",
+        "body",
+    );
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let baseline = SkillHubService::new(database.pool().clone());
+    baseline
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    baseline.scan_library().await.expect("scan empty library");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+    let hook = Arc::new(|attempt: usize, source_root: &std::path::Path| {
+        fs::write(source_root.join("moving.txt"), format!("version-{attempt}"))
+            .expect("mutate import source");
+    });
+    let service = SkillHubService::with_config_and_hook(
+        database.pool().clone(),
+        ScanConfig {
+            stability_attempts: 3,
+            ..ScanConfig::default()
+        },
+        hook,
+    );
+
+    let error = service
+        .preview_local_import(incoming.join("moving").to_string_lossy().into_owned())
+        .await
+        .expect_err("changing source rejected");
+
+    assert_eq!(error.code(), "CONTENT_UPDATING");
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[tokio::test]
+async fn local_import_preview_rejects_invalid_sources_and_enforces_scan_limits() {
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    fs::create_dir(incoming.join("missing-skill-file")).expect("missing fixture");
+    write_skill(
+        &incoming,
+        "bad-yaml",
+        "name: [\ndescription: malformed",
+        "body",
+    );
+    write_skill(
+        &incoming,
+        "empty-name",
+        "name: '   '\ndescription: present",
+        "body",
+    );
+    write_skill(
+        &incoming,
+        "empty-description",
+        "name: Present\ndescription: '   '",
+        "body",
+    );
+    write_skill(
+        &incoming,
+        "large-file",
+        "name: Large\ndescription: Large",
+        "body",
+    );
+    fs::write(incoming.join("large-file/payload.bin"), vec![0_u8; 256]).expect("large payload");
+    write_skill(
+        &incoming,
+        "too-many",
+        "name: Count\ndescription: Count",
+        "body",
+    );
+    fs::write(incoming.join("too-many/extra.txt"), "extra").expect("extra file");
+    write_skill(
+        &incoming,
+        "too-much-total",
+        "name: Total\ndescription: Total",
+        &"x".repeat(160),
+    );
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan empty library");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    for folder in [
+        "missing-skill-file",
+        "bad-yaml",
+        "empty-name",
+        "empty-description",
+    ] {
+        let error = service
+            .preview_local_import(incoming.join(folder).to_string_lossy().into_owned())
+            .await
+            .expect_err("invalid source rejected");
+        assert_eq!(error.code(), "SKILL_INVALID", "fixture {folder}");
+    }
+
+    let file_limited = SkillHubService::with_config(
+        database.pool().clone(),
+        ScanConfig {
+            max_file_bytes: 128,
+            ..ScanConfig::default()
+        },
+    );
+    let error = file_limited
+        .preview_local_import(incoming.join("large-file").to_string_lossy().into_owned())
+        .await
+        .expect_err("large file rejected");
+    assert_eq!(error.code(), "FILE_TOO_LARGE");
+
+    let count_limited = SkillHubService::with_config(
+        database.pool().clone(),
+        ScanConfig {
+            max_files: 1,
+            ..ScanConfig::default()
+        },
+    );
+    let error = count_limited
+        .preview_local_import(incoming.join("too-many").to_string_lossy().into_owned())
+        .await
+        .expect_err("file count rejected");
+    assert_eq!(error.code(), "FILE_LIMIT_EXCEEDED");
+
+    let total_limited = SkillHubService::with_config(
+        database.pool().clone(),
+        ScanConfig {
+            max_total_bytes: 128,
+            ..ScanConfig::default()
+        },
+    );
+    let error = total_limited
+        .preview_local_import(
+            incoming
+                .join("too-much-total")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .await
+        .expect_err("total size rejected");
+    assert_eq!(error.code(), "FILE_LIMIT_EXCEEDED");
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_import_preview_rejects_links_and_treats_scripts_and_urls_as_inert_data() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let directory = tempdir().expect("temporary directory");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    let outside = directory.path().join("outside.txt");
+    let sentinel = directory.path().join("must-not-exist");
+    fs::create_dir(&library).expect("create library");
+    fs::create_dir(&incoming).expect("create incoming");
+    fs::write(&outside, "secret").expect("outside file");
+    write_skill(
+        &incoming,
+        "linked",
+        "name: Linked\ndescription: Linked",
+        "body",
+    );
+    symlink(&outside, incoming.join("linked/outside-link")).expect("create escaping symlink");
+    write_skill(
+        &incoming,
+        "inert",
+        "name: Inert\ndescription: https://example.invalid/never-fetch",
+        "URL and HTML <script> remain plain text.",
+    );
+    fs::create_dir(incoming.join("inert/scripts")).expect("scripts directory");
+    let script_path = incoming.join("inert/scripts/run.sh");
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+    )
+    .expect("script fixture");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("executable mode");
+    symlink(incoming.join("inert"), incoming.join("root-link")).expect("source root symlink");
+
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure");
+    service.scan_library().await.expect("scan empty library");
+    let facts_before = sqlite_fact_counts(database.pool()).await;
+
+    let link_error = service
+        .preview_local_import(incoming.join("linked").to_string_lossy().into_owned())
+        .await
+        .expect_err("escaping link rejected");
+    assert_eq!(link_error.code(), "PATH_ESCAPE");
+    let root_link_error = service
+        .preview_local_import(incoming.join("root-link").to_string_lossy().into_owned())
+        .await
+        .expect_err("root link rejected");
+    assert_eq!(root_link_error.code(), "SYMLINK_UNSUPPORTED");
+
+    let preview = service
+        .preview_local_import(incoming.join("inert").to_string_lossy().into_owned())
+        .await
+        .expect("inert data preview");
+    let script = preview
+        .source
+        .files
+        .iter()
+        .find(|file| file.relative_path == "scripts/run.sh")
+        .expect("script included in manifest");
+    assert_eq!(script.kind, "script");
+    assert!(script.executable);
+    assert!(script.previewable);
+    assert!(!sentinel.exists(), "preview must never execute scripts");
+    assert_eq!(sqlite_fact_counts(database.pool()).await, facts_before);
+}
+
+#[test]
+fn import_preview_tokens_are_opaque_bounded_expiring_and_cancellable() {
+    let ttl = std::time::Duration::from_secs(300);
+    let now = std::time::Instant::now();
+    let mut store = ImportPlanStore::new(ttl, 2);
+    let binding = |suffix: &str| ImportPlanBinding {
+        source_identity: format!("source-{suffix}"),
+        source_manifest_hash: format!("manifest-{suffix}"),
+        library_id: "library".to_string(),
+        library_identity: "library-identity".to_string(),
+        baseline_hash: format!("baseline-{suffix}"),
+        plan_hash: format!("plan-{suffix}"),
+    };
+
+    let first = store.insert_at(binding("one"), now);
+    let second = store.insert_at(binding("two"), now + std::time::Duration::from_secs(1));
+    let third_binding = binding("three");
+    let third = store.insert_at(
+        third_binding.clone(),
+        now + std::time::Duration::from_secs(2),
+    );
+
+    assert_ne!(first.token, second.token);
+    assert_ne!(second.token, third.token);
+    assert_eq!(first.token.split('-').count(), 5);
+    assert_eq!(store.len(), 2);
+    assert!(!store.contains_at(&first.token, now + std::time::Duration::from_secs(2)));
+    assert_eq!(
+        store.get_at(&third.token, now + std::time::Duration::from_secs(2)),
+        Some(third_binding)
+    );
+    let mut restarted = ImportPlanStore::new(ttl, 2);
+    assert!(!restarted.contains_at(&third.token, now));
+    assert!(store.cancel(&second.token));
+    assert!(!store.cancel(&second.token));
+    assert!(!store.contains_at(&third.token, now + std::time::Duration::from_secs(2) + ttl,));
+    assert_eq!(store.len(), 0);
+    assert!(store.is_empty());
 }
 
 #[tokio::test]
@@ -1234,6 +2086,8 @@ fn command_boundary_types_and_registered_command_names_are_stable() {
         "skill_hub_list_skills",
         "skill_hub_get_skill",
         "skill_hub_preview_file",
+        "skill_hub_preview_local_import",
+        "skill_hub_cancel_import_preview",
     ] {
         assert_eq!(
             lib_source

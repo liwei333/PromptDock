@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText }));
 
 import {
+  chooseLocalSkillDirectory,
   chooseSkillLibraryDirectory,
   copySkillLibraryPath,
   skillHubApi,
@@ -25,7 +26,7 @@ describe("Skill Hub typed IPC", () => {
     writeText.mockResolvedValue(undefined);
   });
 
-  it("uses the six narrow Rust command names and exact camelCase payloads", async () => {
+  it("uses the narrow Rust command names and exact camelCase payloads", async () => {
     await skillHubApi.getLibrary();
     await skillHubApi.configureLibrary("/tmp/中央库");
     await skillHubApi.scanLibrary();
@@ -35,6 +36,8 @@ describe("Skill Hub typed IPC", () => {
     });
     await skillHubApi.getSkill("skill-1");
     await skillHubApi.previewFile("skill-1", "references/guide.md");
+    await skillHubApi.previewLocalImport("/tmp/incoming/skill-one");
+    await skillHubApi.cancelImportPreview("preview-token");
 
     expect(invoke.mock.calls).toEqual([
       ["skill_hub_get_library"],
@@ -54,6 +57,8 @@ describe("Skill Hub typed IPC", () => {
         "skill_hub_preview_file",
         { skillId: "skill-1", relativePath: "references/guide.md" },
       ],
+      ["skill_hub_preview_local_import", { path: "/tmp/incoming/skill-one" }],
+      ["skill_hub_cancel_import_preview", { token: "preview-token" }],
     ]);
   });
 
@@ -65,6 +70,23 @@ describe("Skill Hub typed IPC", () => {
 
     expect(open).toHaveBeenCalledWith({
       title: "选择中央 Skill 库",
+      multiple: false,
+      directory: true,
+    });
+  });
+
+  it("uses a dedicated native directory picker for one local Skill", async () => {
+    open
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("/tmp/incoming/skill");
+
+    await expect(chooseLocalSkillDirectory()).resolves.toBeNull();
+    await expect(chooseLocalSkillDirectory()).resolves.toBe(
+      "/tmp/incoming/skill",
+    );
+
+    expect(open).toHaveBeenLastCalledWith({
+      title: "选择要预览导入的本地 Skill",
       multiple: false,
       directory: true,
     });
