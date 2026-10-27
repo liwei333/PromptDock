@@ -1,0 +1,1319 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    io::{Read, Write},
+    path::{Component, Path},
+};
+
+#[cfg(test)]
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, Metadata, OpenOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::domain::errors::AppError;
+
+use super::{
+    domain::{
+        ImportOperation, ImportOperationKind, ImportOperationState, ImportOperationTransition,
+    },
+    import_backup::{
+        FrozenSkillFile, FrozenSourceManifest, ValidatedBinding, revalidate_current_facts,
+        validate_binding, verify_existing_backed_up_checkpoint,
+    },
+    import_persistence::{
+        ImmutablePublishFault, PersistenceError, open_control_root, open_or_create_dir,
+        publish_immutable_file, read_immutable_file, sync_dir,
+    },
+    repositories::SkillHubRepository,
+    security::{open_verified_root, same_cap_identity, validate_relative_path, verify_stored_root},
+    services::SkillHubService,
+};
+
+const STAGED_SCHEMA_VERSION: u32 = 1;
+const STAGED_CHECKPOINT_VERSION: u32 = 1;
+const STAGED_FILE_NAME: &str = "staged.json";
+const MAX_STAGED_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageFault {
+    None,
+    #[cfg(test)]
+    CandidateSetup,
+    #[cfg(test)]
+    CopyWrite,
+    #[cfg(test)]
+    FileSync,
+    #[cfg(test)]
+    CheckpointWrite,
+    #[cfg(test)]
+    CheckpointPublish,
+    #[cfg(test)]
+    CheckpointReadBack,
+    #[cfg(test)]
+    Cleanup,
+}
+
+#[cfg(test)]
+type AfterCopyHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>;
+
+#[cfg(test)]
+type BeforePublishHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>;
+
+#[derive(Clone)]
+struct StageOptions {
+    fault: StageFault,
+    #[cfg(test)]
+    after_copy: Option<AfterCopyHook>,
+    #[cfg(test)]
+    before_publish: Option<BeforePublishHook>,
+    #[cfg(test)]
+    publish_barrier: Option<Arc<Barrier>>,
+    #[cfg(test)]
+    wait_for_publication: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+    #[cfg(test)]
+    signal_publication: Option<mpsc::Sender<()>>,
+    #[cfg(test)]
+    wait_after_publication: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+}
+
+impl StageOptions {
+    fn normal() -> Self {
+        Self {
+            fault: StageFault::None,
+            #[cfg(test)]
+            after_copy: None,
+            #[cfg(test)]
+            before_publish: None,
+            #[cfg(test)]
+            publish_barrier: None,
+            #[cfg(test)]
+            wait_for_publication: None,
+            #[cfg(test)]
+            signal_publication: None,
+            #[cfg(test)]
+            wait_after_publication: None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageTestFault {
+    CandidateSetup,
+    CopyWrite,
+    FileSync,
+    CheckpointWrite,
+    CheckpointPublish,
+    CheckpointReadBack,
+}
+
+#[cfg(test)]
+pub(crate) enum StageTestRaceRole {
+    Winner {
+        barrier: Arc<Barrier>,
+        published: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    },
+    Loser {
+        barrier: Arc<Barrier>,
+        published: Arc<Mutex<mpsc::Receiver<()>>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompletedState {
+    BackedUp,
+    Staged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupDisposition {
+    TargetAbsent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackedUpRecoveryMetadata {
+    schema_version: u32,
+    journal_version: u32,
+    journal_path: String,
+    journal_sha256: String,
+    backup_disposition: BackupDisposition,
+    last_completed_state: CompletedState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedRecoveryMetadata {
+    schema_version: u32,
+    last_completed_state: CompletedState,
+    backup_disposition: BackupDisposition,
+    journal_version: u32,
+    journal_path: String,
+    journal_sha256: String,
+    staged_checkpoint_version: u32,
+    staged_checkpoint_path: String,
+    staged_checkpoint_sha256: String,
+    staging_path: String,
+    staging_manifest_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedCheckpoint {
+    schema_version: u32,
+    checkpoint_version: u32,
+    operation_id: String,
+    kind: ImportOperationKind,
+    previous: PreviousCheckpoint,
+    last_completed_state: CompletedState,
+    candidate: StagedCandidate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviousCheckpoint {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedCandidate {
+    relative_path: String,
+    manifest_hash: String,
+    file_count: usize,
+    total_bytes: u64,
+    files: Vec<FrozenSkillFile>,
+}
+
+pub(crate) async fn checkpoint_import_staged(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+) -> Result<ImportOperation, AppError> {
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions::normal(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_staged_with_fault(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    fault: StageTestFault,
+) -> Result<ImportOperation, AppError> {
+    let fault = match fault {
+        StageTestFault::CandidateSetup => StageFault::CandidateSetup,
+        StageTestFault::CopyWrite => StageFault::CopyWrite,
+        StageTestFault::FileSync => StageFault::FileSync,
+        StageTestFault::CheckpointWrite => StageFault::CheckpointWrite,
+        StageTestFault::CheckpointPublish => StageFault::CheckpointPublish,
+        StageTestFault::CheckpointReadBack => StageFault::CheckpointReadBack,
+    };
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions {
+            fault,
+            after_copy: None,
+            before_publish: None,
+            publish_barrier: None,
+            wait_for_publication: None,
+            signal_publication: None,
+            wait_after_publication: None,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_staged_with_after_copy_hook<F>(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    hook: F,
+) -> Result<ImportOperation, AppError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions {
+            fault: StageFault::None,
+            after_copy: Some(Arc::new(Mutex::new(Some(Box::new(hook))))),
+            before_publish: None,
+            publish_barrier: None,
+            wait_for_publication: None,
+            signal_publication: None,
+            wait_after_publication: None,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_staged_with_publish_barrier(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    barrier: Arc<Barrier>,
+) -> Result<ImportOperation, AppError> {
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions {
+            fault: StageFault::None,
+            after_copy: None,
+            before_publish: None,
+            publish_barrier: Some(barrier),
+            wait_for_publication: None,
+            signal_publication: None,
+            wait_after_publication: None,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_staged_with_race_role(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    role: StageTestRaceRole,
+) -> Result<ImportOperation, AppError> {
+    let options = match role {
+        StageTestRaceRole::Winner {
+            barrier,
+            published,
+            release,
+        } => StageOptions {
+            fault: StageFault::None,
+            after_copy: None,
+            before_publish: None,
+            publish_barrier: Some(barrier),
+            wait_for_publication: None,
+            signal_publication: Some(published),
+            wait_after_publication: Some(release),
+        },
+        StageTestRaceRole::Loser { barrier, published } => StageOptions {
+            fault: StageFault::Cleanup,
+            after_copy: None,
+            before_publish: None,
+            publish_barrier: Some(barrier),
+            wait_for_publication: Some(published),
+            signal_publication: None,
+            wait_after_publication: None,
+        },
+    };
+    checkpoint_import_staged_inner(service, repository, control_root, operation_id, options).await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_staged_with_before_publish_hook<F>(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    hook: F,
+) -> Result<ImportOperation, AppError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions {
+            fault: StageFault::None,
+            after_copy: None,
+            before_publish: Some(Arc::new(Mutex::new(Some(Box::new(hook))))),
+            publish_barrier: None,
+            wait_for_publication: None,
+            signal_publication: None,
+            wait_after_publication: None,
+        },
+    )
+    .await
+}
+
+async fn checkpoint_import_staged_inner(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    options: StageOptions,
+) -> Result<ImportOperation, AppError> {
+    let parsed_operation_id = Uuid::parse_str(operation_id).map_err(|_| staging_invalid())?;
+    let canonical_operation_id = parsed_operation_id.to_string();
+    if canonical_operation_id != operation_id {
+        return Err(staging_invalid());
+    }
+
+    let operation = repository
+        .get_import_operation(operation_id)
+        .await?
+        .ok_or(AppError::NotFound("导入操作"))?;
+    if !matches!(
+        operation.state,
+        ImportOperationState::BackedUp | ImportOperationState::Staged
+    ) {
+        return Err(state_conflict());
+    }
+    let binding = validate_binding(&operation).map_err(|_| staging_invalid())?;
+    let journal = verify_existing_backed_up_checkpoint(control_root, &operation)
+        .await
+        .map_err(|_| staging_invalid())?;
+
+    if operation.state == ImportOperationState::Staged {
+        let checkpoint_bytes = load_staged_checkpoint(control_root, operation_id)
+            .await?
+            .ok_or_else(staging_invalid)?;
+        let checkpoint = validate_checkpoint_and_candidate(
+            control_root,
+            &operation,
+            &binding,
+            &journal.relative_path,
+            &journal.sha256,
+            &checkpoint_bytes,
+        )
+        .await?;
+        let expected_metadata = staged_recovery_metadata(
+            operation_id,
+            &journal.relative_path,
+            &journal.sha256,
+            &checkpoint,
+            &checkpoint_bytes,
+        );
+        validate_staged_recovery(&operation.recovery_metadata, &expected_metadata)?;
+        return Ok(operation);
+    }
+
+    validate_backed_up_recovery(
+        &operation.recovery_metadata,
+        &journal.relative_path,
+        &journal.sha256,
+    )?;
+    revalidate_current_facts(service, &operation, &binding)
+        .await
+        .map_err(|_| base_stale())?;
+
+    let mut owned_candidate: Option<(String, String)> = None;
+    let checkpoint_bytes = match load_staged_checkpoint(control_root, operation_id).await? {
+        Some(bytes) => bytes,
+        None => {
+            let candidate_id = Uuid::new_v4().to_string();
+            let candidate_path = copy_candidate(
+                control_root,
+                operation_id,
+                &candidate_id,
+                &binding.source,
+                options.clone(),
+            )
+            .await?;
+            owned_candidate = Some((candidate_id.clone(), candidate_path.clone()));
+            if let Err(error) =
+                verify_candidate(control_root, operation_id, &binding.source, &candidate_path).await
+            {
+                cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault)
+                    .await?;
+                return Err(error);
+            }
+            if revalidate_current_facts(service, &operation, &binding)
+                .await
+                .is_err()
+            {
+                cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault)
+                    .await?;
+                return Err(base_stale());
+            }
+            let proposed = build_checkpoint(
+                &operation,
+                &binding.source,
+                &journal.relative_path,
+                &journal.sha256,
+                candidate_path,
+            );
+            let proposed_bytes = serde_json::to_vec(&proposed).map_err(|_| staging_invalid())?;
+            match publish_staged_checkpoint(
+                control_root,
+                operation_id,
+                proposed_bytes,
+                options.clone(),
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if load_staged_checkpoint(control_root, operation_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        cleanup_owned_candidate(
+                            control_root,
+                            operation_id,
+                            &candidate_id,
+                            options.fault,
+                        )
+                        .await?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    };
+
+    let checkpoint = match validate_checkpoint_and_candidate(
+        control_root,
+        &operation,
+        &binding,
+        &journal.relative_path,
+        &journal.sha256,
+        &checkpoint_bytes,
+    )
+    .await
+    {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            if let Some((candidate_id, _)) = &owned_candidate {
+                cleanup_owned_candidate(control_root, operation_id, candidate_id, options.fault)
+                    .await?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some((candidate_id, candidate_path)) = owned_candidate
+        && checkpoint.candidate.relative_path != candidate_path
+    {
+        cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault).await?;
+    }
+    revalidate_current_facts(service, &operation, &binding)
+        .await
+        .map_err(|_| base_stale())?;
+
+    let recovery = staged_recovery_metadata(
+        operation_id,
+        &journal.relative_path,
+        &journal.sha256,
+        &checkpoint,
+        &checkpoint_bytes,
+    );
+    let recovery_value = serde_json::to_value(&recovery).map_err(|_| staging_invalid())?;
+    match repository
+        .transition_import_operation(
+            operation_id,
+            ImportOperationTransition {
+                expected_state: ImportOperationState::BackedUp,
+                next_state: ImportOperationState::Staged,
+                recovery_metadata: recovery_value,
+                failure: None,
+            },
+        )
+        .await
+    {
+        Ok(updated) => Ok(updated),
+        Err(error) if error.code() == "IMPORT_STATE_CONFLICT" => {
+            let current = repository
+                .get_import_operation(operation_id)
+                .await?
+                .ok_or(AppError::NotFound("导入操作"))?;
+            if current.state != ImportOperationState::Staged || current.binding != operation.binding
+            {
+                return Err(error);
+            }
+            validate_staged_recovery(&current.recovery_metadata, &recovery)?;
+            Ok(current)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn build_checkpoint(
+    operation: &ImportOperation,
+    source: &FrozenSourceManifest,
+    journal_path: &str,
+    journal_sha256: &str,
+    candidate_path: String,
+) -> StagedCheckpoint {
+    StagedCheckpoint {
+        schema_version: STAGED_SCHEMA_VERSION,
+        checkpoint_version: STAGED_CHECKPOINT_VERSION,
+        operation_id: operation.id.clone(),
+        kind: ImportOperationKind::Import,
+        previous: PreviousCheckpoint {
+            path: journal_path.to_string(),
+            sha256: journal_sha256.to_string(),
+        },
+        last_completed_state: CompletedState::Staged,
+        candidate: StagedCandidate {
+            relative_path: candidate_path,
+            manifest_hash: source.manifest_hash.clone(),
+            file_count: source.file_count,
+            total_bytes: source.total_bytes,
+            files: source.files.clone(),
+        },
+    }
+}
+
+fn staged_recovery_metadata(
+    operation_id: &str,
+    journal_path: &str,
+    journal_sha256: &str,
+    checkpoint: &StagedCheckpoint,
+    checkpoint_bytes: &[u8],
+) -> StagedRecoveryMetadata {
+    StagedRecoveryMetadata {
+        schema_version: STAGED_SCHEMA_VERSION,
+        last_completed_state: CompletedState::Staged,
+        backup_disposition: BackupDisposition::TargetAbsent,
+        journal_version: 1,
+        journal_path: journal_path.to_string(),
+        journal_sha256: journal_sha256.to_string(),
+        staged_checkpoint_version: STAGED_CHECKPOINT_VERSION,
+        staged_checkpoint_path: format!("skill_hub/journals/{operation_id}/{STAGED_FILE_NAME}"),
+        staged_checkpoint_sha256: sha256_hex(checkpoint_bytes),
+        staging_path: checkpoint.candidate.relative_path.clone(),
+        staging_manifest_hash: checkpoint.candidate.manifest_hash.clone(),
+    }
+}
+
+fn validate_backed_up_recovery(
+    value: &Value,
+    journal_path: &str,
+    journal_sha256: &str,
+) -> Result<(), AppError> {
+    let actual: BackedUpRecoveryMetadata =
+        serde_json::from_value(value.clone()).map_err(|_| staging_invalid())?;
+    let expected = BackedUpRecoveryMetadata {
+        schema_version: STAGED_SCHEMA_VERSION,
+        journal_version: 1,
+        journal_path: journal_path.to_string(),
+        journal_sha256: journal_sha256.to_string(),
+        backup_disposition: BackupDisposition::TargetAbsent,
+        last_completed_state: CompletedState::BackedUp,
+    };
+    if actual != expected || !valid_sha256(&actual.journal_sha256) {
+        return Err(staging_invalid());
+    }
+    Ok(())
+}
+
+fn validate_staged_recovery(
+    value: &Value,
+    expected: &StagedRecoveryMetadata,
+) -> Result<(), AppError> {
+    let actual: StagedRecoveryMetadata =
+        serde_json::from_value(value.clone()).map_err(|_| staging_invalid())?;
+    if actual != *expected
+        || !valid_sha256(&actual.journal_sha256)
+        || !valid_sha256(&actual.staged_checkpoint_sha256)
+        || !valid_sha256(&actual.staging_manifest_hash)
+    {
+        return Err(staging_invalid());
+    }
+    Ok(())
+}
+
+async fn load_staged_checkpoint(
+    control_root: &Path,
+    operation_id: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let control_root = control_root.to_path_buf();
+    let operation_id = operation_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let skill_hub =
+            open_or_create_dir(&root, "skill_hub", false).map_err(map_persistence_error)?;
+        let journals =
+            open_or_create_dir(&skill_hub, "journals", false).map_err(map_persistence_error)?;
+        let operation =
+            open_or_create_dir(&journals, &operation_id, false).map_err(map_persistence_error)?;
+        read_immutable_file(&operation, STAGED_FILE_NAME, MAX_STAGED_CHECKPOINT_BYTES)
+            .map_err(map_persistence_error)
+    })
+    .await
+    .map_err(|_| staging_io())?
+}
+
+async fn publish_staged_checkpoint(
+    control_root: &Path,
+    operation_id: &str,
+    expected_bytes: Vec<u8>,
+    options: StageOptions,
+) -> Result<Vec<u8>, AppError> {
+    let control_root = control_root.to_path_buf();
+    let operation_id = operation_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let skill_hub =
+            open_or_create_dir(&root, "skill_hub", false).map_err(map_persistence_error)?;
+        let journals =
+            open_or_create_dir(&skill_hub, "journals", false).map_err(map_persistence_error)?;
+        let operation =
+            open_or_create_dir(&journals, &operation_id, false).map_err(map_persistence_error)?;
+        let publish_fault = match options.fault {
+            StageFault::None => ImmutablePublishFault::None,
+            #[cfg(test)]
+            StageFault::CandidateSetup | StageFault::CopyWrite | StageFault::FileSync => {
+                ImmutablePublishFault::None
+            }
+            #[cfg(test)]
+            StageFault::Cleanup => ImmutablePublishFault::None,
+            #[cfg(test)]
+            StageFault::CheckpointWrite => ImmutablePublishFault::Write,
+            #[cfg(test)]
+            StageFault::CheckpointPublish => ImmutablePublishFault::Publish,
+            #[cfg(test)]
+            StageFault::CheckpointReadBack => ImmutablePublishFault::ReadBack,
+        };
+        let publication = publish_immutable_file(
+            &operation,
+            STAGED_FILE_NAME,
+            ".staged-",
+            &expected_bytes,
+            MAX_STAGED_CHECKPOINT_BYTES,
+            publish_fault,
+            || {
+                #[cfg(test)]
+                if let Some(barrier) = &options.publish_barrier {
+                    barrier.wait();
+                }
+                #[cfg(test)]
+                if let Some(receiver) = &options.wait_for_publication {
+                    receiver
+                        .lock()
+                        .map_err(|_| PersistenceError::Io)?
+                        .recv()
+                        .map_err(|_| PersistenceError::Io)?;
+                }
+                #[cfg(test)]
+                if let Some(hook) = &options.before_publish {
+                    let hook = hook
+                        .lock()
+                        .map_err(|_| PersistenceError::Io)?
+                        .take()
+                        .ok_or(PersistenceError::Io)?;
+                    hook();
+                }
+                Ok(())
+            },
+        )
+        .map_err(map_persistence_error)?;
+        #[cfg(test)]
+        if publication.created {
+            if let Some(sender) = &options.signal_publication {
+                sender.send(()).map_err(|_| staging_io())?;
+            }
+            if let Some(receiver) = &options.wait_after_publication {
+                receiver
+                    .lock()
+                    .map_err(|_| staging_io())?
+                    .recv()
+                    .map_err(|_| staging_io())?;
+            }
+        }
+        Ok(publication.bytes)
+    })
+    .await
+    .map_err(|_| staging_io())?
+}
+
+async fn validate_checkpoint_and_candidate(
+    control_root: &Path,
+    operation: &ImportOperation,
+    binding: &ValidatedBinding,
+    journal_path: &str,
+    journal_sha256: &str,
+    bytes: &[u8],
+) -> Result<StagedCheckpoint, AppError> {
+    let checkpoint: StagedCheckpoint =
+        serde_json::from_slice(bytes).map_err(|_| staging_invalid())?;
+    if serde_json::to_vec(&checkpoint).map_err(|_| staging_invalid())? != bytes
+        || checkpoint.schema_version != STAGED_SCHEMA_VERSION
+        || checkpoint.checkpoint_version != STAGED_CHECKPOINT_VERSION
+        || checkpoint.operation_id != operation.id
+        || checkpoint.kind != ImportOperationKind::Import
+        || checkpoint.previous.path != journal_path
+        || checkpoint.previous.sha256 != journal_sha256
+        || checkpoint.last_completed_state != CompletedState::Staged
+        || checkpoint.candidate.manifest_hash != binding.source.manifest_hash
+        || checkpoint.candidate.file_count != binding.source.file_count
+        || checkpoint.candidate.total_bytes != binding.source.total_bytes
+        || checkpoint.candidate.files != binding.source.files
+        || !valid_sha256(&checkpoint.previous.sha256)
+    {
+        return Err(staging_invalid());
+    }
+    validate_candidate_path(
+        &checkpoint.candidate.relative_path,
+        &operation.id,
+        &binding.source.folder,
+    )?;
+    verify_candidate(
+        control_root,
+        &operation.id,
+        &binding.source,
+        &checkpoint.candidate.relative_path,
+    )
+    .await?;
+    Ok(checkpoint)
+}
+
+fn validate_candidate_path(
+    relative_path: &str,
+    operation_id: &str,
+    folder: &str,
+) -> Result<String, AppError> {
+    validate_relative_path(relative_path).map_err(|_| staging_invalid())?;
+    let components = relative_path.split('/').collect::<Vec<_>>();
+    if components.len() != 6
+        || components[0] != "skill_hub"
+        || components[1] != "staging"
+        || components[2] != operation_id
+        || components[3] != "candidates"
+        || components[5] != folder
+    {
+        return Err(staging_invalid());
+    }
+    let candidate_id = Uuid::parse_str(components[4]).map_err(|_| staging_invalid())?;
+    if candidate_id.to_string() != components[4] {
+        return Err(staging_invalid());
+    }
+    Ok(candidate_id.to_string())
+}
+
+async fn copy_candidate(
+    control_root: &Path,
+    operation_id: &str,
+    candidate_id: &str,
+    source: &FrozenSourceManifest,
+    options: StageOptions,
+) -> Result<String, AppError> {
+    let control_root = control_root.to_path_buf();
+    let operation_id = operation_id.to_string();
+    let candidate_id = candidate_id.to_string();
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || {
+        copy_candidate_blocking(
+            &control_root,
+            &operation_id,
+            &candidate_id,
+            &source,
+            options,
+        )
+    })
+    .await
+    .map_err(|_| staging_io())?
+}
+
+fn copy_candidate_blocking(
+    control_root: &Path,
+    operation_id: &str,
+    candidate_id: &str,
+    source: &FrozenSourceManifest,
+    options: StageOptions,
+) -> Result<String, AppError> {
+    let canonical_source = verify_stored_root(Path::new(&source.canonical_path), &source.identity)
+        .map_err(|_| base_stale())?;
+    let source_root =
+        open_verified_root(&canonical_source, &source.identity).map_err(|_| base_stale())?;
+
+    let root = open_control_root(control_root).map_err(map_persistence_error)?;
+    let skill_hub = open_or_create_dir(&root, "skill_hub", true).map_err(map_persistence_error)?;
+    let staging = open_or_create_dir(&skill_hub, "staging", true).map_err(map_persistence_error)?;
+    let operation =
+        open_or_create_dir(&staging, operation_id, true).map_err(map_persistence_error)?;
+    let candidates =
+        open_or_create_dir(&operation, "candidates", true).map_err(map_persistence_error)?;
+    let candidate = create_owned_candidate_dir(&candidates, candidate_id)?;
+
+    let result = (|| {
+        #[cfg(test)]
+        if options.fault == StageFault::CandidateSetup {
+            return Err(staging_io());
+        }
+        let destination =
+            open_or_create_dir(&candidate, &source.folder, true).map_err(map_persistence_error)?;
+        for (index, frozen) in source.files.iter().enumerate() {
+            copy_frozen_file(&source_root, &destination, frozen, options.fault)?;
+            #[cfg(not(test))]
+            let _ = index;
+            #[cfg(test)]
+            if index == 0
+                && let Some(hook) = &options.after_copy
+            {
+                let hook = hook
+                    .lock()
+                    .map_err(|_| staging_io())?
+                    .take()
+                    .ok_or_else(staging_io)?;
+                hook();
+            }
+        }
+        sync_dir(&destination).map_err(map_persistence_error)?;
+        sync_dir(&candidate).map_err(map_persistence_error)?;
+        sync_dir(&candidates).map_err(map_persistence_error)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        remove_owned_candidate(&candidates, candidate_id)?;
+        return Err(error);
+    }
+    Ok(format!(
+        "skill_hub/staging/{operation_id}/candidates/{candidate_id}/{}",
+        source.folder
+    ))
+}
+
+fn create_owned_candidate_dir(parent: &Dir, candidate_id: &str) -> Result<Dir, AppError> {
+    let parsed = Uuid::parse_str(candidate_id).map_err(|_| staging_invalid())?;
+    if parsed.to_string() != candidate_id {
+        return Err(staging_invalid());
+    }
+    parent.create_dir(candidate_id).map_err(|_| staging_io())?;
+    let opened = (|| {
+        sync_dir(parent).map_err(map_persistence_error)?;
+        open_or_create_dir(parent, candidate_id, false).map_err(map_persistence_error)
+    })();
+    match opened {
+        Ok(directory) => Ok(directory),
+        Err(error) => {
+            parent
+                .remove_dir(candidate_id)
+                .map_err(|_| cleanup_failed())?;
+            sync_dir(parent).map_err(|_| cleanup_failed())?;
+            Err(error)
+        }
+    }
+}
+
+fn copy_frozen_file(
+    source_root: &Dir,
+    destination_root: &Dir,
+    frozen: &FrozenSkillFile,
+    fault: StageFault,
+) -> Result<(), AppError> {
+    #[cfg(not(test))]
+    let _ = fault;
+    let relative = validate_relative_path(&frozen.relative_path).map_err(|_| staging_invalid())?;
+    let components = relative.components().collect::<Vec<_>>();
+    let mut source_parent = source_root.try_clone().map_err(|_| staging_io())?;
+    let mut destination_parent = destination_root.try_clone().map_err(|_| staging_io())?;
+    for component in &components[..components.len().saturating_sub(1)] {
+        let Component::Normal(name) = component else {
+            return Err(staging_invalid());
+        };
+        source_parent = open_source_directory(&source_parent, name)?;
+        let name = name.to_str().ok_or_else(staging_invalid)?;
+        destination_parent =
+            open_or_create_dir(&destination_parent, name, true).map_err(map_persistence_error)?;
+    }
+    let Some(Component::Normal(file_name)) = components.last() else {
+        return Err(staging_invalid());
+    };
+    let (bytes, permissions) = read_frozen_source_file(&source_parent, file_name, frozen)?;
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    let mut target = destination_parent
+        .open_with(Path::new(file_name), &options)
+        .map_err(|_| staging_io())?;
+    #[cfg(test)]
+    if fault == StageFault::CopyWrite {
+        return Err(staging_io());
+    }
+    target.write_all(&bytes).map_err(|_| staging_io())?;
+    target
+        .set_permissions(permissions)
+        .map_err(|_| staging_io())?;
+    #[cfg(test)]
+    if fault == StageFault::FileSync {
+        return Err(staging_io());
+    }
+    target.sync_all().map_err(|_| staging_io())?;
+    let target_metadata = target.metadata().map_err(|_| staging_io())?;
+    if target_metadata.len() != frozen.size_bytes as u64
+        || is_executable(&target_metadata) != frozen.executable
+    {
+        return Err(staging_invalid());
+    }
+    sync_dir(&destination_parent).map_err(map_persistence_error)
+}
+
+fn open_source_directory(parent: &Dir, name: &OsStr) -> Result<Dir, AppError> {
+    let path = Path::new(name);
+    let before = parent.symlink_metadata(path).map_err(|_| base_stale())?;
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(base_stale());
+    }
+    let directory = parent.open_dir_nofollow(path).map_err(|_| base_stale())?;
+    let after = directory.dir_metadata().map_err(|_| base_stale())?;
+    if !after.is_dir() || !same_cap_identity(&before, &after) {
+        return Err(base_stale());
+    }
+    Ok(directory)
+}
+
+fn read_frozen_source_file(
+    parent: &Dir,
+    name: &OsStr,
+    frozen: &FrozenSkillFile,
+) -> Result<(Vec<u8>, cap_std::fs::Permissions), AppError> {
+    let path = Path::new(name);
+    let before = parent.symlink_metadata(path).map_err(|_| base_stale())?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.len() != frozen.size_bytes as u64
+        || is_executable(&before) != frozen.executable
+    {
+        return Err(base_stale());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = parent.open_with(path, &options).map_err(|_| base_stale())?;
+    let after = file.metadata().map_err(|_| base_stale())?;
+    if !after.is_file()
+        || !same_cap_identity(&before, &after)
+        || after.len() != frozen.size_bytes as u64
+        || is_executable(&after) != frozen.executable
+    {
+        return Err(base_stale());
+    }
+    let mut bytes = Vec::new();
+    file.take((frozen.size_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| base_stale())?;
+    if bytes.len() != frozen.size_bytes as usize || sha256_hex(&bytes) != frozen.sha256 {
+        return Err(base_stale());
+    }
+    Ok((bytes, after.permissions()))
+}
+
+async fn verify_candidate(
+    control_root: &Path,
+    operation_id: &str,
+    source: &FrozenSourceManifest,
+    relative_path: &str,
+) -> Result<(), AppError> {
+    let candidate_id = validate_candidate_path(relative_path, operation_id, &source.folder)?;
+    let control_root = control_root.to_path_buf();
+    let operation_id = operation_id.to_string();
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let candidate = open_candidate_dir(&root, &operation_id, &candidate_id, &source.folder)?;
+        verify_candidate_tree(&candidate, &source)
+    })
+    .await
+    .map_err(|_| staging_io())?
+}
+
+fn open_candidate_dir(
+    root: &Dir,
+    operation_id: &str,
+    candidate_id: &str,
+    folder: &str,
+) -> Result<Dir, AppError> {
+    let skill_hub = open_or_create_dir(root, "skill_hub", false).map_err(map_persistence_error)?;
+    let staging =
+        open_or_create_dir(&skill_hub, "staging", false).map_err(map_persistence_error)?;
+    let operation =
+        open_or_create_dir(&staging, operation_id, false).map_err(map_persistence_error)?;
+    let candidates =
+        open_or_create_dir(&operation, "candidates", false).map_err(map_persistence_error)?;
+    let candidate =
+        open_or_create_dir(&candidates, candidate_id, false).map_err(map_persistence_error)?;
+    open_or_create_dir(&candidate, folder, false).map_err(map_persistence_error)
+}
+
+fn verify_candidate_tree(root: &Dir, source: &FrozenSourceManifest) -> Result<(), AppError> {
+    let expected_files = source
+        .files
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect::<BTreeMap<_, _>>();
+    let mut expected_directories = BTreeSet::new();
+    for file in &source.files {
+        let path = validate_relative_path(&file.relative_path).map_err(|_| staging_invalid())?;
+        let mut parent = path.parent();
+        while let Some(value) = parent {
+            if value.as_os_str().is_empty() {
+                break;
+            }
+            expected_directories.insert(value.to_string_lossy().replace('\\', "/"));
+            parent = value.parent();
+        }
+    }
+    let mut seen_files = BTreeSet::new();
+    let mut seen_directories = BTreeSet::new();
+    inventory_candidate(
+        root,
+        Path::new(""),
+        &expected_files,
+        &mut seen_files,
+        &mut seen_directories,
+    )?;
+    if seen_files.len() != expected_files.len()
+        || seen_directories != expected_directories
+        || !expected_files.keys().all(|path| seen_files.contains(*path))
+    {
+        return Err(staging_invalid());
+    }
+    Ok(())
+}
+
+fn inventory_candidate(
+    current: &Dir,
+    current_relative: &Path,
+    expected_files: &BTreeMap<&str, &FrozenSkillFile>,
+    seen_files: &mut BTreeSet<String>,
+    seen_directories: &mut BTreeSet<String>,
+) -> Result<(), AppError> {
+    let mut entries = current
+        .entries()
+        .map_err(|_| staging_io())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| staging_io())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let relative = current_relative.join(&name);
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        let metadata = current
+            .symlink_metadata(Path::new(&name))
+            .map_err(|_| staging_io())?;
+        if metadata.file_type().is_symlink() {
+            return Err(staging_invalid());
+        }
+        if metadata.is_dir() {
+            seen_directories.insert(relative_text);
+            let child = current
+                .open_dir_nofollow(Path::new(&name))
+                .map_err(|_| staging_invalid())?;
+            let opened = child.dir_metadata().map_err(|_| staging_io())?;
+            if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+                return Err(staging_invalid());
+            }
+            inventory_candidate(
+                &child,
+                &relative,
+                expected_files,
+                seen_files,
+                seen_directories,
+            )?;
+            continue;
+        }
+        if !metadata.is_file() {
+            return Err(staging_invalid());
+        }
+        let expected = expected_files
+            .get(relative_text.as_str())
+            .ok_or_else(staging_invalid)?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let file = current
+            .open_with(Path::new(&name), &options)
+            .map_err(|_| staging_invalid())?;
+        let opened = file.metadata().map_err(|_| staging_io())?;
+        if !opened.is_file()
+            || !same_cap_identity(&metadata, &opened)
+            || opened.len() != expected.size_bytes as u64
+            || is_executable(&opened) != expected.executable
+        {
+            return Err(staging_invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take((expected.size_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| staging_io())?;
+        if bytes.len() != expected.size_bytes as usize || sha256_hex(&bytes) != expected.sha256 {
+            return Err(staging_invalid());
+        }
+        seen_files.insert(relative_text);
+    }
+    Ok(())
+}
+
+async fn cleanup_owned_candidate(
+    control_root: &Path,
+    operation_id: &str,
+    candidate_id: &str,
+    fault: StageFault,
+) -> Result<(), AppError> {
+    #[cfg(not(test))]
+    let _ = fault;
+    #[cfg(test)]
+    if fault == StageFault::Cleanup {
+        return Err(cleanup_failed());
+    }
+    let control_root = control_root.to_path_buf();
+    let operation_id = operation_id.to_string();
+    let candidate_id = candidate_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let skill_hub =
+            open_or_create_dir(&root, "skill_hub", false).map_err(map_persistence_error)?;
+        let staging =
+            open_or_create_dir(&skill_hub, "staging", false).map_err(map_persistence_error)?;
+        let operation =
+            open_or_create_dir(&staging, &operation_id, false).map_err(map_persistence_error)?;
+        let candidates =
+            open_or_create_dir(&operation, "candidates", false).map_err(map_persistence_error)?;
+        remove_owned_candidate(&candidates, &candidate_id)
+    })
+    .await
+    .map_err(|_| cleanup_failed())?
+}
+
+fn remove_owned_candidate(parent: &Dir, candidate_id: &str) -> Result<(), AppError> {
+    let parsed = Uuid::parse_str(candidate_id).map_err(|_| cleanup_failed())?;
+    if parsed.to_string() != candidate_id {
+        return Err(cleanup_failed());
+    }
+    let metadata = parent
+        .symlink_metadata(candidate_id)
+        .map_err(|_| cleanup_failed())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(cleanup_failed());
+    }
+    let directory = parent
+        .open_dir_nofollow(candidate_id)
+        .map_err(|_| cleanup_failed())?;
+    let opened = directory.dir_metadata().map_err(|_| cleanup_failed())?;
+    if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+        return Err(cleanup_failed());
+    }
+    remove_tree_contents(&directory)?;
+    parent
+        .remove_dir(candidate_id)
+        .map_err(|_| cleanup_failed())?;
+    sync_dir(parent).map_err(|_| cleanup_failed())
+}
+
+fn remove_tree_contents(directory: &Dir) -> Result<(), AppError> {
+    let entries = directory
+        .entries()
+        .map_err(|_| cleanup_failed())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| cleanup_failed())?;
+    for entry in entries {
+        let name = entry.file_name();
+        let metadata = directory
+            .symlink_metadata(Path::new(&name))
+            .map_err(|_| cleanup_failed())?;
+        if metadata.file_type().is_symlink() {
+            return Err(cleanup_failed());
+        }
+        if metadata.is_dir() {
+            let child = directory
+                .open_dir_nofollow(Path::new(&name))
+                .map_err(|_| cleanup_failed())?;
+            let opened = child.dir_metadata().map_err(|_| cleanup_failed())?;
+            if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+                return Err(cleanup_failed());
+            }
+            remove_tree_contents(&child)?;
+            directory
+                .remove_dir(Path::new(&name))
+                .map_err(|_| cleanup_failed())?;
+        } else if metadata.is_file() {
+            directory
+                .remove_file(Path::new(&name))
+                .map_err(|_| cleanup_failed())?;
+        } else {
+            return Err(cleanup_failed());
+        }
+    }
+    sync_dir(directory).map_err(|_| cleanup_failed())
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &Metadata) -> bool {
+    use cap_std::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &Metadata) -> bool {
+    false
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn map_persistence_error(error: PersistenceError) -> AppError {
+    match error {
+        PersistenceError::Invalid => staging_invalid(),
+        PersistenceError::Io => staging_io(),
+    }
+}
+
+fn staging_invalid() -> AppError {
+    AppError::skill_hub(
+        "IMPORT_STAGING_INVALID",
+        "导入 staging candidate 或 checkpoint 无效",
+    )
+}
+
+fn staging_io() -> AppError {
+    AppError::skill_hub(
+        "IMPORT_STAGING_IO",
+        "无法安全持久化导入 staging candidate 或 checkpoint",
+    )
+}
+
+fn cleanup_failed() -> AppError {
+    AppError::skill_hub(
+        "IMPORT_STAGING_CLEANUP_FAILED",
+        "无法安全清理当前调用拥有的未发布 staging candidate",
+    )
+}
+
+fn base_stale() -> AppError {
+    AppError::skill_hub("BASE_STALE", "导入来源或中央库事实已变化，请重新预览")
+}
+
+fn state_conflict() -> AppError {
+    AppError::skill_hub(
+        "IMPORT_STATE_CONFLICT",
+        "导入操作状态不允许创建 staging 检查点",
+    )
+}

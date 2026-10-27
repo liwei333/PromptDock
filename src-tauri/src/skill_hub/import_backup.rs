@@ -1,17 +1,8 @@
-use std::{
-    fs,
-    io::{Read, Write},
-    path::{Component, Path},
-};
+use std::path::{Component, Path};
 
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -24,8 +15,12 @@ use super::{
         ImportClassification, ImportOperation, ImportOperationKind, ImportOperationState,
         ImportOperationTransition, ImportOwnership, ImportTargetSummary, SkillFile,
     },
+    import_persistence::{
+        ImmutablePublishFault, PersistenceError, open_control_root, open_or_create_dir,
+        publish_immutable_file, read_immutable_file,
+    },
     repositories::SkillHubRepository,
-    security::{cap_identity, is_link_like, same_cap_identity, validate_relative_path},
+    security::validate_relative_path,
     services::SkillHubService,
 };
 
@@ -50,26 +45,26 @@ enum BackupDisposition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenSourceManifest {
-    schema_version: u32,
-    canonical_path: String,
-    identity: String,
-    folder: String,
-    manifest_hash: String,
-    file_count: usize,
-    total_bytes: u64,
-    files: Vec<FrozenSkillFile>,
+pub(crate) struct FrozenSourceManifest {
+    pub(crate) schema_version: u32,
+    pub(crate) canonical_path: String,
+    pub(crate) identity: String,
+    pub(crate) folder: String,
+    pub(crate) manifest_hash: String,
+    pub(crate) file_count: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) files: Vec<FrozenSkillFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenSkillFile {
-    relative_path: String,
-    sha256: String,
-    size_bytes: i64,
-    executable: bool,
-    kind: String,
-    previewable: bool,
+pub(crate) struct FrozenSkillFile {
+    pub(crate) relative_path: String,
+    pub(crate) sha256: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) executable: bool,
+    pub(crate) kind: String,
+    pub(crate) previewable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,9 +160,15 @@ struct JournalTarget {
     ownership: FrozenOwnership,
 }
 
-struct ValidatedBinding {
-    source: FrozenSourceManifest,
+pub(crate) struct ValidatedBinding {
+    pub(crate) source: FrozenSourceManifest,
     baseline: FrozenBaselineManifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedBackedUpCheckpoint {
+    pub(crate) relative_path: String,
+    pub(crate) sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +224,34 @@ pub(crate) async fn checkpoint_import_backed_up(
         JournalPersistenceOptions::normal(),
     )
     .await
+}
+
+pub(crate) async fn verify_existing_backed_up_checkpoint(
+    control_root: &Path,
+    operation: &ImportOperation,
+) -> Result<VerifiedBackedUpCheckpoint, AppError> {
+    let parsed_operation_id = Uuid::parse_str(&operation.id).map_err(|_| journal_invalid())?;
+    let canonical_operation_id = parsed_operation_id.to_string();
+    if canonical_operation_id != operation.id || operation.kind != ImportOperationKind::Import {
+        return Err(journal_invalid());
+    }
+    let binding = validate_binding(operation)?;
+    let journal = build_journal(operation, &binding);
+    let bytes = serde_json::to_vec(&journal).map_err(|_| journal_invalid())?;
+    let sha256 = sha256_hex(&bytes);
+    persist_and_verify_journal(
+        control_root,
+        &canonical_operation_id,
+        &bytes,
+        &journal,
+        false,
+        JournalPersistenceOptions::normal(),
+    )
+    .await?;
+    Ok(VerifiedBackedUpCheckpoint {
+        relative_path: format!("skill_hub/journals/{canonical_operation_id}/{JOURNAL_FILE_NAME}"),
+        sha256,
+    })
 }
 
 #[cfg(test)]
@@ -378,7 +407,7 @@ async fn checkpoint_import_backed_up_inner(
     }
 }
 
-fn validate_binding(operation: &ImportOperation) -> Result<ValidatedBinding, AppError> {
+pub(crate) fn validate_binding(operation: &ImportOperation) -> Result<ValidatedBinding, AppError> {
     operation
         .binding
         .validate()
@@ -468,7 +497,7 @@ fn validate_binding(operation: &ImportOperation) -> Result<ValidatedBinding, App
     Ok(ValidatedBinding { source, baseline })
 }
 
-async fn revalidate_current_facts(
+pub(crate) async fn revalidate_current_facts(
     service: &SkillHubService,
     operation: &ImportOperation,
     binding: &ValidatedBinding,
@@ -576,154 +605,53 @@ fn persist_and_verify_journal_blocking(
     allow_create: bool,
     persistence: JournalPersistenceOptions,
 ) -> Result<(), AppError> {
-    #[cfg(not(test))]
-    let _ = persistence;
-    let root_metadata = fs::symlink_metadata(control_root).map_err(|_| journal_io())?;
-    if is_link_like(&root_metadata) || !root_metadata.is_dir() {
-        return Err(journal_invalid());
-    }
-    let root =
-        Dir::open_ambient_dir(control_root, ambient_authority()).map_err(|_| journal_io())?;
-    let opened_root_metadata = root.dir_metadata().map_err(|_| journal_io())?;
-    if !opened_root_metadata.is_dir()
-        || format!("handle:{}:{}", root_metadata.dev(), root_metadata.ino())
-            != cap_identity(&opened_root_metadata)
+    let root = open_control_root(control_root).map_err(map_persistence_error)?;
+    let skill_hub =
+        open_or_create_dir(&root, "skill_hub", allow_create).map_err(map_persistence_error)?;
+    let journals =
+        open_or_create_dir(&skill_hub, "journals", allow_create).map_err(map_persistence_error)?;
+    let operation_dir =
+        open_or_create_dir(&journals, operation_id, allow_create).map_err(map_persistence_error)?;
+
+    match read_immutable_file(&operation_dir, JOURNAL_FILE_NAME, MAX_JOURNAL_BYTES)
+        .map_err(map_persistence_error)?
     {
-        return Err(journal_invalid());
-    }
-
-    let skill_hub = open_or_create_dir(&root, "skill_hub", allow_create)?;
-    let journals = open_or_create_dir(&skill_hub, "journals", allow_create)?;
-    let operation_dir = open_or_create_dir(&journals, operation_id, allow_create)?;
-
-    match read_journal(&operation_dir)? {
         Some(bytes) => return verify_journal_bytes(&bytes, expected_bytes, expected),
         None if !allow_create => return Err(journal_invalid()),
         None => {}
     }
-
-    let temporary_name = format!(".journal-{}.tmp", Uuid::new_v4());
-    let write_result = (|| {
+    let publish_fault = match persistence.fault {
+        JournalFault::None => ImmutablePublishFault::None,
         #[cfg(test)]
-        if persistence.fault == JournalFault::Write {
-            return Err(journal_io());
-        }
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        let mut temporary = operation_dir
-            .open_with(&temporary_name, &options)
-            .map_err(|_| journal_io())?;
-        temporary
-            .write_all(expected_bytes)
-            .map_err(|_| journal_io())?;
-        temporary.sync_all().map_err(|_| journal_io())?;
-
-        if let Some(bytes) = read_journal(&operation_dir)? {
-            verify_journal_bytes(&bytes, expected_bytes, expected)?;
-            return Ok(());
-        }
+        JournalFault::Write => ImmutablePublishFault::Write,
         #[cfg(test)]
-        if let Some(hook) = &persistence.before_publish {
-            let hook = hook
-                .lock()
-                .map_err(|_| journal_io())?
-                .take()
-                .ok_or_else(journal_io)?;
-            let operation_path = control_root.join("skill_hub/journals").join(operation_id);
-            hook(&operation_path, expected_bytes);
-        }
+        JournalFault::Rename => ImmutablePublishFault::Publish,
         #[cfg(test)]
-        if persistence.fault == JournalFault::Rename {
-            return Err(journal_io());
-        }
-        if operation_dir
-            .hard_link(&temporary_name, &operation_dir, JOURNAL_FILE_NAME)
-            .is_err()
-        {
-            sync_dir(&operation_dir)?;
-            let published = read_journal(&operation_dir)?.ok_or_else(journal_io)?;
-            return verify_journal_bytes(&published, expected_bytes, expected);
-        }
-        sync_dir(&operation_dir)?;
-        #[cfg(test)]
-        if persistence.fault == JournalFault::ReadBack {
-            return Err(journal_io());
-        }
-        let read_back = read_journal(&operation_dir)?.ok_or_else(journal_io)?;
-        verify_journal_bytes(&read_back, expected_bytes, expected)
-    })();
-    let cleanup_result = match operation_dir.remove_file(&temporary_name) {
-        Ok(()) => sync_dir(&operation_dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(journal_io()),
+        JournalFault::ReadBack => ImmutablePublishFault::ReadBack,
     };
-    match write_result {
-        Err(error) => Err(error),
-        Ok(()) => cleanup_result,
-    }
-}
-
-fn open_or_create_dir(parent: &Dir, name: &str, allow_create: bool) -> Result<Dir, AppError> {
-    let before = match parent.symlink_metadata(name) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_create => {
-            match parent.create_dir(name) {
-                Ok(()) => sync_dir(parent)?,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(journal_io()),
+    let publication = publish_immutable_file(
+        &operation_dir,
+        JOURNAL_FILE_NAME,
+        ".journal-",
+        expected_bytes,
+        MAX_JOURNAL_BYTES,
+        publish_fault,
+        || {
+            #[cfg(test)]
+            if let Some(hook) = &persistence.before_publish {
+                let hook = hook
+                    .lock()
+                    .map_err(|_| PersistenceError::Io)?
+                    .take()
+                    .ok_or(PersistenceError::Io)?;
+                let operation_path = control_root.join("skill_hub/journals").join(operation_id);
+                hook(&operation_path, expected_bytes);
             }
-            parent.symlink_metadata(name).map_err(|_| journal_io())?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(journal_invalid());
-        }
-        Err(_) => return Err(journal_io()),
-    };
-    if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(journal_invalid());
-    }
-    let directory = parent
-        .open_dir_nofollow(name)
-        .map_err(|_| journal_invalid())?;
-    let after = directory.dir_metadata().map_err(|_| journal_io())?;
-    if !after.is_dir() || !same_cap_identity(&before, &after) {
-        return Err(journal_invalid());
-    }
-    Ok(directory)
-}
-
-fn read_journal(directory: &Dir) -> Result<Option<Vec<u8>>, AppError> {
-    let before = match directory.symlink_metadata(JOURNAL_FILE_NAME) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(journal_io()),
-    };
-    if before.file_type().is_symlink() || !before.is_file() {
-        return Err(journal_invalid());
-    }
-    if before.len() > MAX_JOURNAL_BYTES {
-        return Err(journal_invalid());
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    let file = directory
-        .open_with(JOURNAL_FILE_NAME, &options)
-        .map_err(|_| journal_invalid())?;
-    let after = file.metadata().map_err(|_| journal_io())?;
-    if !after.is_file() || !same_cap_identity(&before, &after) {
-        return Err(journal_invalid());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_JOURNAL_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| journal_io())?;
-    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-        return Err(journal_invalid());
-    }
-    Ok(Some(bytes))
+            Ok(())
+        },
+    )
+    .map_err(map_persistence_error)?;
+    verify_journal_bytes(&publication.bytes, expected_bytes, expected)
 }
 
 fn verify_journal_bytes(
@@ -798,13 +726,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn sync_dir(directory: &Dir) -> Result<(), AppError> {
-    directory
-        .try_clone()
-        .map_err(|_| journal_io())?
-        .into_std_file()
-        .sync_all()
-        .map_err(|_| journal_io())
+fn map_persistence_error(error: PersistenceError) -> AppError {
+    match error {
+        PersistenceError::Invalid => journal_invalid(),
+        PersistenceError::Io => journal_io(),
+    }
 }
 
 fn journal_invalid() -> AppError {

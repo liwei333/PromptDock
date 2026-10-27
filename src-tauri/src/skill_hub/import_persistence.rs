@@ -1,0 +1,217 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use uuid::Uuid;
+
+use super::security::{cap_identity, is_link_like, same_cap_identity};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistenceError {
+    Invalid,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImmutablePublishFault {
+    None,
+    #[cfg(test)]
+    Write,
+    #[cfg(test)]
+    Publish,
+    #[cfg(test)]
+    ReadBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImmutablePublication {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) created: bool,
+}
+
+pub(crate) fn open_control_root(control_root: &Path) -> Result<Dir, PersistenceError> {
+    let root_metadata = fs::symlink_metadata(control_root).map_err(|_| PersistenceError::Io)?;
+    if is_link_like(&root_metadata) || !root_metadata.is_dir() {
+        return Err(PersistenceError::Invalid);
+    }
+    let root = Dir::open_ambient_dir(control_root, ambient_authority())
+        .map_err(|_| PersistenceError::Io)?;
+    let opened_root_metadata = root.dir_metadata().map_err(|_| PersistenceError::Io)?;
+    if !opened_root_metadata.is_dir()
+        || format!("handle:{}:{}", root_metadata.dev(), root_metadata.ino())
+            != cap_identity(&opened_root_metadata)
+    {
+        return Err(PersistenceError::Invalid);
+    }
+    Ok(root)
+}
+
+pub(crate) fn open_or_create_dir(
+    parent: &Dir,
+    name: &str,
+    allow_create: bool,
+) -> Result<Dir, PersistenceError> {
+    let before = match parent.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_create => {
+            match parent.create_dir(name) {
+                Ok(()) => sync_dir(parent)?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(PersistenceError::Io),
+            }
+            parent
+                .symlink_metadata(name)
+                .map_err(|_| PersistenceError::Io)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PersistenceError::Invalid);
+        }
+        Err(_) => return Err(PersistenceError::Io),
+    };
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(PersistenceError::Invalid);
+    }
+    let directory = parent
+        .open_dir_nofollow(name)
+        .map_err(|_| PersistenceError::Invalid)?;
+    let after = directory.dir_metadata().map_err(|_| PersistenceError::Io)?;
+    if !after.is_dir() || !same_cap_identity(&before, &after) {
+        return Err(PersistenceError::Invalid);
+    }
+    Ok(directory)
+}
+
+pub(crate) fn read_immutable_file(
+    directory: &Dir,
+    file_name: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, PersistenceError> {
+    let before = match directory.symlink_metadata(file_name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(PersistenceError::Io),
+    };
+    if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
+        return Err(PersistenceError::Invalid);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = directory
+        .open_with(file_name, &options)
+        .map_err(|_| PersistenceError::Invalid)?;
+    let after = file.metadata().map_err(|_| PersistenceError::Io)?;
+    if !after.is_file() || !same_cap_identity(&before, &after) {
+        return Err(PersistenceError::Invalid);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| PersistenceError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PersistenceError::Invalid);
+    }
+    Ok(Some(bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_immutable_file<F>(
+    directory: &Dir,
+    target_name: &str,
+    temporary_prefix: &str,
+    expected_bytes: &[u8],
+    max_bytes: u64,
+    fault: ImmutablePublishFault,
+    before_publish: F,
+) -> Result<ImmutablePublication, PersistenceError>
+where
+    F: FnOnce() -> Result<(), PersistenceError>,
+{
+    #[cfg(not(test))]
+    let _ = fault;
+    if let Some(bytes) = read_immutable_file(directory, target_name, max_bytes)? {
+        return Ok(ImmutablePublication {
+            bytes,
+            created: false,
+        });
+    }
+
+    let temporary_name = format!("{temporary_prefix}{}.tmp", Uuid::new_v4());
+    let write_result = (|| {
+        #[cfg(test)]
+        if fault == ImmutablePublishFault::Write {
+            return Err(PersistenceError::Io);
+        }
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut temporary = directory
+            .open_with(&temporary_name, &options)
+            .map_err(|_| PersistenceError::Io)?;
+        temporary
+            .write_all(expected_bytes)
+            .map_err(|_| PersistenceError::Io)?;
+        temporary.sync_all().map_err(|_| PersistenceError::Io)?;
+
+        if let Some(bytes) = read_immutable_file(directory, target_name, max_bytes)? {
+            return Ok(ImmutablePublication {
+                bytes,
+                created: false,
+            });
+        }
+        before_publish()?;
+        #[cfg(test)]
+        if fault == ImmutablePublishFault::Publish {
+            return Err(PersistenceError::Io);
+        }
+        if directory
+            .hard_link(&temporary_name, directory, target_name)
+            .is_err()
+        {
+            sync_dir(directory)?;
+            let bytes = read_immutable_file(directory, target_name, max_bytes)?
+                .ok_or(PersistenceError::Io)?;
+            return Ok(ImmutablePublication {
+                bytes,
+                created: false,
+            });
+        }
+        sync_dir(directory)?;
+        #[cfg(test)]
+        if fault == ImmutablePublishFault::ReadBack {
+            return Err(PersistenceError::Io);
+        }
+        let bytes =
+            read_immutable_file(directory, target_name, max_bytes)?.ok_or(PersistenceError::Io)?;
+        Ok(ImmutablePublication {
+            bytes,
+            created: true,
+        })
+    })();
+    let cleanup_result = match directory.remove_file(&temporary_name) {
+        Ok(()) => sync_dir(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PersistenceError::Io),
+    };
+    match write_result {
+        Err(error) => Err(error),
+        Ok(publication) => cleanup_result.map(|()| publication),
+    }
+}
+
+pub(crate) fn sync_dir(directory: &Dir) -> Result<(), PersistenceError> {
+    directory
+        .try_clone()
+        .map_err(|_| PersistenceError::Io)?
+        .into_std_file()
+        .sync_all()
+        .map_err(|_| PersistenceError::Io)
+}
