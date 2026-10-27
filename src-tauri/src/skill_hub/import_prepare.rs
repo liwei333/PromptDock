@@ -9,15 +9,13 @@ use crate::domain::errors::AppError;
 use super::{
     domain::{
         ImportOperationBinding, ImportOperationCreateOutcome, ImportPreviewPlanCore,
-        NewImportOperation,
+        NewImportOperation, validate_import_idempotency_key,
     },
     import_plans::ImportPlanStore,
     import_preflight::consume_and_revalidate,
     repositories::SkillHubRepository,
     services::SkillHubService,
 };
-
-const INVALID_IDEMPOTENCY_KEY_MESSAGE: &str = "导入操作幂等键无效";
 
 pub(crate) async fn prepare_import_operation(
     store: &Mutex<ImportPlanStore>,
@@ -26,7 +24,7 @@ pub(crate) async fn prepare_import_operation(
     token: &str,
     idempotency_key: &str,
 ) -> Result<ImportOperationCreateOutcome, AppError> {
-    validate_idempotency_key(idempotency_key)?;
+    validate_import_idempotency_key(idempotency_key)?;
 
     let validated = match consume_and_revalidate(store, service, token).await {
         Ok(validated) => validated,
@@ -47,18 +45,6 @@ pub(crate) async fn prepare_import_operation(
 
     let request = new_import_operation(validated.into_plan(), idempotency_key)?;
     repository.create_import_operation(request).await
-}
-
-fn validate_idempotency_key(idempotency_key: &str) -> Result<(), AppError> {
-    let length = idempotency_key.trim().chars().count();
-    if (1..=256).contains(&length) {
-        Ok(())
-    } else {
-        Err(AppError::skill_hub(
-            "IMPORT_OPERATION_INVALID",
-            INVALID_IDEMPOTENCY_KEY_MESSAGE,
-        ))
-    }
 }
 
 fn new_import_operation(

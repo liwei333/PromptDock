@@ -21,6 +21,13 @@ use crate::{
     },
 };
 
+const RUST_TRIM_WHITESPACE: [char; 25] = [
+    '\u{0009}', '\u{000a}', '\u{000b}', '\u{000c}', '\u{000d}', '\u{0020}', '\u{0085}', '\u{00a0}',
+    '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}',
+    '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}',
+    '\u{3000}',
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FixtureFile {
     relative_path: String,
@@ -450,14 +457,30 @@ async fn prepare_rejects_invalid_keys_before_consuming_the_token_or_writing_fact
     let store = Mutex::new(ImportPlanStore::default());
     let (token, _) = issue_plan(&service, &store, &incoming.join("new")).await;
 
-    for invalid in ["   ".to_string(), "x".repeat(257)] {
+    let mut invalid_keys = vec![
+        "\0a".to_string(),
+        "a\0".to_string(),
+        format!("a\0{}", "界".repeat(300)),
+        String::new(),
+        " ".to_string(),
+        "\t\n".to_string(),
+        "界".repeat(257),
+    ];
+    invalid_keys.extend(
+        RUST_TRIM_WHITESPACE
+            .iter()
+            .map(|character| character.to_string()),
+    );
+    for invalid in invalid_keys {
         let error = prepare_import_operation(&store, &service, &repository, &token, &invalid)
             .await
             .expect_err("invalid idempotency key");
         assert_eq!(error.code(), "IMPORT_OPERATION_INVALID");
         assert_eq!(error.to_string(), "导入操作幂等键无效");
         assert!(!error.to_string().contains(&token));
-        assert!(!error.to_string().contains(&invalid));
+        if !invalid.is_empty() {
+            assert!(!error.to_string().contains(&invalid));
+        }
         assert!(
             store
                 .lock()
@@ -473,6 +496,135 @@ async fn prepare_rejects_invalid_keys_before_consuming_the_token_or_writing_fact
         .expect("corrected key can consume original token");
     assert!(result.created);
     assert_eq!(import_fact_counts(&repository).await, (1, 1));
+}
+
+#[test]
+fn locked_rust_trim_whitespace_set_matches_the_migration_contract() {
+    let actual = (0..=0x10ffff)
+        .filter_map(char::from_u32)
+        .filter(|character| {
+            let mut encoded = [0_u8; 4];
+            character.encode_utf8(&mut encoded).trim().is_empty()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, RUST_TRIM_WHITESPACE);
+}
+
+#[tokio::test]
+async fn prepare_accepts_unicode_whitespace_around_exact_256_scalar_key_and_preserves_raw_value() {
+    let directory = tempdir().expect("temporary directory");
+    let database_path = directory.path().join("promptdock.sqlite3");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("library");
+    fs::create_dir(&incoming).expect("incoming");
+    write_skill(&incoming, "new", "New", "Unicode key", "body");
+    let database = Database::connect_path(&database_path)
+        .await
+        .expect("database");
+    let service = configured_service(&database, &library).await;
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let store = Mutex::new(ImportPlanStore::default());
+    let source = incoming.join("new");
+    let (token, _) = issue_plan(&service, &store, &source).await;
+    let source_before = fixture_manifest(&source);
+    let library_before = fixture_manifest(&library);
+    let idempotency_key = format!("\u{3000}{}\u{3000}", "界".repeat(256));
+    assert_eq!(idempotency_key.trim().chars().count(), 256);
+
+    let outcome =
+        prepare_import_operation(&store, &service, &repository, &token, &idempotency_key).await;
+    let fact_counts = import_fact_counts(&repository).await;
+    println!(
+        "unicode_key_red_green_evidence path={} rust_trim_count=256 operations={} events={} outcome={}",
+        database_path.display(),
+        fact_counts.0,
+        fact_counts.1,
+        outcome
+            .as_ref()
+            .map(|_| "ok")
+            .unwrap_or_else(|error| error.code())
+    );
+    assert!(
+        outcome.is_ok(),
+        "Rust-valid Unicode-whitespace key was rejected: {:?}",
+        outcome.as_ref().err().map(|error| error.code())
+    );
+    let created = outcome.expect("contract-valid idempotency key");
+    assert!(created.created);
+    assert_eq!(created.operation.idempotency_key, idempotency_key);
+    assert_eq!(fact_counts, (1, 1));
+    assert_eq!(fixture_manifest(&source), source_before);
+    assert_eq!(fixture_manifest(&library), library_before);
+}
+
+#[tokio::test]
+async fn prepare_accepts_the_full_valid_unicode_key_boundary_matrix_without_rewriting_keys() {
+    let directory = tempdir().expect("temporary directory");
+    let database_path = directory.path().join("promptdock.sqlite3");
+    let library = directory.path().join("library");
+    let incoming = directory.path().join("incoming");
+    fs::create_dir(&library).expect("library");
+    fs::create_dir(&incoming).expect("incoming");
+    write_skill(&incoming, "new", "New", "Unicode key matrix", "body");
+    let database = Database::connect_path(&database_path)
+        .await
+        .expect("database");
+    let service = configured_service(&database, &library).await;
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let store = Mutex::new(ImportPlanStore::default());
+    let source = incoming.join("new");
+    let source_before = fixture_manifest(&source);
+    let library_before = fixture_manifest(&library);
+    let core = "界".repeat(256);
+    let all_rust_whitespace = RUST_TRIM_WHITESPACE.iter().collect::<String>();
+    let cases = [
+        ("exact-core", core.clone()),
+        ("ascii-padding", format!(" \t\n{core}\n\t ")),
+        ("nbsp-padding", format!("\u{00a0}{core}\u{00a0}")),
+        ("nnbsp-padding", format!("\u{202f}{core}\u{202f}")),
+        ("ideographic-padding", format!("\u{3000}{core}\u{3000}")),
+        (
+            "mixed-padding",
+            format!("\t\u{00a0}\u{3000}{core}\u{202f}\n "),
+        ),
+        (
+            "full-rust-whitespace-padding",
+            format!("{all_rust_whitespace}{core}{all_rust_whitespace}"),
+        ),
+    ];
+
+    for (label, idempotency_key) in &cases {
+        assert_eq!(idempotency_key.trim().chars().count(), 256, "{label}");
+        let (token, _) = issue_plan(&service, &store, &source).await;
+        let created =
+            prepare_import_operation(&store, &service, &repository, &token, idempotency_key)
+                .await
+                .unwrap_or_else(|error| panic!("{label} failed with {}", error.code()));
+        assert!(created.created, "{label}");
+        assert_eq!(
+            created.operation.idempotency_key, *idempotency_key,
+            "{label}"
+        );
+        let raw_key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM sh_import_operations WHERE id = ?")
+                .bind(&created.operation.id)
+                .fetch_one(repository.pool())
+                .await
+                .expect("raw persisted key");
+        assert_eq!(raw_key, *idempotency_key, "{label}");
+    }
+
+    assert_eq!(import_fact_counts(&repository).await, (7, 7));
+    assert_eq!(fixture_manifest(&source), source_before);
+    assert_eq!(fixture_manifest(&library), library_before);
+    println!(
+        "unicode_key_matrix_evidence db={} source={} central={} cases={} operations=7 events=7 manifests_unchanged=true",
+        database_path.display(),
+        source.display(),
+        library.display(),
+        cases.len()
+    );
 }
 
 #[tokio::test]

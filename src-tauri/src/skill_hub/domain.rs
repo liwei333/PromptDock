@@ -445,7 +445,7 @@ impl NewImportOperation {
         if Uuid::parse_str(&self.id).is_err() {
             return Err(invalid_import_operation("导入操作 ID 无效"));
         }
-        validate_non_empty(&self.idempotency_key, 256, "幂等键")?;
+        validate_import_idempotency_key(&self.idempotency_key)?;
         self.binding.validate()?;
         validate_json_object(&self.recovery_metadata, "恢复元数据")
     }
@@ -518,6 +518,15 @@ fn validate_non_empty(value: &str, max_len: usize, label: &str) -> Result<(), Ap
         Ok(())
     } else {
         Err(invalid_import_operation(format!("{label}无效")))
+    }
+}
+
+pub(crate) fn validate_import_idempotency_key(value: &str) -> Result<(), AppError> {
+    let length = value.trim().chars().count();
+    if !value.contains('\0') && (1..=256).contains(&length) {
+        Ok(())
+    } else {
+        Err(invalid_import_operation("导入操作幂等键无效"))
     }
 }
 

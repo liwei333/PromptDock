@@ -67,6 +67,60 @@ async fn create_v4_database(path: &Path) -> SqlitePool {
     pool
 }
 
+async fn create_v5_database(path: &Path) -> SqlitePool {
+    let migration_directory = tempdir().expect("temporary migration directory");
+    for (name, contents) in [
+        (
+            "0001_init.sql",
+            include_str!("../../migrations/0001_init.sql"),
+        ),
+        (
+            "0002_sticky_mode.sql",
+            include_str!("../../migrations/0002_sticky_mode.sql"),
+        ),
+        (
+            "0003_daily_copy_stats.sql",
+            include_str!("../../migrations/0003_daily_copy_stats.sql"),
+        ),
+        (
+            "0004_skill_hub_core.sql",
+            include_str!("../../migrations/0004_skill_hub_core.sql"),
+        ),
+        (
+            "0005_skill_import_recovery.sql",
+            include_str!("../../migrations/0005_skill_import_recovery.sql"),
+        ),
+    ] {
+        fs::write(migration_directory.path().join(name), contents)
+            .expect("copy historical migration");
+    }
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("connect v5 database");
+    Migrator::new(migration_directory.path())
+        .await
+        .expect("load v5 migrations")
+        .run(&pool)
+        .await
+        .expect("apply v5 migrations");
+    pool
+}
+
+async fn migration_history(pool: &SqlitePool) -> Vec<(i64, String)> {
+    sqlx::query_as("SELECT version, lower(hex(checksum)) FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .expect("migration history")
+}
+
 async fn insert_library(pool: &SqlitePool) {
     sqlx::query(
         "INSERT INTO sh_libraries (id, display_path, canonical_path, identity, active, status, validated_at, created_at, updated_at) VALUES (?, 'Test Library', '/tmp/promptdock-test-library', 'library-identity', 1, 'ready', 1, 1, 1)",
@@ -94,6 +148,36 @@ fn new_operation(id: &str, idempotency_key: &str) -> NewImportOperation {
         },
         recovery_metadata: json!({"journalVersion": 1}),
     }
+}
+
+async fn insert_raw_v5_prepared_operation(pool: &SqlitePool, id: &str, idempotency_key: &str) {
+    let request = new_operation(id, idempotency_key);
+    sqlx::query(
+        "INSERT INTO sh_import_operations (id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, created_at, updated_at) VALUES (?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1, 1)",
+    )
+    .bind(&request.id)
+    .bind(&request.idempotency_key)
+    .bind(&request.binding.plan_hash)
+    .bind(&request.binding.source_identity)
+    .bind(&request.binding.source_manifest_hash)
+    .bind(request.binding.source_manifest.to_string())
+    .bind(&request.binding.library_id)
+    .bind(&request.binding.library_identity)
+    .bind(&request.binding.baseline_identity)
+    .bind(&request.binding.baseline_hash)
+    .bind(request.binding.baseline_manifest.to_string())
+    .bind(request.recovery_metadata.to_string())
+    .execute(pool)
+    .await
+    .expect("insert raw v5 import operation");
+    sqlx::query(
+        "INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES (?, ?, 0, NULL, 'prepared', 'IMPORT_PREPARED', '{}', 1)",
+    )
+    .bind(format!("event-{id}"))
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("insert raw v5 prepared event");
 }
 
 fn transition(
@@ -166,7 +250,7 @@ async fn migration_0005_preserves_real_v4_skill_hub_history_and_reopens_cleanly(
 
     let database = Database::connect_path(&path)
         .await
-        .expect("migrate v4 database to v5");
+        .expect("migrate v4 database through v6");
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT body FROM prompts WHERE id = 'prompt-v4'")
             .fetch_one(database.pool())
@@ -224,7 +308,7 @@ async fn migration_0005_preserves_real_v4_skill_hub_history_and_reopens_cleanly(
             .fetch_one(database.pool())
             .await
             .expect("migration count"),
-        5
+        6
     );
     println!(
         "sqlite_evidence path={} integrity={} foreign_key_failures={} categories=1 prompts=1 libraries=1 skills=1 revisions=1 files=1 operations=2 logs=2 import_operations=0 import_events=0",
@@ -242,7 +326,7 @@ async fn migration_0005_preserves_real_v4_skill_hub_history_and_reopens_cleanly(
             .fetch_one(reopened.pool())
             .await
             .expect("migration not repeated"),
-        5
+        6
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_operation_logs")
@@ -298,11 +382,423 @@ async fn migration_0005_failure_does_not_replace_or_empty_the_v4_database() {
 }
 
 #[tokio::test]
+async fn migration_0006_preserves_v5_import_facts_constraints_checksums_and_reopens_cleanly() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("promptdock.sqlite3");
+    let pool = create_v5_database(&path).await;
+    insert_library(&pool).await;
+    let v5_history = migration_history(&pool).await;
+    assert_eq!(
+        v5_history
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    let repository = SkillHubRepository::new(pool.clone());
+    let request = new_operation(
+        "10000000-0000-4000-8000-000000000201",
+        "v5-preserved-idempotency-key",
+    );
+    let expected_operation = repository
+        .create_import_operation(request.clone())
+        .await
+        .expect("create v5 operation")
+        .operation;
+    let expected_events = repository
+        .list_import_operation_events(&expected_operation.id)
+        .await
+        .expect("read v5 event");
+    assert_eq!(expected_events.len(), 1);
+    drop(repository);
+    pool.close().await;
+
+    let database = Database::connect_path(&path)
+        .await
+        .expect("migrate v5 database to v6");
+    let v6_history = migration_history(database.pool()).await;
+    assert_eq!(
+        v6_history
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(&v6_history[..5], v5_history.as_slice());
+
+    let repository = SkillHubRepository::new(database.pool().clone());
+    assert_eq!(
+        repository
+            .get_import_operation(&expected_operation.id)
+            .await
+            .expect("read migrated operation")
+            .expect("migrated operation"),
+        expected_operation
+    );
+    assert_eq!(
+        repository
+            .list_import_operation_events(&expected_operation.id)
+            .await
+            .expect("read migrated event"),
+        expected_events
+    );
+
+    let mut retry_request = request.clone();
+    retry_request.id = "10000000-0000-4000-8000-000000000202".to_string();
+    let retry = repository
+        .create_import_operation(retry_request)
+        .await
+        .expect("same raw key remains idempotent after migration");
+    assert!(!retry.created);
+    assert_eq!(retry.operation, expected_operation);
+    let mut conflicting_request = request;
+    conflicting_request.id = "10000000-0000-4000-8000-000000000203".to_string();
+    conflicting_request.binding.plan_hash = HASH_B.to_string();
+    assert_eq!(
+        repository
+            .create_import_operation(conflicting_request)
+            .await
+            .expect_err("different binding must still conflict")
+            .code(),
+        "IMPORT_OPERATION_CONFLICT"
+    );
+
+    assert!(
+        sqlx::query("UPDATE sh_import_operations SET plan_hash = ? WHERE id = ?")
+            .bind(HASH_B)
+            .bind(&expected_operation.id)
+            .execute(database.pool())
+            .await
+            .is_err(),
+        "immutable binding trigger"
+    );
+    assert!(
+        sqlx::query("UPDATE sh_import_operations SET state = 'unknown' WHERE id = ?")
+            .bind(&expected_operation.id)
+            .execute(database.pool())
+            .await
+            .is_err(),
+        "operation state check"
+    );
+    assert!(
+        sqlx::query("UPDATE sh_import_operation_events SET code = 'CHANGED' WHERE id = ?")
+            .bind(&expected_events[0].id)
+            .execute(database.pool())
+            .await
+            .is_err(),
+        "immutable event update trigger"
+    );
+    assert!(
+        sqlx::query("DELETE FROM sh_import_operation_events WHERE id = ?")
+            .bind(&expected_events[0].id)
+            .execute(database.pool())
+            .await
+            .is_err(),
+        "immutable event delete trigger"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES ('duplicate-sequence-v6', ?, 0, NULL, 'prepared', 'IMPORT_PREPARED', '{}', 2)",
+        )
+        .bind(&expected_operation.id)
+        .execute(database.pool())
+        .await
+        .is_err(),
+        "event sequence unique constraint"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES ('invalid-shape-v6', ?, 1, NULL, 'prepared', 'IMPORT_PREPARED', '{}', 2)",
+        )
+        .bind(&expected_operation.id)
+        .execute(database.pool())
+        .await
+        .is_err(),
+        "event shape check"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES ('orphan-event-v6', 'missing-operation', 0, NULL, 'prepared', 'IMPORT_PREPARED', '{}', 2)",
+        )
+        .execute(database.pool())
+        .await
+        .is_err(),
+        "event foreign key"
+    );
+
+    let schema_object_names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE name IN ('sh_import_operations', 'sh_import_operation_events', 'idx_sh_import_operations_state_updated', 'idx_sh_import_operation_events_order', 'sh_import_operations_immutable_binding', 'sh_import_operation_events_immutable_update', 'sh_import_operation_events_immutable_delete') ORDER BY name",
+    )
+    .fetch_all(database.pool())
+    .await
+    .expect("import schema objects");
+    assert_eq!(schema_object_names.len(), 7);
+    let temporary_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sh_import_operations_v6', 'sh_import_operation_events_v6')",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("no migration staging tables");
+    assert_eq!(temporary_tables, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT \"table\" FROM pragma_foreign_key_list('sh_import_operation_events') WHERE \"from\" = 'operation_id'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("event foreign key target"),
+        "sh_import_operations"
+    );
+    let table_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sh_import_operations'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("operation table SQL");
+    assert!(table_sql.contains("12288"));
+    assert!(table_sql.contains("BETWEEN 1 AND 256"));
+    assert_eq!(
+        repository
+            .get_import_operation(&expected_operation.id)
+            .await
+            .expect("read constrained operation")
+            .expect("constrained operation"),
+        expected_operation
+    );
+    assert_eq!(
+        repository
+            .list_import_operation_events(&expected_operation.id)
+            .await
+            .expect("read constrained event"),
+        expected_events
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(database.pool())
+        .await
+        .expect("integrity check");
+    let foreign_key_failures: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(database.pool())
+            .await
+            .expect("foreign key check");
+    assert_eq!(integrity, "ok");
+    assert_eq!(foreign_key_failures, 0);
+    println!(
+        "migration_v5_v6_evidence path={} versions={:?} first_five_checksums_preserved=true operation_id={} operation_fields_preserved=true event_fields_preserved=true schema_objects={} integrity={} foreign_key_failures={}",
+        path.display(),
+        v6_history
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        expected_operation.id,
+        schema_object_names.len(),
+        integrity,
+        foreign_key_failures
+    );
+    println!("migration_v5_checksums={v5_history:?}");
+    drop(repository);
+    database.close().await;
+
+    let reopened = Database::connect_path(&path)
+        .await
+        .expect("reopen migrated v6 database");
+    assert_eq!(migration_history(reopened.pool()).await, v6_history);
+    let reopened_repository = SkillHubRepository::new(reopened.pool().clone());
+    assert_eq!(
+        reopened_repository
+            .get_import_operation(&expected_operation.id)
+            .await
+            .expect("read reopened operation")
+            .expect("reopened operation"),
+        expected_operation
+    );
+    assert_eq!(
+        reopened_repository
+            .list_import_operation_events(&expected_operation.id)
+            .await
+            .expect("read reopened event"),
+        expected_events
+    );
+}
+
+#[tokio::test]
+async fn migration_0006_rejects_invalid_legacy_key_atomically_and_preserves_v5_database() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("promptdock.sqlite3");
+    let pool = create_v5_database(&path).await;
+    insert_library(&pool).await;
+    let operation_id = "10000000-0000-4000-8000-000000000204";
+    let invalid_legacy_key = "\u{3000}";
+    insert_raw_v5_prepared_operation(&pool, operation_id, invalid_legacy_key).await;
+    let v5_history = migration_history(&pool).await;
+    pool.close().await;
+
+    assert!(
+        Database::connect_path(&path).await.is_err(),
+        "v6 migration must reject a v5 key outside the Rust contract"
+    );
+    assert!(path.exists());
+    let reopened = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("reopen preserved v5 database");
+    assert_eq!(migration_history(&reopened).await, v5_history);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT idempotency_key FROM sh_import_operations WHERE id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(&reopened)
+        .await
+        .expect("preserved invalid legacy key"),
+        invalid_legacy_key
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT code FROM sh_import_operation_events WHERE operation_id = ? AND sequence = 0",
+        )
+        .bind(operation_id)
+        .fetch_one(&reopened)
+        .await
+        .expect("preserved prepared event"),
+        "IMPORT_PREPARED"
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(&reopened)
+    .await
+    .expect("preserved v5 facts");
+    assert_eq!(fact_counts, (1, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sh_import_operations_v6', 'sh_import_operation_events_v6')",
+        )
+        .fetch_one(&reopened)
+        .await
+        .expect("no partial v6 tables"),
+        0
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&reopened)
+        .await
+        .expect("integrity check");
+    let foreign_key_failures: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(&reopened)
+            .await
+            .expect("foreign key check");
+    assert_eq!(integrity, "ok");
+    assert_eq!(foreign_key_failures, 0);
+    println!(
+        "migration_v5_failure_evidence path={} versions={:?} operations={} events={} raw_key_preserved=true integrity={} foreign_key_failures={}",
+        path.display(),
+        v5_history
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        fact_counts.0,
+        fact_counts.1,
+        integrity,
+        foreign_key_failures
+    );
+}
+
+#[tokio::test]
+async fn migration_0006_rejects_legacy_nul_key_atomically_and_preserves_v5_database() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("promptdock.sqlite3");
+    let pool = create_v5_database(&path).await;
+    insert_library(&pool).await;
+    let operation_id = "10000000-0000-4000-8000-000000000205";
+    let invalid_legacy_key = format!("a\0{}", "界".repeat(300));
+    insert_raw_v5_prepared_operation(&pool, operation_id, &invalid_legacy_key).await;
+    let v5_history = migration_history(&pool).await;
+    pool.close().await;
+
+    assert!(
+        Database::connect_path(&path).await.is_err(),
+        "v6 migration must reject a v5 key containing NUL"
+    );
+    assert!(path.exists());
+    let reopened = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("reopen preserved v5 database");
+    assert_eq!(migration_history(&reopened).await, v5_history);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT idempotency_key FROM sh_import_operations WHERE id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(&reopened)
+        .await
+        .expect("preserved NUL legacy key"),
+        invalid_legacy_key
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT code FROM sh_import_operation_events WHERE operation_id = ? AND sequence = 0",
+        )
+        .bind(operation_id)
+        .fetch_one(&reopened)
+        .await
+        .expect("preserved prepared event"),
+        "IMPORT_PREPARED"
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(&reopened)
+    .await
+    .expect("preserved v5 facts");
+    assert_eq!(fact_counts, (1, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sh_import_operations_v6', 'sh_import_operation_events_v6')",
+        )
+        .fetch_one(&reopened)
+        .await
+        .expect("no partial v6 tables"),
+        0
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&reopened)
+        .await
+        .expect("integrity check");
+    let foreign_key_failures: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(&reopened)
+            .await
+            .expect("foreign key check");
+    assert_eq!(integrity, "ok");
+    assert_eq!(foreign_key_failures, 0);
+}
+
+#[tokio::test]
 async fn fresh_database_has_only_six_default_categories_and_no_import_facts() {
     let directory = tempdir().expect("temporary directory");
     let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
         .await
         .expect("database");
+    assert_eq!(
+        migration_history(database.pool())
+            .await
+            .into_iter()
+            .map(|(version, _)| version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6]
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
             .fetch_one(database.pool())
@@ -692,6 +1188,80 @@ async fn import_operation_validation_rejects_missing_or_malformed_bindings() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn import_operation_domain_and_repository_reject_nul_key_without_writing_facts() {
+    let directory = tempdir().expect("temporary directory");
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    insert_library(database.pool()).await;
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let request = new_operation("10000000-0000-4000-8000-000000000206", "a\0");
+
+    let domain_error = request
+        .validate()
+        .expect_err("domain validator must reject NUL");
+    assert_eq!(domain_error.code(), "IMPORT_OPERATION_INVALID");
+    assert_eq!(domain_error.to_string(), "导入操作幂等键无效");
+
+    let repository_error = repository
+        .create_import_operation(request)
+        .await
+        .expect_err("repository must reject NUL before opening a transaction");
+    assert_eq!(repository_error.code(), "IMPORT_OPERATION_INVALID");
+    assert_eq!(repository_error.to_string(), "导入操作幂等键无效");
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("no NUL operation facts");
+    assert_eq!(fact_counts, (0, 0));
+}
+
+#[tokio::test]
+async fn durable_schema_rejects_nul_key_that_sqlite_length_would_truncate() {
+    let directory = tempdir().expect("temporary directory");
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    insert_library(database.pool()).await;
+    let request = new_operation(
+        "10000000-0000-4000-8000-000000000207",
+        &format!("a\0{}", "界".repeat(300)),
+    );
+
+    let raw_result = sqlx::query(
+        "INSERT INTO sh_import_operations (id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, created_at, updated_at) VALUES (?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1, 1)",
+    )
+    .bind(&request.id)
+    .bind(&request.idempotency_key)
+    .bind(&request.binding.plan_hash)
+    .bind(&request.binding.source_identity)
+    .bind(&request.binding.source_manifest_hash)
+    .bind(request.binding.source_manifest.to_string())
+    .bind(&request.binding.library_id)
+    .bind(&request.binding.library_identity)
+    .bind(&request.binding.baseline_identity)
+    .bind(&request.binding.baseline_hash)
+    .bind(request.binding.baseline_manifest.to_string())
+    .bind(request.recovery_metadata.to_string())
+    .execute(database.pool())
+    .await;
+
+    assert!(
+        raw_result.is_err(),
+        "durable schema must reject NUL even when SQLite length stops before the oversized suffix"
+    );
+    let fact_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_import_operations), (SELECT COUNT(*) FROM sh_import_operation_events)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("no raw NUL operation facts");
+    assert_eq!(fact_counts, (0, 0));
 }
 
 #[tokio::test]
