@@ -4,6 +4,9 @@ use std::{
     path::{Component, Path},
 };
 
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
@@ -179,6 +182,26 @@ enum JournalFault {
 }
 
 #[cfg(test)]
+type BeforePublishHook = Arc<Mutex<Option<Box<dyn FnOnce(&Path, &[u8]) + Send + 'static>>>>;
+
+#[derive(Clone)]
+struct JournalPersistenceOptions {
+    fault: JournalFault,
+    #[cfg(test)]
+    before_publish: Option<BeforePublishHook>,
+}
+
+impl JournalPersistenceOptions {
+    fn normal() -> Self {
+        Self {
+            fault: JournalFault::None,
+            #[cfg(test)]
+            before_publish: None,
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JournalTestFault {
     Write,
@@ -197,7 +220,7 @@ pub(crate) async fn checkpoint_import_backed_up(
         repository,
         control_root,
         operation_id,
-        JournalFault::None,
+        JournalPersistenceOptions::normal(),
     )
     .await
 }
@@ -215,7 +238,41 @@ pub(crate) async fn checkpoint_import_backed_up_with_fault(
         JournalTestFault::Rename => JournalFault::Rename,
         JournalTestFault::ReadBack => JournalFault::ReadBack,
     };
-    checkpoint_import_backed_up_inner(service, repository, control_root, operation_id, fault).await
+    checkpoint_import_backed_up_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        JournalPersistenceOptions {
+            fault,
+            before_publish: None,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn checkpoint_import_backed_up_with_before_publish_hook<F>(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    hook: F,
+) -> Result<ImportOperation, AppError>
+where
+    F: FnOnce(&Path, &[u8]) + Send + 'static,
+{
+    checkpoint_import_backed_up_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        JournalPersistenceOptions {
+            fault: JournalFault::None,
+            before_publish: Some(Arc::new(Mutex::new(Some(Box::new(hook))))),
+        },
+    )
+    .await
 }
 
 async fn checkpoint_import_backed_up_inner(
@@ -223,7 +280,7 @@ async fn checkpoint_import_backed_up_inner(
     repository: &SkillHubRepository,
     control_root: &Path,
     operation_id: &str,
-    fault: JournalFault,
+    persistence: JournalPersistenceOptions,
 ) -> Result<ImportOperation, AppError> {
     let parsed_operation_id = Uuid::parse_str(operation_id).map_err(|_| journal_invalid())?;
     let canonical_operation_id = parsed_operation_id.to_string();
@@ -266,7 +323,7 @@ async fn checkpoint_import_backed_up_inner(
             &journal_bytes,
             &journal,
             false,
-            fault,
+            persistence.clone(),
         )
         .await?;
         return Ok(operation);
@@ -278,7 +335,7 @@ async fn checkpoint_import_backed_up_inner(
         &journal_bytes,
         &journal,
         true,
-        fault,
+        persistence.clone(),
     )
     .await?;
     let metadata_value = serde_json::to_value(&recovery_metadata).map_err(|_| journal_invalid())?;
@@ -312,7 +369,7 @@ async fn checkpoint_import_backed_up_inner(
                 &journal_bytes,
                 &journal,
                 false,
-                fault,
+                persistence,
             )
             .await?;
             Ok(current)
@@ -491,7 +548,7 @@ async fn persist_and_verify_journal(
     expected_bytes: &[u8],
     expected: &ImportBackupJournal,
     allow_create: bool,
-    fault: JournalFault,
+    persistence: JournalPersistenceOptions,
 ) -> Result<(), AppError> {
     let control_root = control_root.to_path_buf();
     let operation_id = operation_id.to_string();
@@ -504,7 +561,7 @@ async fn persist_and_verify_journal(
             &expected_bytes,
             &expected,
             allow_create,
-            fault,
+            persistence,
         )
     })
     .await
@@ -517,10 +574,10 @@ fn persist_and_verify_journal_blocking(
     expected_bytes: &[u8],
     expected: &ImportBackupJournal,
     allow_create: bool,
-    fault: JournalFault,
+    persistence: JournalPersistenceOptions,
 ) -> Result<(), AppError> {
     #[cfg(not(test))]
-    let _ = fault;
+    let _ = persistence;
     let root_metadata = fs::symlink_metadata(control_root).map_err(|_| journal_io())?;
     if is_link_like(&root_metadata) || !root_metadata.is_dir() {
         return Err(journal_invalid());
@@ -548,7 +605,7 @@ fn persist_and_verify_journal_blocking(
     let temporary_name = format!(".journal-{}.tmp", Uuid::new_v4());
     let write_result = (|| {
         #[cfg(test)]
-        if fault == JournalFault::Write {
+        if persistence.fault == JournalFault::Write {
             return Err(journal_io());
         }
         let mut options = OpenOptions::new();
@@ -569,19 +626,30 @@ fn persist_and_verify_journal_blocking(
             return Ok(());
         }
         #[cfg(test)]
-        if fault == JournalFault::Rename {
+        if let Some(hook) = &persistence.before_publish {
+            let hook = hook
+                .lock()
+                .map_err(|_| journal_io())?
+                .take()
+                .ok_or_else(journal_io)?;
+            let operation_path = control_root.join("skill_hub/journals").join(operation_id);
+            hook(&operation_path, expected_bytes);
+        }
+        #[cfg(test)]
+        if persistence.fault == JournalFault::Rename {
             return Err(journal_io());
         }
         if operation_dir
-            .rename(&temporary_name, &operation_dir, JOURNAL_FILE_NAME)
+            .hard_link(&temporary_name, &operation_dir, JOURNAL_FILE_NAME)
             .is_err()
         {
+            sync_dir(&operation_dir)?;
             let published = read_journal(&operation_dir)?.ok_or_else(journal_io)?;
             return verify_journal_bytes(&published, expected_bytes, expected);
         }
         sync_dir(&operation_dir)?;
         #[cfg(test)]
-        if fault == JournalFault::ReadBack {
+        if persistence.fault == JournalFault::ReadBack {
             return Err(journal_io());
         }
         let read_back = read_journal(&operation_dir)?.ok_or_else(journal_io)?;

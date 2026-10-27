@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use serde_json::{Value, json};
@@ -13,7 +14,9 @@ use crate::{
     skill_hub::{
         domain::{ImportOperation, ImportOperationState},
         import_backup::{
-            JournalTestFault, checkpoint_import_backed_up, checkpoint_import_backed_up_with_fault,
+            JournalTestFault, checkpoint_import_backed_up,
+            checkpoint_import_backed_up_with_before_publish_hook,
+            checkpoint_import_backed_up_with_fault,
         },
         import_plans::ImportPlanStore,
         import_prepare::prepare_import_operation,
@@ -117,6 +120,61 @@ fn tree_entries(root: &Path) -> Vec<String> {
     let mut output = Vec::new();
     walk(root, root, &mut output);
     output
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(path).expect("winner metadata");
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> FileIdentity {}
+
+fn write_synced_new_file(path: &Path, bytes: &[u8]) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .expect("create race winner");
+    file.write_all(bytes).expect("write race winner");
+    file.sync_all().expect("sync race winner");
+}
+
+fn assert_no_temporary_journal(control_root: &Path) {
+    assert!(
+        tree_entries(control_root)
+            .iter()
+            .all(|entry| !entry.ends_with(".tmp")),
+        "temporary journal survived"
+    );
+}
+
+async fn assert_no_follow_on_mutation(
+    fixture: &PreparedFixture,
+    source_before: &[FixtureFile],
+    library_before: &[FixtureFile],
+) {
+    assert_eq!(fixture_manifest(&fixture.source), source_before);
+    assert_eq!(fixture_manifest(&fixture.library), library_before);
+    assert!(!fixture.control_root.join("skill_hub/backups").exists());
+    assert!(!fixture.control_root.join("skill_hub/staging").exists());
+    assert_no_temporary_journal(&fixture.control_root);
+    let skill_facts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_skills), (SELECT COUNT(*) FROM sh_skill_revisions), (SELECT COUNT(*) FROM sh_skill_files)",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .expect("Skill fact counts");
+    assert_eq!(skill_facts, (0, 0, 0));
 }
 
 fn journal_path(fixture: &PreparedFixture) -> PathBuf {
@@ -550,6 +608,181 @@ async fn malformed_or_conflicting_existing_journal_is_never_overwritten() {
         assert_eq!(fs::read(path).expect("unchanged journal"), original);
         assert_prepared_with_only_initial_event(&fixture).await;
     }
+}
+
+#[tokio::test]
+async fn byte_different_journal_winning_pre_publish_race_is_not_replaced() {
+    let directory = tempdir().expect("temporary directory");
+    let fixture = prepared_fixture(directory.path()).await;
+    let source_before = fixture_manifest(&fixture.source);
+    let library_before = fixture_manifest(&fixture.library);
+    let winner = Arc::new(Mutex::new(None::<(Vec<u8>, FileIdentity)>));
+    let winner_from_hook = Arc::clone(&winner);
+
+    let error = checkpoint_import_backed_up_with_before_publish_hook(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+        move |operation_dir, expected_bytes| {
+            let path = operation_dir.join("journal.json");
+            let mut different_bytes = expected_bytes.to_vec();
+            different_bytes.push(b'\n');
+            write_synced_new_file(&path, &different_bytes);
+            *winner_from_hook.lock().expect("winner state") =
+                Some((different_bytes, file_identity(&path)));
+        },
+    )
+    .await
+    .expect_err("byte-different race winner rejected");
+
+    assert_eq!(error.code(), "IMPORT_JOURNAL_INVALID");
+    let (winner_bytes, winner_identity) = winner
+        .lock()
+        .expect("winner state")
+        .clone()
+        .expect("winner");
+    let path = journal_path(&fixture);
+    assert_eq!(fs::read(&path).expect("winner bytes"), winner_bytes);
+    assert_eq!(file_identity(&path), winner_identity);
+    assert_prepared_with_only_initial_event(&fixture).await;
+    assert_no_follow_on_mutation(&fixture, &source_before, &library_before).await;
+}
+
+#[tokio::test]
+async fn malformed_journal_winning_pre_publish_race_is_not_replaced() {
+    let directory = tempdir().expect("temporary directory");
+    let fixture = prepared_fixture(directory.path()).await;
+    let source_before = fixture_manifest(&fixture.source);
+    let library_before = fixture_manifest(&fixture.library);
+    let winner_bytes = b"{malformed-race-winner".to_vec();
+    let winner_identity = Arc::new(Mutex::new(None::<FileIdentity>));
+    let winner_identity_from_hook = Arc::clone(&winner_identity);
+    let winner_bytes_from_hook = winner_bytes.clone();
+
+    let error = checkpoint_import_backed_up_with_before_publish_hook(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+        move |operation_dir, _expected_bytes| {
+            let path = operation_dir.join("journal.json");
+            write_synced_new_file(&path, &winner_bytes_from_hook);
+            *winner_identity_from_hook.lock().expect("winner identity") =
+                Some(file_identity(&path));
+        },
+    )
+    .await
+    .expect_err("malformed race winner rejected");
+
+    assert_eq!(error.code(), "IMPORT_JOURNAL_INVALID");
+    let path = journal_path(&fixture);
+    assert_eq!(fs::read(&path).expect("winner bytes"), winner_bytes);
+    assert_eq!(
+        file_identity(&path),
+        winner_identity
+            .lock()
+            .expect("winner identity")
+            .expect("winner")
+    );
+    assert_prepared_with_only_initial_event(&fixture).await;
+    assert_no_follow_on_mutation(&fixture, &source_before, &library_before).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_winning_pre_publish_race_is_not_replaced_or_followed() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempdir().expect("temporary directory");
+    let fixture = prepared_fixture(directory.path()).await;
+    let source_before = fixture_manifest(&fixture.source);
+    let library_before = fixture_manifest(&fixture.library);
+    let outside = directory.path().join("outside-sentinel.json");
+    let outside_bytes = b"outside sentinel must remain unchanged".to_vec();
+    fs::write(&outside, &outside_bytes).expect("outside sentinel");
+    let outside_from_hook = outside.clone();
+    let winner_identity = Arc::new(Mutex::new(None::<FileIdentity>));
+    let winner_identity_from_hook = Arc::clone(&winner_identity);
+
+    let error = checkpoint_import_backed_up_with_before_publish_hook(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+        move |operation_dir, _expected_bytes| {
+            let path = operation_dir.join("journal.json");
+            symlink(&outside_from_hook, &path).expect("create race winner symlink");
+            *winner_identity_from_hook.lock().expect("winner identity") =
+                Some(file_identity(&path));
+        },
+    )
+    .await
+    .expect_err("symlink race winner rejected");
+
+    assert_eq!(error.code(), "IMPORT_JOURNAL_INVALID");
+    let path = journal_path(&fixture);
+    assert!(
+        fs::symlink_metadata(&path)
+            .expect("winner metadata")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&path).expect("winner target"), outside);
+    assert_eq!(
+        file_identity(&path),
+        winner_identity
+            .lock()
+            .expect("winner identity")
+            .expect("winner")
+    );
+    assert_eq!(fs::read(&outside).expect("outside bytes"), outside_bytes);
+    assert_prepared_with_only_initial_event(&fixture).await;
+    assert_no_follow_on_mutation(&fixture, &source_before, &library_before).await;
+}
+
+#[tokio::test]
+async fn exact_journal_winning_pre_publish_race_is_reused_without_replacement() {
+    let directory = tempdir().expect("temporary directory");
+    let fixture = prepared_fixture(directory.path()).await;
+    let source_before = fixture_manifest(&fixture.source);
+    let library_before = fixture_manifest(&fixture.library);
+    let winner_identity = Arc::new(Mutex::new(None::<FileIdentity>));
+    let winner_identity_from_hook = Arc::clone(&winner_identity);
+
+    let backed_up = checkpoint_import_backed_up_with_before_publish_hook(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+        move |operation_dir, expected_bytes| {
+            let path = operation_dir.join("journal.json");
+            write_synced_new_file(&path, expected_bytes);
+            *winner_identity_from_hook.lock().expect("winner identity") =
+                Some(file_identity(&path));
+        },
+    )
+    .await
+    .expect("matching race winner reused");
+
+    assert_eq!(backed_up.state, ImportOperationState::BackedUp);
+    let path = journal_path(&fixture);
+    assert_eq!(
+        file_identity(&path),
+        winner_identity
+            .lock()
+            .expect("winner identity")
+            .expect("winner")
+    );
+    let events = fixture
+        .repository
+        .list_import_operation_events(&fixture.operation.id)
+        .await
+        .expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].sequence, 1);
+    assert_eq!(events[1].code, "IMPORT_BACKED_UP");
+    assert_no_follow_on_mutation(&fixture, &source_before, &library_before).await;
 }
 
 #[tokio::test]
