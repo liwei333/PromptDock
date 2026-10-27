@@ -792,7 +792,16 @@ fn validate_candidate_path(
     operation_id: &str,
     folder: &str,
 ) -> Result<String, AppError> {
-    validate_relative_path(relative_path).map_err(|_| staging_invalid())?;
+    let parsed_operation_id = Uuid::parse_str(operation_id).map_err(|_| staging_invalid())?;
+    if parsed_operation_id.to_string() != operation_id {
+        return Err(staging_invalid());
+    }
+    let mut folder_components = Path::new(folder).components();
+    if !matches!(folder_components.next(), Some(Component::Normal(_)))
+        || folder_components.next().is_some()
+    {
+        return Err(staging_invalid());
+    }
     let components = relative_path.split('/').collect::<Vec<_>>();
     if components.len() != 6
         || components[0] != "skill_hub"

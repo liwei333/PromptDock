@@ -36,8 +36,8 @@ struct BackedUpFixture {
     control_root: PathBuf,
 }
 
-fn write_skill(root: &Path) {
-    let source = root.join("new-skill");
+fn write_skill_named(root: &Path, folder: &str) {
+    let source = root.join(folder);
     fs::create_dir_all(source.join("references")).expect("create Skill directories");
     fs::write(
         source.join("SKILL.md"),
@@ -47,15 +47,27 @@ fn write_skill(root: &Path) {
     fs::write(source.join("references/info.txt"), "reference bytes").expect("write reference");
 }
 
+fn write_skill(root: &Path) {
+    write_skill_named(root, "new-skill");
+}
+
 async fn backed_up_fixture(root: &Path) -> BackedUpFixture {
+    backed_up_fixture_with_folder(root, "new-skill", "stage-idempotency-key").await
+}
+
+async fn backed_up_fixture_with_folder(
+    root: &Path,
+    folder: &str,
+    idempotency_key: &str,
+) -> BackedUpFixture {
     let library = root.join("library");
     let incoming = root.join("incoming");
     let control_root = root.join("control");
     fs::create_dir(&library).expect("library");
     fs::create_dir(&incoming).expect("incoming");
     fs::create_dir(&control_root).expect("control root");
-    write_skill(&incoming);
-    let source = incoming.join("new-skill");
+    write_skill_named(&incoming, folder);
+    let source = incoming.join(folder);
 
     let database = Database::connect_path(root.join("promptdock.sqlite3"))
         .await
@@ -73,16 +85,10 @@ async fn backed_up_fixture(root: &Path) -> BackedUpFixture {
         .await
         .expect("preview import");
     let token = store.lock().expect("plan store").insert(plan).token;
-    let prepared = prepare_import_operation(
-        &store,
-        &service,
-        &repository,
-        &token,
-        "stage-idempotency-key",
-    )
-    .await
-    .expect("prepare operation")
-    .operation;
+    let prepared = prepare_import_operation(&store, &service, &repository, &token, idempotency_key)
+        .await
+        .expect("prepare operation")
+        .operation;
     let operation = checkpoint_import_backed_up(&service, &repository, &control_root, &prepared.id)
         .await
         .expect("backed-up checkpoint");
@@ -316,6 +322,145 @@ async fn backed_up_new_import_copies_verified_candidate_and_transitions_to_stage
     assert!(!checkpoint_text.contains("stage-idempotency-key"));
     assert!(!checkpoint_text.contains("displayPath"));
     assert!(!checkpoint_text.contains(&fixture.control_root.to_string_lossy().into_owned()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verifier_macos_backslash_source_folder_reaches_staged() {
+    let directory = tempdir().expect("temporary directory");
+    let folder = "valid\\folder";
+    let fixture =
+        backed_up_fixture_with_folder(directory.path(), folder, "stage-backslash-folder-key").await;
+    assert_eq!(fixture.operation.binding.source_manifest["folder"], folder);
+
+    let source_before = tree_manifest(&fixture.source);
+    let library_before = tree_manifest(&fixture.library);
+    let journal_path = fixture.control_root.join(format!(
+        "skill_hub/journals/{}/journal.json",
+        fixture.operation.id
+    ));
+    let journal_before = fs::read(&journal_path).expect("journal bytes before stage");
+    let journal_identity_before = file_identity(&journal_path);
+
+    let staged = checkpoint_import_staged(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+    )
+    .await
+    .expect("macOS opaque backslash folder reaches staged");
+
+    assert_eq!(staged.state, ImportOperationState::Staged);
+    let candidate_relative = staged.recovery_metadata["stagingPath"]
+        .as_str()
+        .expect("staging path");
+    let candidate_parts = candidate_relative.split('/').collect::<Vec<_>>();
+    assert_eq!(candidate_parts.len(), 6);
+    assert_eq!(candidate_parts[0], "skill_hub");
+    assert_eq!(candidate_parts[1], "staging");
+    assert_eq!(candidate_parts[2], fixture.operation.id);
+    assert_eq!(candidate_parts[3], "candidates");
+    assert_eq!(
+        uuid::Uuid::parse_str(candidate_parts[4])
+            .expect("candidate UUID")
+            .to_string(),
+        candidate_parts[4]
+    );
+    assert_eq!(candidate_parts[5], folder);
+    assert_eq!(
+        candidate_relative,
+        format!(
+            "skill_hub/staging/{}/candidates/{}/{folder}",
+            fixture.operation.id, candidate_parts[4]
+        )
+    );
+    let candidate = fixture.control_root.join(candidate_relative);
+    assert_eq!(
+        candidate.file_name().expect("candidate folder"),
+        std::ffi::OsStr::new(folder)
+    );
+    assert_eq!(tree_manifest(&candidate), source_before);
+    assert_eq!(tree_manifest(&fixture.source), source_before);
+    assert_eq!(tree_manifest(&fixture.library), library_before);
+    assert!(!fixture.library.join(folder).exists());
+    assert!(!fixture.control_root.join("skill_hub/backups").exists());
+    assert_eq!(
+        fs::read(&journal_path).expect("journal after stage"),
+        journal_before
+    );
+    assert_eq!(file_identity(&journal_path), journal_identity_before);
+
+    let checkpoint_path = staged_path(&fixture);
+    let checkpoint_before = fs::read(&checkpoint_path).expect("staged checkpoint bytes");
+    let checkpoint_identity_before = file_identity(&checkpoint_path);
+    let candidate_identity_before = file_identity(&candidate);
+    let checkpoint: Value =
+        serde_json::from_slice(&checkpoint_before).expect("staged checkpoint JSON");
+    assert_eq!(checkpoint["candidate"]["relativePath"], candidate_relative);
+    assert_eq!(
+        checkpoint["candidate"]["manifestHash"],
+        fixture.operation.binding.source_manifest_hash
+    );
+    assert_eq!(
+        checkpoint["candidate"]["fileCount"],
+        fixture.operation.binding.source_manifest["fileCount"]
+    );
+    assert_eq!(
+        checkpoint["candidate"]["totalBytes"],
+        fixture.operation.binding.source_manifest["totalBytes"]
+    );
+    assert_eq!(
+        checkpoint["candidate"]["files"],
+        fixture.operation.binding.source_manifest["files"]
+    );
+    assert_eq!(staged.recovery_metadata["stagingPath"], candidate_relative);
+    assert_eq!(
+        staged.recovery_metadata["stagingManifestHash"],
+        fixture.operation.binding.source_manifest_hash
+    );
+
+    let events = fixture
+        .repository
+        .list_import_operation_events(&fixture.operation.id)
+        .await
+        .expect("events");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].sequence, 2);
+    assert_eq!(events[2].code, "IMPORT_STAGED");
+    let skill_facts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sh_skills), (SELECT COUNT(*) FROM sh_skill_revisions), (SELECT COUNT(*) FROM sh_skill_files)",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .expect("Skill facts");
+    assert_eq!(skill_facts, (0, 0, 0));
+
+    let retried = checkpoint_import_staged(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+    )
+    .await
+    .expect("staged retry");
+    assert_eq!(retried, staged);
+    assert_eq!(
+        fs::read(&checkpoint_path).expect("checkpoint after retry"),
+        checkpoint_before
+    );
+    assert_eq!(file_identity(&checkpoint_path), checkpoint_identity_before);
+    assert_eq!(file_identity(&candidate), candidate_identity_before);
+    assert_eq!(candidate_count(&fixture), 1);
+    assert_eq!(
+        fixture
+            .repository
+            .list_import_operation_events(&fixture.operation.id)
+            .await
+            .expect("events after retry")
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -1113,6 +1258,147 @@ async fn byte_different_operation_chain_and_manifest_checkpoint_winners_are_pres
         assert_eq!(fs::read(&path).expect("winner after retry"), conflicting);
         assert_backed_up_with_two_events(&fixture).await;
     }
+}
+
+#[tokio::test]
+async fn malformed_candidate_path_schema_is_rejected_without_advancing_database() {
+    let directory = tempdir().expect("temporary directory");
+    let fixture = backed_up_fixture(directory.path()).await;
+    let source_before = tree_manifest(&fixture.source);
+    let library_before = tree_manifest(&fixture.library);
+    let journal_path = fixture.control_root.join(format!(
+        "skill_hub/journals/{}/journal.json",
+        fixture.operation.id
+    ));
+    let journal_before = fs::read(&journal_path).expect("journal bytes");
+    sqlx::query(
+        "CREATE TRIGGER fail_import_staged BEFORE INSERT ON sh_import_operation_events WHEN NEW.code = 'IMPORT_STAGED' BEGIN SELECT RAISE(FAIL, 'injected staged event failure'); END",
+    )
+    .execute(fixture.database.pool())
+    .await
+    .expect("create failure trigger");
+    checkpoint_import_staged(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        &fixture.operation.id,
+    )
+    .await
+    .expect_err("retain staged checkpoint while backed up");
+
+    let path = staged_path(&fixture);
+    let original = fs::read(&path).expect("original checkpoint");
+    let original_value: Value = serde_json::from_slice(&original).expect("checkpoint JSON");
+    let original_candidate = original_value["candidate"]["relativePath"]
+        .as_str()
+        .expect("candidate path");
+    let parts = original_candidate.split('/').collect::<Vec<_>>();
+    assert_eq!(parts.len(), 6);
+    let candidate_id = parts[4];
+    let folder = parts[5];
+    let wrong_operation = "00000000-0000-4000-8000-000000000000";
+    assert_ne!(fixture.operation.id, wrong_operation);
+    let cases = vec![
+        ("absolute", format!("/{original_candidate}")),
+        (
+            "dot",
+            format!(
+                "skill_hub/staging/{}/candidates/{candidate_id}/.",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "dot-dot",
+            format!(
+                "skill_hub/staging/{}/candidates/{candidate_id}/..",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "empty",
+            format!(
+                "skill_hub/staging/{}//{candidate_id}/{folder}",
+                fixture.operation.id
+            ),
+        ),
+        ("extra", format!("{original_candidate}/extra")),
+        ("trailing", format!("{original_candidate}/")),
+        (
+            "missing",
+            format!(
+                "skill_hub/staging/{}/candidates/{candidate_id}",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "fixed-segment",
+            format!(
+                "skill_hub/not-staging/{}/candidates/{candidate_id}/{folder}",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "wrong-operation",
+            format!("skill_hub/staging/{wrong_operation}/candidates/{candidate_id}/{folder}"),
+        ),
+        (
+            "bad-candidate-uuid",
+            format!(
+                "skill_hub/staging/{}/candidates/not-a-uuid/{folder}",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "noncanonical-candidate-uuid",
+            format!(
+                "skill_hub/staging/{}/candidates/{}/{folder}",
+                fixture.operation.id,
+                candidate_id.to_ascii_uppercase()
+            ),
+        ),
+        (
+            "wrong-folder",
+            format!(
+                "skill_hub/staging/{}/candidates/{candidate_id}/wrong-folder",
+                fixture.operation.id
+            ),
+        ),
+        (
+            "folder-forward-slash",
+            format!("{original_candidate}/injected"),
+        ),
+    ];
+
+    for (case, candidate_path) in cases {
+        let mut value = original_value.clone();
+        value["candidate"]["relativePath"] = Value::String(candidate_path);
+        let conflicting = serde_json::to_vec(&value).expect("conflicting checkpoint bytes");
+        fs::write(&path, &conflicting).expect("replace fixture winner");
+        let error = checkpoint_import_staged(
+            &fixture.service,
+            &fixture.repository,
+            &fixture.control_root,
+            &fixture.operation.id,
+        )
+        .await
+        .expect_err("malformed candidate path rejected");
+        assert_eq!(error.code(), "IMPORT_STAGING_INVALID", "case {case}");
+        assert_eq!(
+            fs::read(&path).expect("winner after retry"),
+            conflicting,
+            "case {case}"
+        );
+        assert_backed_up_with_two_events(&fixture).await;
+    }
+
+    assert_eq!(candidate_count(&fixture), 1);
+    assert_eq!(tree_manifest(&fixture.source), source_before);
+    assert_eq!(tree_manifest(&fixture.library), library_before);
+    assert!(!fixture.library.join("new-skill").exists());
+    assert_eq!(
+        fs::read(journal_path).expect("journal after matrix"),
+        journal_before
+    );
 }
 
 #[tokio::test]
