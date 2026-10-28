@@ -1,0 +1,1097 @@
+#![cfg(target_os = "macos")]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Barrier, Mutex},
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+use crate::{
+    db::Database,
+    skill_hub::{
+        domain::{ImportOperation, ImportOperationState},
+        import_backup::checkpoint_import_backed_up,
+        import_plans::ImportPlanStore,
+        import_prepare::prepare_import_operation,
+        import_publish::{
+            PublishFault, PublishOptions, publish_import, publish_import_with_options,
+        },
+        import_stage::checkpoint_import_staged,
+        import_switch::checkpoint_import_switching,
+        repositories::SkillHubRepository,
+        services::SkillHubService,
+    },
+};
+
+struct BackedUpFixture {
+    database: Database,
+    service: SkillHubService,
+    repository: SkillHubRepository,
+    operation: ImportOperation,
+    source: PathBuf,
+    library: PathBuf,
+    control_root: PathBuf,
+}
+
+fn write_skill_named(root: &Path, folder: &str) {
+    let source = root.join(folder);
+    fs::create_dir_all(source.join("references")).expect("create Skill directories");
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: Staged Checkpoint\ndescription: Private candidate\n---\nsource body",
+    )
+    .expect("write SKILL.md");
+    fs::write(source.join("references/info.txt"), "reference bytes").expect("write reference");
+    fs::write(source.join("references/tool.sh"), "#!/bin/sh\nexit 93\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        source.join("references/tool.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
+
+async fn backed_up_fixture(root: &Path) -> BackedUpFixture {
+    backed_up_fixture_with_folder(root, "new-skill", "stage-idempotency-key").await
+}
+
+async fn backed_up_fixture_with_folder(
+    root: &Path,
+    folder: &str,
+    idempotency_key: &str,
+) -> BackedUpFixture {
+    let library = root.join("libraries/library");
+    let incoming = root.join("incoming");
+    let control_root = root.join("controls/control");
+    fs::create_dir_all(&library).expect("library");
+    fs::create_dir(library.join(".unrelated")).unwrap();
+    fs::write(
+        library.join(".unrelated/sentinel"),
+        "unchanged central bytes",
+    )
+    .unwrap();
+    fs::create_dir(&incoming).expect("incoming");
+    fs::create_dir_all(&control_root).expect("control root");
+    write_skill_named(&incoming, folder);
+    let source = incoming.join(folder);
+
+    let database = Database::connect_path(root.join("promptdock.sqlite3"))
+        .await
+        .expect("database");
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .expect("configure library");
+    service.scan_library().await.expect("scan library");
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let store = Mutex::new(ImportPlanStore::default());
+    let plan = service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .expect("preview import");
+    let token = store.lock().expect("plan store").insert(plan).token;
+    let prepared = prepare_import_operation(&store, &service, &repository, &token, idempotency_key)
+        .await
+        .expect("prepare operation")
+        .operation;
+    let backed = checkpoint_import_backed_up(&service, &repository, &control_root, &prepared.id)
+        .await
+        .expect("backed-up checkpoint");
+
+    let operation = checkpoint_import_staged(&service, &repository, &control_root, &backed.id)
+        .await
+        .expect("staged");
+    let operation =
+        checkpoint_import_switching(&service, &repository, &control_root, &operation.id)
+            .await
+            .unwrap();
+    BackedUpFixture {
+        database,
+        service,
+        repository,
+        operation,
+        source,
+        library,
+        control_root,
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+type TreeEntry = (String, Vec<u8>, (u64, u64), u32);
+fn tree_manifest(root: &Path) -> Vec<TreeEntry> {
+    fn walk(root: &Path, current: &Path, output: &mut Vec<TreeEntry>) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut entries = fs::read_dir(current)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let m = fs::symlink_metadata(&path).unwrap();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let bytes = if m.is_file() {
+                fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            output.push((name, bytes, identity(&path), m.permissions().mode()));
+            if m.is_dir() && !m.file_type().is_symlink() {
+                walk(root, &path, output);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    walk(root, root, &mut entries);
+    entries
+}
+
+fn staged_path(fixture: &BackedUpFixture) -> PathBuf {
+    fixture.control_root.join(format!(
+        "skill_hub/journals/{}/staged.json",
+        fixture.operation.id
+    ))
+}
+
+fn candidate_path(fixture: &BackedUpFixture, operation: &ImportOperation) -> PathBuf {
+    fixture.control_root.join(
+        operation.recovery_metadata["stagingPath"]
+            .as_str()
+            .expect("staging path"),
+    )
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path).unwrap();
+    (m.dev(), m.ino())
+}
+
+async fn publish(f: &BackedUpFixture) -> Result<ImportOperation, crate::domain::errors::AppError> {
+    publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id).await
+}
+async fn assert_state(f: &BackedUpFixture, state: ImportOperationState, count: usize) {
+    let operation = f
+        .repository
+        .get_import_operation(&f.operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(operation.state, state);
+    let events = f
+        .repository
+        .list_import_operation_events(&f.operation.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), count);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.sequence, index as i64);
+    }
+    if count == 5 {
+        assert_eq!(events[4].code, "IMPORT_FS_VERIFIED");
+    }
+    let facts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM sh_skills), (SELECT COUNT(*) FROM sh_skill_revisions), (SELECT COUNT(*) FROM sh_skill_files)")
+        .fetch_one(f.database.pool()).await.unwrap();
+    assert_eq!(facts, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn real_exclusive_publish_preserves_identity_manifest_source_and_history_and_reopens() {
+    for folder in ["new-skill", r"valid\folder"] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture_with_folder(temp.path(), folder, "private-key").await;
+        let candidate = candidate_path(&f, &f.operation);
+        let target = f.library.join(folder);
+        let expected = tree_manifest(&candidate);
+        let physical = identity(&candidate);
+        let source = (identity(&f.source), tree_manifest(&f.source));
+        let unrelated = (
+            identity(&f.library.join(".unrelated")),
+            tree_manifest(&f.library.join(".unrelated")),
+        );
+        let history: Vec<_> = ["journal.json", "staged.json", "switching.json"]
+            .iter()
+            .map(|name| {
+                let p = staged_path(&f).with_file_name(name);
+                (p.clone(), fs::read(&p).unwrap(), identity(&p))
+            })
+            .collect();
+        let result = publish(&f).await.unwrap();
+        assert_eq!(result.state, ImportOperationState::FsVerified);
+        assert!(!candidate.exists());
+        assert_eq!(identity(&target), physical);
+        assert_eq!(tree_manifest(&target), expected);
+        assert_eq!(
+            (
+                identity(&f.library.join(".unrelated")),
+                tree_manifest(&f.library.join(".unrelated"))
+            ),
+            unrelated
+        );
+        assert_eq!(fs::read_dir(&f.library).unwrap().count(), 2);
+        assert_eq!((identity(&f.source), tree_manifest(&f.source)), source);
+        for (p, b, i) in history {
+            assert_eq!((fs::read(&p).unwrap(), identity(&p)), (b.clone(), i));
+            eprintln!(
+                "HISTORY name={} identity={i:?} sha256={}",
+                p.file_name().unwrap().to_string_lossy(),
+                sha256(&b)
+            );
+        }
+        assert_state(&f, ImportOperationState::FsVerified, 5).await;
+        let intent = staged_path(&f).with_file_name("publish-intent.json");
+        let checkpoint = staged_path(&f).with_file_name("fs-verified.json");
+        let artifacts = [
+            (fs::read(&intent).unwrap(), identity(&intent)),
+            (fs::read(&checkpoint).unwrap(), identity(&checkpoint)),
+        ];
+        eprintln!(
+            "NATIVE_PUBLISH folder={folder:?} before={physical:?} after={:?} source_unchanged=true candidate_absent=true manifest={} intent_sha256={} fs_sha256={} events=0..4 facts=0/0/0",
+            identity(&target),
+            f.operation.binding.source_manifest["files"],
+            sha256(&artifacts[0].0),
+            sha256(&artifacts[1].0)
+        );
+        eprintln!(
+            "DURABLE_RECOVERY operation={} metadata={}",
+            result.id, result.recovery_metadata
+        );
+        eprintln!(
+            "UNCHANGED source_identity={:?} source_snapshot_sha256={} unrelated_identity={:?} unrelated_snapshot_sha256={}",
+            source.0,
+            sha256(&serde_json::to_vec(&source).unwrap()),
+            unrelated.0,
+            sha256(&serde_json::to_vec(&unrelated).unwrap())
+        );
+        assert_eq!(publish(&f).await.unwrap(), result);
+        f.database.pool().close().await;
+        let db = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let service = SkillHubService::new(db.pool().clone());
+        let repo = SkillHubRepository::new(db.pool().clone());
+        assert_eq!(
+            publish_import(&service, &repo, &f.control_root, &result.id)
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            (fs::read(&intent).unwrap(), identity(&intent)),
+            artifacts[0]
+        );
+        assert_eq!(
+            (fs::read(&checkpoint).unwrap(), identity(&checkpoint)),
+            artifacts[1]
+        );
+    }
+}
+
+async fn with_options(
+    f: &BackedUpFixture,
+    options: PublishOptions,
+) -> Result<ImportOperation, crate::domain::errors::AppError> {
+    publish_import_with_options(
+        &f.service,
+        &f.repository,
+        &f.control_root,
+        &f.operation.id,
+        options,
+    )
+    .await
+}
+fn artifact(f: &BackedUpFixture, name: &str) -> PathBuf {
+    staged_path(f).with_file_name(name)
+}
+
+#[tokio::test]
+async fn interruptions_reopen_switching_and_event_failure_rolls_back_then_retries() {
+    for fault in [
+        PublishFault::AfterIntent,
+        PublishFault::AfterRename,
+        PublishFault::AfterParentSync,
+        PublishFault::BeforeCheckpoint,
+        PublishFault::BeforeDb,
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let candidate = candidate_path(&f, &f.operation);
+        let physical = identity(&candidate);
+        let source = tree_manifest(&f.source);
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    fault: Some(fault),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+        let intent = (
+            fs::read(artifact(&f, "publish-intent.json")).unwrap(),
+            identity(&artifact(&f, "publish-intent.json")),
+        );
+        f.database.pool().close().await;
+        let db = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let s = SkillHubService::new(db.pool().clone());
+        let r = SkillHubRepository::new(db.pool().clone());
+        let op = publish_import(&s, &r, &f.control_root, &f.operation.id)
+            .await
+            .unwrap();
+        assert_eq!(op.state, ImportOperationState::FsVerified);
+        assert_eq!(identity(&f.library.join("new-skill")), physical);
+        assert_eq!(tree_manifest(&f.source), source);
+        assert_eq!(
+            (
+                fs::read(artifact(&f, "publish-intent.json")).unwrap(),
+                identity(&artifact(&f, "publish-intent.json"))
+            ),
+            intent
+        );
+        assert_eq!(
+            r.list_import_operation_events(&op.id).await.unwrap().len(),
+            5
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        eprintln!(
+            "REOPEN_SWITCHING fault={fault:?} target_identity={physical:?} event4=1 integrity=ok fk=0"
+        );
+    }
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    sqlx::query("CREATE TRIGGER fail_publish BEFORE INSERT ON sh_import_operation_events WHEN NEW.sequence=4 BEGIN SELECT RAISE(FAIL,'injected'); END").execute(f.database.pool()).await.unwrap();
+    assert_eq!(publish(&f).await.unwrap_err().code(), "DATABASE_ERROR");
+    assert_state(&f, ImportOperationState::Switching, 4).await;
+    let p = artifact(&f, "fs-verified.json");
+    let before = (fs::read(&p).unwrap(), identity(&p));
+    sqlx::query("DROP TRIGGER fail_publish")
+        .execute(f.database.pool())
+        .await
+        .unwrap();
+    publish(&f).await.unwrap();
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
+    assert_eq!((fs::read(&p).unwrap(), identity(&p)), before);
+}
+
+#[tokio::test]
+async fn occupied_targets_before_and_at_rename_boundary_are_never_clobbered() {
+    for after in [false, true] {
+        for kind in ["empty", "same-content", "file", "dangling"] {
+            let temp = tempdir().unwrap();
+            let f = backed_up_fixture(temp.path()).await;
+            let target = f.library.join("new-skill");
+            let candidate = candidate_path(&f, &f.operation);
+            let source = f.source.clone();
+            let t = target.clone();
+            let saved = Arc::new(Mutex::new(None));
+            let output = saved.clone();
+            let action = move || {
+                match kind {
+                    "file" => fs::write(&t, "external").unwrap(),
+                    "dangling" => std::os::unix::fs::symlink("missing", &t).unwrap(),
+                    _ => {
+                        fs::create_dir(&t).unwrap();
+                        if kind == "same-content" {
+                            fs::create_dir(t.join("references")).unwrap();
+                            for name in ["SKILL.md", "references/info.txt", "references/tool.sh"] {
+                                fs::copy(source.join(name), t.join(name)).unwrap();
+                            }
+                        }
+                    }
+                }
+                *output.lock().unwrap() = Some(identity(&t));
+            };
+            let options = if after {
+                PublishOptions {
+                    before_rename: Some(Box::new(action)),
+                    ..Default::default()
+                }
+            } else {
+                action();
+                PublishOptions::default()
+            };
+            assert!(
+                with_options(&f, options).await.is_err(),
+                "{kind} after={after}"
+            );
+            assert_eq!(identity(&target), saved.lock().unwrap().unwrap());
+            assert!(candidate.is_dir());
+            if kind == "file" {
+                assert_eq!(fs::read(&target).unwrap(), b"external");
+            }
+            if kind == "dangling" {
+                assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing"));
+            }
+            assert_state(&f, ImportOperationState::Switching, 4).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_operation_converges_on_one_directory_checkpoint_and_event() {
+    for _ in 0..12 {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let physical = identity(&candidate_path(&f, &f.operation));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let (s, r, c, id, b) = (
+                f.service.clone(),
+                f.repository.clone(),
+                f.control_root.clone(),
+                f.operation.id.clone(),
+                barrier.clone(),
+            );
+            tasks.push(tokio::spawn(async move {
+                publish_import_with_options(
+                    &s,
+                    &r,
+                    &c,
+                    &id,
+                    PublishOptions {
+                        intent_barrier: Some(b.clone()),
+                        before_rename: Some(Box::new(move || {
+                            b.wait();
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }));
+        }
+        let a = tasks.remove(0).await.unwrap().unwrap();
+        let b = tasks.remove(0).await.unwrap().unwrap();
+        assert_eq!(a, b);
+        assert_eq!(identity(&f.library.join("new-skill")), physical);
+        assert_state(&f, ImportOperationState::FsVerified, 5).await;
+        assert_eq!(
+            fs::read_dir(artifact(&f, "journal.json").parent().unwrap())
+                .unwrap()
+                .count(),
+            5
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrupted_candidates_chains_and_parent_swaps_fail_closed() {
+    for kind in [
+        "missing",
+        "extra",
+        "content",
+        "exec",
+        "file-link",
+        "dir-link",
+        "parent-swap",
+        "staged",
+        "switching",
+        "journal",
+        "recovery",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let candidate = candidate_path(&f, &f.operation);
+        let sentinel = temp.path().join("sentinel");
+        fs::write(&sentinel, "outside").unwrap();
+        let si = identity(&sentinel);
+        match kind {
+            "missing" => fs::remove_file(candidate.join("SKILL.md")).unwrap(),
+            "extra" => fs::write(candidate.join("extra"), "x").unwrap(),
+            "content" => fs::write(candidate.join("SKILL.md"), "x").unwrap(),
+            "exec" => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    candidate.join("SKILL.md"),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            "file-link" => {
+                fs::remove_file(candidate.join("SKILL.md")).unwrap();
+                std::os::unix::fs::symlink(&sentinel, candidate.join("SKILL.md")).unwrap();
+            }
+            "dir-link" => {
+                fs::remove_dir_all(candidate.join("references")).unwrap();
+                std::os::unix::fs::symlink(temp.path(), candidate.join("references")).unwrap();
+            }
+            "parent-swap" => {
+                let p = candidate.parent().unwrap();
+                fs::rename(p, p.with_extension("old")).unwrap();
+                std::os::unix::fs::symlink(temp.path(), p).unwrap();
+            }
+            "recovery" => {
+                sqlx::query(
+                    "UPDATE sh_import_operations SET recovery_metadata_json='{}' WHERE id=?",
+                )
+                .bind(&f.operation.id)
+                .execute(f.database.pool())
+                .await
+                .unwrap();
+            }
+            _ => fs::write(artifact(&f, &format!("{kind}.json")), b"{}").unwrap(),
+        }
+        assert!(publish(&f).await.is_err(), "{kind}");
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+        assert_eq!(
+            (fs::read(&sentinel).unwrap(), identity(&sentinel)),
+            (b"outside".to_vec(), si)
+        );
+    }
+}
+
+#[tokio::test]
+async fn immutable_intent_and_fs_checkpoint_reject_malformed_unknown_wrong_binding_and_symlinks() {
+    for file in ["publish-intent.json", "fs-verified.json"] {
+        for kind in [
+            "malformed",
+            "unknown",
+            "different",
+            "wrong-op",
+            "wrong-chain",
+            "wrong-hash",
+            "symlink",
+        ] {
+            let temp = tempdir().unwrap();
+            let f = backed_up_fixture(temp.path()).await;
+            let fault = if file == "publish-intent.json" {
+                PublishFault::AfterIntent
+            } else {
+                PublishFault::BeforeDb
+            };
+            assert!(
+                with_options(
+                    &f,
+                    PublishOptions {
+                        fault: Some(fault),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err()
+            );
+            let path = artifact(&f, file);
+            let bytes = fs::read(&path).unwrap();
+            if kind == "symlink" {
+                let outside = temp.path().join("outside");
+                fs::write(&outside, &bytes).unwrap();
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(outside, &path).unwrap();
+            } else {
+                let bad = match kind {
+                    "malformed" => b"{".to_vec(),
+                    "different" => [bytes.as_slice(), b" "].concat(),
+                    _ => {
+                        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+                        match kind {
+                            "unknown" => v["unknown"] = json!(true),
+                            "wrong-op" => {
+                                v["operationId"] = json!(uuid::Uuid::new_v4().to_string())
+                            }
+                            "wrong-chain" => v["previous"]["path"] = json!("other"),
+                            _ => v["previous"]["sha256"] = json!("0".repeat(64)),
+                        };
+                        serde_json::to_vec(&v).unwrap()
+                    }
+                };
+                fs::write(&path, bad).unwrap();
+            }
+            let physical = identity(&path);
+            let saved = fs::read(&path).unwrap();
+            assert!(publish(&f).await.is_err(), "{file}/{kind}");
+            assert_state(&f, ImportOperationState::Switching, 4).await;
+            assert_eq!(
+                (fs::read(&path).unwrap(), identity(&path)),
+                (saved, physical)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ownership_table_and_post_publish_mutation_never_adopt_unknown_targets() {
+    for kind in [
+        "both",
+        "neither",
+        "different-identity",
+        "changed",
+        "replaced-after-db",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let candidate = candidate_path(&f, &f.operation);
+        let target = f.library.join("new-skill");
+        if kind == "replaced-after-db" {
+            publish(&f).await.unwrap();
+        } else {
+            assert!(
+                with_options(
+                    &f,
+                    PublishOptions {
+                        fault: Some(PublishFault::AfterRename),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err()
+            );
+        }
+        match kind {
+            "both" => fs::create_dir(&candidate).unwrap(),
+            "neither" => fs::remove_dir_all(&target).unwrap(),
+            "changed" => fs::write(target.join("SKILL.md"), "changed").unwrap(),
+            _ => {
+                fs::rename(&target, temp.path().join("original-target")).unwrap();
+                fs::create_dir(&target).unwrap();
+                fs::create_dir(target.join("references")).unwrap();
+                for n in ["SKILL.md", "references/info.txt", "references/tool.sh"] {
+                    fs::copy(f.source.join(n), target.join(n)).unwrap();
+                }
+            }
+        }
+        assert!(publish(&f).await.is_err(), "{kind}");
+        assert_state(
+            &f,
+            if kind == "replaced-after-db" {
+                ImportOperationState::FsVerified
+            } else {
+                ImportOperationState::Switching
+            },
+            if kind == "replaced-after-db" { 5 } else { 4 },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stale_source_baseline_library_ids_and_library_identity_prevent_first_move() {
+    for kind in ["source", "baseline", "library-id", "library-identity"] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        match kind {
+            "source" => fs::write(f.source.join("SKILL.md"), "changed").unwrap(),
+            "baseline" => {
+                fs::create_dir(f.library.join("unindexed")).unwrap();
+            }
+            "library-id" => {
+                let other = temp.path().join("other");
+                fs::create_dir(&other).unwrap();
+                f.service
+                    .configure_library(other.to_str().unwrap().into())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                fs::rename(&f.library, temp.path().join("old-library")).unwrap();
+                fs::create_dir(&f.library).unwrap();
+            }
+        }
+        assert!(publish(&f).await.is_err(), "{kind}");
+        assert!(candidate_path(&f, &f.operation).is_dir());
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn exdev_and_unsupported_rename_errors_have_no_copy_fallback() {
+    for fault in [PublishFault::Exdev, PublishFault::Unsupported] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let candidate = candidate_path(&f, &f.operation);
+        let before = (identity(&candidate), tree_manifest(&candidate));
+        assert_eq!(
+            with_options(
+                &f,
+                PublishOptions {
+                    fault: Some(fault),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "IMPORT_PUBLISH_UNSUPPORTED"
+        );
+        assert_eq!((identity(&candidate), tree_manifest(&candidate)), before);
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_ids_states_kind_and_recovery_do_not_mutate_files_or_append_events() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    for id in ["../escape".to_string(), f.operation.id.to_uppercase()] {
+        assert!(
+            publish_import(&f.service, &f.repository, &f.control_root, &id)
+                .await
+                .is_err()
+        );
+    }
+    for state in [
+        "prepared",
+        "backed_up",
+        "staged",
+        "db_committed",
+        "cleanup_done",
+        "recovery_required",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        sqlx::query("UPDATE sh_import_operations SET state=?, recovery_from_state=?,finished_at=?,error_code=?,error_summary=? WHERE id=?")
+            .bind(state).bind((state=="recovery_required").then_some("switching")).bind((state=="cleanup_done").then_some(1_i64)).bind((state=="recovery_required").then_some("INJECTED")).bind((state=="recovery_required").then_some("injected")).bind(&f.operation.id).execute(f.database.pool()).await.unwrap();
+        let before = tree_manifest(&f.control_root);
+        assert!(publish(&f).await.is_err());
+        assert_eq!(tree_manifest(&f.control_root), before);
+        assert_eq!(
+            f.repository
+                .list_import_operation_events(&f.operation.id)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+    for field in [
+        "lastCompletedState",
+        "journalSha256",
+        "stagingPath",
+        "switchingCheckpointSha256",
+        "unknown",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        publish(&f).await.unwrap();
+        let mut recovery = f
+            .repository
+            .get_import_operation(&f.operation.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .recovery_metadata;
+        recovery[field] = json!("wrong");
+        sqlx::query("UPDATE sh_import_operations SET recovery_metadata_json=? WHERE id=?")
+            .bind(recovery.to_string())
+            .bind(&f.operation.id)
+            .execute(f.database.pool())
+            .await
+            .unwrap();
+        assert!(publish(&f).await.is_err());
+        assert_state(&f, ImportOperationState::FsVerified, 5).await;
+    }
+}
+
+#[tokio::test]
+async fn source_chain_and_intent_changes_at_rename_boundary_stop_before_moving() {
+    for kind in [
+        "source",
+        "journal.json",
+        "staged.json",
+        "switching.json",
+        "publish-intent.json",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let path = if kind == "source" {
+            f.source.join("SKILL.md")
+        } else {
+            artifact(&f, kind)
+        };
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    before_rename: Some(Box::new(move || fs::write(path, b"tampered").unwrap())),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            candidate_path(&f, &f.operation).is_dir(),
+            "{kind} must be checked before rename"
+        );
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn intent_durability_is_followed_by_fresh_source_baseline_and_parent_checks() {
+    for kind in [
+        "source",
+        "baseline",
+        "candidate-parent",
+        "library-root",
+        "control-root",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let path = match kind {
+            "source" => f.source.join("SKILL.md"),
+            "baseline" => f.library.join("unexpected"),
+            "candidate-parent" => candidate_path(&f, &f.operation)
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+            "library-root" => f.library.clone(),
+            _ => f.control_root.clone(),
+        };
+        let moved = path.with_extension("moved");
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    after_intent: Some(Box::new(move || {
+                        match kind {
+                            "source" => fs::write(path, b"stale").unwrap(),
+                            "baseline" => fs::create_dir(path).unwrap(),
+                            _ => {
+                                fs::rename(&path, &moved).unwrap();
+                                std::os::unix::fs::symlink(&moved, &path).unwrap();
+                            }
+                        }
+                    })),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err(),
+            "{kind}"
+        );
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn immutable_publication_io_failures_retry_without_losing_evidence() {
+    use crate::skill_hub::import_persistence::ImmutablePublishFault;
+    for file in ["publish-intent.json", "fs-verified.json"] {
+        for fault in [
+            ImmutablePublishFault::Write,
+            ImmutablePublishFault::Publish,
+            ImmutablePublishFault::ReadBack,
+        ] {
+            let temp = tempdir().unwrap();
+            let f = backed_up_fixture(temp.path()).await;
+            assert!(
+                with_options(
+                    &f,
+                    PublishOptions {
+                        immutable_fault: Some((file, fault)),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert_state(&f, ImportOperationState::Switching, 4).await;
+            publish(&f).await.unwrap();
+            assert_state(&f, ImportOperationState::FsVerified, 5).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn immutable_symlink_race_winners_and_post_checkpoint_mutations_are_preserved() {
+    for file in ["publish-intent.json", "fs-verified.json"] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let sentinel = temp.path().join("sentinel");
+        fs::write(&sentinel, "outside").unwrap();
+        let before = (identity(&sentinel), fs::read(&sentinel).unwrap());
+        let target = artifact(&f, file);
+        let outside = sentinel.clone();
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    before_immutable: Some((
+                        file,
+                        Box::new(move || std::os::unix::fs::symlink(outside, target).unwrap())
+                    )),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fs::symlink_metadata(artifact(&f, file))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!((identity(&sentinel), fs::read(&sentinel).unwrap()), before);
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+    for kind in [
+        "fs-verified.json",
+        "publish-intent.json",
+        "target",
+        "library",
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let path = match kind {
+            "target" => f.library.join("new-skill/SKILL.md"),
+            "library" => f.library.clone(),
+            _ => artifact(&f, kind),
+        };
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    after_checkpoint: Some(Box::new(move || {
+                        if kind == "library" {
+                            fs::rename(&path, path.with_extension("old")).unwrap();
+                            fs::create_dir(path).unwrap();
+                        } else {
+                            fs::write(path, "changed").unwrap();
+                        }
+                    })),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_loser_rechecks_ownership_when_candidate_moves_before_its_last_open() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rx = Arc::new(Mutex::new(rx));
+    let mut tasks = Vec::new();
+    for loser in [false, true] {
+        let (s, r, c, id, b) = (
+            f.service.clone(),
+            f.repository.clone(),
+            f.control_root.clone(),
+            f.operation.id.clone(),
+            barrier.clone(),
+        );
+        let hook: Box<dyn FnOnce() + Send> = if loser {
+            let rx = rx.clone();
+            Box::new(move || {
+                b.wait();
+                rx.lock().unwrap().recv().unwrap();
+            })
+        } else {
+            Box::new(move || {
+                b.wait();
+            })
+        };
+        let done = (!loser).then(|| tx.clone());
+        tasks.push(tokio::spawn(async move {
+            let result = publish_import_with_options(
+                &s,
+                &r,
+                &c,
+                &id,
+                PublishOptions {
+                    before_rename: Some(hook),
+                    ..Default::default()
+                },
+            )
+            .await;
+            if let Some(tx) = done {
+                tx.send(()).unwrap();
+            }
+            result
+        }));
+    }
+    let a = tasks.remove(0).await.unwrap().unwrap();
+    let b = tasks.remove(0).await.unwrap().unwrap();
+    assert_eq!(a, b);
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
+}
+
+#[tokio::test]
+async fn ancestor_symlink_swap_to_the_same_physical_root_is_rejected() {
+    for kind in ["source", "library", "control"] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let parent = match kind {
+            "source" => f.source.parent().unwrap(),
+            "library" => f.library.parent().unwrap(),
+            _ => f.control_root.parent().unwrap(),
+        }
+        .to_path_buf();
+        let moved = parent.with_extension("moved");
+        let original = parent.clone();
+        let options = PublishOptions {
+            after_intent: Some(Box::new(move || {
+                fs::rename(&parent, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &parent).unwrap();
+            })),
+            ..Default::default()
+        };
+        assert!(
+            with_options(&f, options).await.is_err(),
+            "same-identity ancestor swap {kind}"
+        );
+        assert!(candidate_path(&f, &f.operation).is_dir());
+        assert!(!f.library.join("new-skill").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+        // Restore the test fixture's namespace before TempDir cleanup; production never cleans it.
+        fs::remove_file(&original).unwrap();
+        fs::rename(original.with_extension("moved"), original).unwrap();
+    }
+}

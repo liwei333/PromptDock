@@ -3182,6 +3182,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "objc2-app-kit",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -11,15 +11,16 @@ use super::{
         ImportOperation, ImportOperationKind, ImportOperationState, ImportOperationTransition,
     },
     import_backup::{
-        revalidate_current_facts, validate_binding, verify_existing_backed_up_checkpoint,
+        ValidatedBinding, revalidate_current_facts, validate_binding,
+        verify_existing_backed_up_checkpoint,
     },
     import_persistence::{
         ImmutablePublishFault, PersistenceError, open_control_root, open_or_create_dir,
         publish_immutable_file, read_immutable_file, sync_dir,
     },
     import_stage::{
-        StagedCandidate, load_staged_checkpoint, staged_recovery_metadata,
-        validate_checkpoint_and_candidate, validate_staged_recovery,
+        StagedCandidate, StagedCheckpoint, load_staged_checkpoint, staged_recovery_metadata,
+        validate_checkpoint_and_candidate, validate_staged_checkpoint, validate_staged_recovery,
     },
     repositories::SkillHubRepository,
     security::{open_verified_root, verify_stored_root},
@@ -178,50 +179,14 @@ pub(crate) async fn checkpoint_import_switching_with_options(
     )
     .await
     .map_err(|_| invalid())?;
-    let staged_recovery = staged_recovery_metadata(
-        operation_id,
+    let (bytes, metadata, recovery, staged_recovery) = build_switching_evidence(
+        &operation,
+        &binding,
         &journal.relative_path,
         &journal.sha256,
         &staged,
         &staged_bytes,
-    );
-    let staged_path = format!("skill_hub/journals/{operation_id}/staged.json");
-    let checkpoint = SwitchingCheckpoint {
-        schema_version: 1,
-        checkpoint_version: 1,
-        operation_id: operation_id.to_string(),
-        kind: ImportOperationKind::Import,
-        previous: CheckpointRef {
-            path: staged_path.clone(),
-            sha256: hash(&staged_bytes),
-        },
-        candidate: staged.candidate.clone(),
-        library: Library {
-            id: operation.binding.library_id.clone(),
-            identity: operation.binding.library_identity.clone(),
-        },
-        baseline: Baseline {
-            identity: operation.binding.baseline_identity.clone(),
-            hash: operation.binding.baseline_hash.clone(),
-        },
-        target: Target {
-            proposed_folder: binding.source.folder.clone(),
-            disposition: Disposition::TargetAbsent,
-        },
-        last_completed_state: CompletedState::Staged,
-        intent: Intent::Switch,
-    };
-    let bytes = serde_json::to_vec(&checkpoint).map_err(|_| invalid())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid());
-    }
-    let mut metadata = serde_json::to_value(&staged_recovery).map_err(|_| invalid())?;
-    metadata["switchingCheckpointVersion"] = 1.into();
-    metadata["switchingCheckpointPath"] =
-        format!("skill_hub/journals/{operation_id}/{FILE}").into();
-    metadata["switchingCheckpointSha256"] = hash(&bytes).into();
-    let recovery: SwitchingRecoveryMetadata =
-        serde_json::from_value(metadata.clone()).map_err(|_| invalid())?;
+    )?;
     if operation.state == ImportOperationState::Staged {
         validate_staged_recovery(&operation.recovery_metadata, &staged_recovery)
             .map_err(|_| invalid())?;
@@ -381,6 +346,117 @@ pub(crate) async fn checkpoint_import_switching_with_options(
         }
         Err(error) => Err(error),
     }
+}
+
+fn build_switching_evidence(
+    operation: &ImportOperation,
+    binding: &ValidatedBinding,
+    journal_path: &str,
+    journal_sha256: &str,
+    staged: &StagedCheckpoint,
+    staged_bytes: &[u8],
+) -> Result<
+    (
+        Vec<u8>,
+        serde_json::Value,
+        SwitchingRecoveryMetadata,
+        super::import_stage::StagedRecoveryMetadata,
+    ),
+    AppError,
+> {
+    let operation_id = operation.id.as_str();
+    let staged_recovery = staged_recovery_metadata(
+        operation_id,
+        journal_path,
+        journal_sha256,
+        staged,
+        staged_bytes,
+    );
+    let staged_path = format!("skill_hub/journals/{operation_id}/staged.json");
+    let checkpoint = SwitchingCheckpoint {
+        schema_version: 1,
+        checkpoint_version: 1,
+        operation_id: operation_id.to_string(),
+        kind: ImportOperationKind::Import,
+        previous: CheckpointRef {
+            path: staged_path.clone(),
+            sha256: hash(staged_bytes),
+        },
+        candidate: staged.candidate.clone(),
+        library: Library {
+            id: operation.binding.library_id.clone(),
+            identity: operation.binding.library_identity.clone(),
+        },
+        baseline: Baseline {
+            identity: operation.binding.baseline_identity.clone(),
+            hash: operation.binding.baseline_hash.clone(),
+        },
+        target: Target {
+            proposed_folder: binding.source.folder.clone(),
+            disposition: Disposition::TargetAbsent,
+        },
+        last_completed_state: CompletedState::Staged,
+        intent: Intent::Switch,
+    };
+    let bytes = serde_json::to_vec(&checkpoint).map_err(|_| invalid())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid());
+    }
+    let mut metadata = serde_json::to_value(&staged_recovery).map_err(|_| invalid())?;
+    metadata["switchingCheckpointVersion"] = 1.into();
+    metadata["switchingCheckpointPath"] =
+        format!("skill_hub/journals/{operation_id}/{FILE}").into();
+    metadata["switchingCheckpointSha256"] = hash(&bytes).into();
+    let recovery: SwitchingRecoveryMetadata =
+        serde_json::from_value(metadata.clone()).map_err(|_| invalid())?;
+    Ok((bytes, metadata, recovery, staged_recovery))
+}
+
+// Structural evidence validation deliberately does not require the historical candidate location.
+pub(crate) async fn read_switching_evidence(
+    control_root: &Path,
+    operation: &ImportOperation,
+    binding: &ValidatedBinding,
+) -> Result<(StagedCandidate, Vec<u8>, serde_json::Value), AppError> {
+    let journal = verify_existing_backed_up_checkpoint(control_root, operation).await?;
+    let staged_bytes = load_staged_checkpoint(control_root, &operation.id)
+        .await?
+        .ok_or_else(invalid)?;
+    let staged = validate_staged_checkpoint(
+        operation,
+        binding,
+        &journal.relative_path,
+        &journal.sha256,
+        &staged_bytes,
+    )?;
+    let (bytes, metadata, _, _) = build_switching_evidence(
+        operation,
+        binding,
+        &journal.relative_path,
+        &journal.sha256,
+        &staged,
+        &staged_bytes,
+    )?;
+    let control = control_root.to_path_buf();
+    let id = operation.id.clone();
+    let expected = bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = open_control_root(&control).map_err(map_io)?;
+        let hub = open_or_create_dir(&root, "skill_hub", false).map_err(map_io)?;
+        let journals = open_or_create_dir(&hub, "journals", false).map_err(map_io)?;
+        let dir = open_or_create_dir(&journals, &id, false).map_err(map_io)?;
+        let actual = read_immutable_file(&dir, FILE, MAX_BYTES)
+            .map_err(map_io)?
+            .ok_or_else(invalid)?;
+        let parsed: SwitchingCheckpoint = serde_json::from_slice(&actual).map_err(|_| invalid())?;
+        if actual != expected || serde_json::to_vec(&parsed).map_err(|_| invalid())? != expected {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| io())??;
+    Ok((staged.candidate, bytes, metadata))
 }
 
 async fn validate_library(

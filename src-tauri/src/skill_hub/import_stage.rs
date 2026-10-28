@@ -187,7 +187,7 @@ struct PreviousCheckpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagedCandidate {
-    relative_path: String,
+    pub(crate) relative_path: String,
     manifest_hash: String,
     file_count: usize,
     total_bytes: u64,
@@ -754,6 +754,25 @@ pub(crate) async fn validate_checkpoint_and_candidate(
     journal_sha256: &str,
     bytes: &[u8],
 ) -> Result<StagedCheckpoint, AppError> {
+    let checkpoint =
+        validate_staged_checkpoint(operation, binding, journal_path, journal_sha256, bytes)?;
+    verify_candidate(
+        control_root,
+        &operation.id,
+        &binding.source,
+        &checkpoint.candidate.relative_path,
+    )
+    .await?;
+    Ok(checkpoint)
+}
+
+pub(crate) fn validate_staged_checkpoint(
+    operation: &ImportOperation,
+    binding: &ValidatedBinding,
+    journal_path: &str,
+    journal_sha256: &str,
+    bytes: &[u8],
+) -> Result<StagedCheckpoint, AppError> {
     let checkpoint: StagedCheckpoint =
         serde_json::from_slice(bytes).map_err(|_| staging_invalid())?;
     if serde_json::to_vec(&checkpoint).map_err(|_| staging_invalid())? != bytes
@@ -777,17 +796,10 @@ pub(crate) async fn validate_checkpoint_and_candidate(
         &operation.id,
         &binding.source.folder,
     )?;
-    verify_candidate(
-        control_root,
-        &operation.id,
-        &binding.source,
-        &checkpoint.candidate.relative_path,
-    )
-    .await?;
     Ok(checkpoint)
 }
 
-fn validate_candidate_path(
+pub(crate) fn validate_candidate_path(
     relative_path: &str,
     operation_id: &str,
     folder: &str,
@@ -1065,7 +1077,10 @@ fn open_candidate_dir(
     open_or_create_dir(&candidate, folder, false).map_err(map_persistence_error)
 }
 
-fn verify_candidate_tree(root: &Dir, source: &FrozenSourceManifest) -> Result<(), AppError> {
+pub(crate) fn verify_candidate_tree(
+    root: &Dir,
+    source: &FrozenSourceManifest,
+) -> Result<(), AppError> {
     let expected_files = source
         .files
         .iter()

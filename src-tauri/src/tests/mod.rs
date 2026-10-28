@@ -11,3 +11,5 @@ mod skill_hub_import_stage_tests;
 mod skill_hub_import_switch_tests;
 mod skill_hub_tests;
 mod window_mode_tests;
+
+mod skill_hub_import_publish_tests;
