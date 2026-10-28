@@ -151,7 +151,7 @@ struct BackedUpRecoveryMetadata {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StagedRecoveryMetadata {
+pub(crate) struct StagedRecoveryMetadata {
     schema_version: u32,
     last_completed_state: CompletedState,
     backup_disposition: BackupDisposition,
@@ -167,14 +167,14 @@ struct StagedRecoveryMetadata {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StagedCheckpoint {
+pub(crate) struct StagedCheckpoint {
     schema_version: u32,
     checkpoint_version: u32,
     operation_id: String,
     kind: ImportOperationKind,
     previous: PreviousCheckpoint,
     last_completed_state: CompletedState,
-    candidate: StagedCandidate,
+    pub(crate) candidate: StagedCandidate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,7 +186,7 @@ struct PreviousCheckpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StagedCandidate {
+pub(crate) struct StagedCandidate {
     relative_path: String,
     manifest_hash: String,
     file_count: usize,
@@ -583,7 +583,7 @@ fn build_checkpoint(
     }
 }
 
-fn staged_recovery_metadata(
+pub(crate) fn staged_recovery_metadata(
     operation_id: &str,
     journal_path: &str,
     journal_sha256: &str,
@@ -626,7 +626,7 @@ fn validate_backed_up_recovery(
     Ok(())
 }
 
-fn validate_staged_recovery(
+pub(crate) fn validate_staged_recovery(
     value: &Value,
     expected: &StagedRecoveryMetadata,
 ) -> Result<(), AppError> {
@@ -642,7 +642,7 @@ fn validate_staged_recovery(
     Ok(())
 }
 
-async fn load_staged_checkpoint(
+pub(crate) async fn load_staged_checkpoint(
     control_root: &Path,
     operation_id: &str,
 ) -> Result<Option<Vec<u8>>, AppError> {
@@ -746,7 +746,7 @@ async fn publish_staged_checkpoint(
     .map_err(|_| staging_io())?
 }
 
-async fn validate_checkpoint_and_candidate(
+pub(crate) async fn validate_checkpoint_and_candidate(
     control_root: &Path,
     operation: &ImportOperation,
     binding: &ValidatedBinding,
