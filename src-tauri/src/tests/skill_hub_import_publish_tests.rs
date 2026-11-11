@@ -1232,3 +1232,78 @@ async fn ancestor_symlink_swap_to_the_same_physical_root_is_rejected() {
         fs::rename(original.with_extension("moved"), original).unwrap();
     }
 }
+
+#[tokio::test]
+async fn staged_content_change_during_final_baseline_does_not_publish() {
+    assert_changed_publish_input_stays_staged(|f| {
+        candidate_path(f, &f.operation).join("references/info.txt")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn journal_change_during_final_baseline_does_not_publish() {
+    assert_changed_publish_input_stays_staged(|f| artifact(f, "journal.json")).await;
+}
+
+async fn assert_changed_publish_input_stays_staged(file: impl FnOnce(&BackedUpFixture) -> PathBuf) {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let candidate = candidate_path(&f, &f.operation);
+    let candidate_identity = identity(&candidate);
+    let original_events = f
+        .repository
+        .list_import_operation_events(&f.operation.id)
+        .await
+        .unwrap();
+    let file = file(&f);
+    let mut changed = fs::read(&file).unwrap();
+    changed[0] ^= 1;
+    let write_path = file.clone();
+    let write_bytes = changed.clone();
+    let result = with_options(
+        &f,
+        PublishOptions {
+            after_staged_check: Some(Box::new(move || {
+                fs::write(write_path, write_bytes).unwrap()
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let op = f
+        .repository
+        .get_import_operation(&f.operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = f
+        .repository
+        .list_import_operation_events(&op.id)
+        .await
+        .unwrap();
+    let target = f.library.join("new-skill");
+    eprintln!(
+        "result={:?} target={} candidate={} checkpoint={} state={:?} events={}",
+        result.as_ref().map(|o| o.state).map_err(|e| e.code()),
+        target.is_dir(),
+        candidate.is_dir(),
+        artifact(&f, "fs-verified.json").is_file(),
+        op.state,
+        events.len()
+    );
+    assert_eq!(
+        result.as_ref().map(|o| o.state).map_err(|e| e.code()),
+        Err("IMPORT_PUBLISH_INVALID")
+    );
+    assert!(
+        !target.exists(),
+        "changed input must be detected before publication"
+    );
+    assert!(!artifact(&f, "fs-verified.json").exists());
+    assert_eq!(identity(&candidate), candidate_identity);
+    assert_eq!(fs::read(file).unwrap(), changed);
+    assert_eq!(op, f.operation);
+    assert_eq!(events, original_events);
+    assert_state(&f, ImportOperationState::Switching, 4).await;
+}

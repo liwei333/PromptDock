@@ -1,6 +1,9 @@
 //! New-only central publication. The write-ahead directory identity proves ownership after rename.
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
+
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,107 @@ struct Reference {
 struct Library {
     id: String,
     identity: String,
+}
+
+struct VerifiedCandidate {
+    directory: Dir,
+    #[cfg(target_os = "macos")]
+    stamps: PublishStamps,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    size: u64,
+    changed: (i64, i64),
+}
+
+#[cfg(target_os = "macos")]
+impl From<cap_std::fs::Metadata> for FileStamp {
+    fn from(value: cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt;
+        Self {
+            device: value.dev(),
+            inode: value.ino(),
+            mode: value.mode(),
+            size: value.len(),
+            changed: (value.ctime(), value.ctime_nsec()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct PublishStamps {
+    paths: BTreeSet<PathBuf>,
+    tree: Vec<FileStamp>,
+    journal: Vec<FileStamp>,
+}
+
+#[cfg(target_os = "macos")]
+impl PublishStamps {
+    fn capture(
+        candidate: &Dir,
+        journal: &Dir,
+        binding: &ValidatedBinding,
+    ) -> Result<Self, AppError> {
+        let mut paths = BTreeSet::new();
+        for file in &binding.source.files {
+            let path = super::security::validate_relative_path(&file.relative_path)
+                .map_err(|_| invalid())?;
+            paths.extend(path.ancestors().map(Path::to_path_buf));
+        }
+        let tree = Self::tree(candidate, &paths)?;
+        let journal = Self::journal(journal)?;
+        Ok(Self {
+            paths,
+            tree,
+            journal,
+        })
+    }
+
+    fn tree(candidate: &Dir, paths: &BTreeSet<PathBuf>) -> Result<Vec<FileStamp>, AppError> {
+        paths
+            .iter()
+            .map(|path| {
+                let Some(name) = path.file_name() else {
+                    return Ok(candidate.dir_metadata().map_err(|_| invalid())?.into());
+                };
+                let mut directories = Vec::new();
+                let mut parent = candidate;
+                for component in path.parent().ok_or_else(invalid)?.components() {
+                    let name = component.as_os_str().to_str().ok_or_else(invalid)?;
+                    let child = open_or_create_dir(parent, name, false).map_err(|_| invalid())?;
+                    directories.push(child);
+                    parent = directories.last().ok_or_else(invalid)?;
+                }
+                Ok(parent.symlink_metadata(name).map_err(|_| invalid())?.into())
+            })
+            .collect()
+    }
+
+    fn journal(directory: &Dir) -> Result<Vec<FileStamp>, AppError> {
+        ["journal.json", "staged.json", "switching.json", INTENT]
+            .into_iter()
+            .map(|name| {
+                Ok(directory
+                    .symlink_metadata(name)
+                    .map_err(|_| invalid())?
+                    .into())
+            })
+            .collect()
+    }
+
+    fn recheck(&self, candidate: &Dir, journal: &Dir) -> Result<(), AppError> {
+        if Self::tree(candidate, &self.paths)? != self.tree
+            || Self::journal(journal)? != self.journal
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +207,8 @@ pub(crate) struct PublishOptions {
     pub(crate) before_rename: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) before_final_rechecks: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) after_staged_check: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) after_intent: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -534,6 +640,14 @@ impl Context {
             tokio::task::spawn_blocking(move || preflight.prepare_publish(options))
                 .await
                 .map_err(|_| io())??;
+        #[cfg(test)]
+        let options = {
+            let mut options = options;
+            if let Some(hook) = options.after_staged_check.take() {
+                hook();
+            }
+            options
+        };
         // Read the central facts only after the full source, history and staged
         // tree checks. An already published directory is verified by ownership.
         let baseline = if candidate.is_some() {
@@ -550,7 +664,15 @@ impl Context {
     fn prepare_publish(
         &self,
         #[allow(unused_mut)] mut options: PublishOptions,
-    ) -> Result<(Handles, CanonicalIntent, Option<Dir>, PublishOptions), AppError> {
+    ) -> Result<
+        (
+            Handles,
+            CanonicalIntent,
+            Option<VerifiedCandidate>,
+            PublishOptions,
+        ),
+        AppError,
+    > {
         let h = self.handles()?;
         self.historical(&h)?;
         let intent = self.intent(&h)?.ok_or_else(invalid)?;
@@ -570,9 +692,7 @@ impl Context {
         }
         self.check_handles(&h)?;
         self.verify_source()?;
-        self.historical(&h)?;
-        require_bytes(&h.journal, INTENT, &intent.1)?;
-        let candidate = match self.verify_staged_candidate(&h, &intent.0) {
+        let candidate = match self.verify_staged_candidate(&h, &intent) {
             Ok(candidate) => Some(candidate),
             // The candidate can disappear here if another publisher moved it.
             Err(_)
@@ -589,21 +709,31 @@ impl Context {
     fn verify_staged_candidate(
         &self,
         h: &Handles,
-        intent: &PublishIntent,
-    ) -> Result<Dir, AppError> {
+        (intent, intent_bytes): &CanonicalIntent,
+    ) -> Result<VerifiedCandidate, AppError> {
         let candidate =
             open_or_create_dir(&h.parent, &self.binding.source.folder, false).map_err(map_io)?;
         if directory_identity(&candidate)? != intent.candidate_identity {
             return Err(target_conflict());
         }
+        // Record the metadata before reading the contents. Any change during
+        // verification or during the central scan invalidates these reads.
+        #[cfg(target_os = "macos")]
+        let stamps = PublishStamps::capture(&candidate, &h.journal, &self.binding)?;
+        self.historical(h)?;
+        require_bytes(&h.journal, INTENT, intent_bytes)?;
         verify_candidate_tree(&candidate, &self.binding.source).map_err(|_| invalid())?;
-        Ok(candidate)
+        Ok(VerifiedCandidate {
+            directory: candidate,
+            #[cfg(target_os = "macos")]
+            stamps,
+        })
     }
     fn finish_publish(
         &self,
         h: Handles,
         (intent, intent_bytes): CanonicalIntent,
-        candidate: Option<Dir>,
+        candidate: Option<VerifiedCandidate>,
         mut options: PublishOptions,
         baseline: Result<(), AppError>,
     ) -> Result<Evidence, AppError> {
@@ -611,9 +741,13 @@ impl Context {
             self.check_handles(&h)?;
             let attempt = (|| -> Result<(), AppError> {
                 baseline?;
+                #[cfg(target_os = "macos")]
+                candidate.stamps.recheck(&candidate.directory, &h.journal)?;
+                self.check_handles(&h)?;
                 let folder = &self.binding.source.folder;
-                if entry_identity(&h.parent, folder)?.as_deref()
-                    != Some(intent.candidate_identity.as_str())
+                if directory_identity(&candidate.directory)? != intent.candidate_identity
+                    || entry_identity(&h.parent, folder)?.as_deref()
+                        != Some(intent.candidate_identity.as_str())
                 {
                     return Err(target_conflict());
                 }
@@ -622,7 +756,8 @@ impl Context {
                     use cap_std::fs::MetadataExt;
                     let target_device = h.library.dir_metadata().map_err(|_| io())?.dev();
                     if h.parent.dir_metadata().map_err(|_| io())?.dev() != target_device
-                        || candidate.dir_metadata().map_err(|_| io())?.dev() != target_device
+                        || candidate.directory.dir_metadata().map_err(|_| io())?.dev()
+                            != target_device
                     {
                         return Err(unsupported());
                     }
