@@ -56,13 +56,14 @@ fn write_skill_named(root: &Path, folder: &str) {
 }
 
 async fn backed_up_fixture(root: &Path) -> BackedUpFixture {
-    backed_up_fixture_with_folder(root, "new-skill", "stage-idempotency-key").await
+    backed_up_fixture_with_folder(root, "new-skill", "stage-idempotency-key", |_| {}).await
 }
 
 async fn backed_up_fixture_with_folder(
     root: &Path,
     folder: &str,
     idempotency_key: &str,
+    before_preview: impl FnOnce(&Path),
 ) -> BackedUpFixture {
     let library = root.join("libraries/library");
     let incoming = root.join("incoming");
@@ -88,6 +89,7 @@ async fn backed_up_fixture_with_folder(
         .await
         .expect("configure library");
     service.scan_library().await.expect("scan library");
+    before_preview(&library);
     let repository = SkillHubRepository::new(database.pool().clone());
     let store = Mutex::new(ImportPlanStore::default());
     let plan = service
@@ -213,7 +215,7 @@ async fn assert_state(f: &BackedUpFixture, state: ImportOperationState, count: u
 async fn real_exclusive_publish_preserves_identity_manifest_source_and_history_and_reopens() {
     for folder in ["new-skill", r"valid\folder"] {
         let temp = tempdir().unwrap();
-        let f = backed_up_fixture_with_folder(temp.path(), folder, "private-key").await;
+        let f = backed_up_fixture_with_folder(temp.path(), folder, "private-key", |_| {}).await;
         let candidate = candidate_path(&f, &f.operation);
         let target = f.library.join(folder);
         let expected = tree_manifest(&candidate);
@@ -864,6 +866,107 @@ async fn source_chain_and_intent_changes_at_rename_boundary_stop_before_moving()
         assert!(!f.library.join("new-skill").exists());
         assert_state(&f, ImportOperationState::Switching, 4).await;
     }
+}
+
+#[tokio::test]
+async fn unrelated_directory_added_at_rename_boundary_rejects_frozen_baseline() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let unrelated = f.library.join("unindexed");
+    let path = unrelated.clone();
+    assert_stale_baseline_at_rename(&f, move || fs::create_dir(path).unwrap()).await;
+    assert!(unrelated.is_dir());
+}
+
+#[tokio::test]
+async fn existing_skill_changed_at_rename_boundary_rejects_frozen_baseline() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture_with_folder(temp.path(), "new-skill", "private-key", |library| {
+        let existing = library.join("existing-skill");
+        fs::create_dir(&existing).unwrap();
+        fs::write(
+            existing.join("SKILL.md"),
+            "---\nname: Existing Skill\ndescription: Central content\n---\noriginal body",
+        )
+        .unwrap();
+    })
+    .await;
+    let path = f.library.join("existing-skill/SKILL.md");
+    let updated = "---\nname: Existing Skill\ndescription: Central content\n---\nupdated body";
+    let changed = path.clone();
+    assert_stale_baseline_at_rename(&f, move || fs::write(changed, updated).unwrap()).await;
+    assert_eq!(fs::read_to_string(path).unwrap(), updated);
+}
+
+async fn assert_stale_baseline_at_rename(
+    f: &BackedUpFixture,
+    change: impl FnOnce() + Send + 'static,
+) {
+    assert!(
+        with_options(
+            f,
+            PublishOptions {
+                fault: Some(PublishFault::AfterIntent),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let evidence = [
+        "journal.json",
+        "staged.json",
+        "switching.json",
+        "publish-intent.json",
+    ]
+    .map(|name| {
+        let path = artifact(f, name);
+        (fs::read(&path).unwrap(), identity(&path), path)
+    });
+    let candidate = candidate_path(f, &f.operation);
+    let snapshot = (identity(&candidate), tree_manifest(&candidate));
+    let events = f
+        .repository
+        .list_import_operation_events(&f.operation.id)
+        .await
+        .unwrap();
+    let result = with_options(
+        f,
+        PublishOptions {
+            before_rename: Some(Box::new(change)),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        result
+            .as_ref()
+            .map(|op| op.state)
+            .map_err(|error| error.code()),
+        Err("BASE_STALE")
+    );
+    assert_eq!((identity(&candidate), tree_manifest(&candidate)), snapshot);
+    for (bytes, inode, path) in evidence {
+        assert_eq!((fs::read(&path).unwrap(), identity(&path)), (bytes, inode));
+    }
+    assert_eq!(
+        f.repository
+            .get_import_operation(&f.operation.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        f.operation
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(&f.operation.id)
+            .await
+            .unwrap(),
+        events
+    );
+    assert!(!f.library.join("new-skill").exists());
+    assert!(!artifact(f, "fs-verified.json").exists());
+    assert_state(f, ImportOperationState::Switching, 4).await;
 }
 
 #[tokio::test]

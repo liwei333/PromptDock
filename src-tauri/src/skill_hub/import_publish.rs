@@ -207,25 +207,8 @@ pub(crate) async fn publish_import_with_options(
     let options = tokio::task::spawn_blocking(move || prepare.durable_intent(options))
         .await
         .map_err(|_| io())??;
-    let check = context.clone();
-    if tokio::task::spawn_blocking(move || check.before_move())
-        .await
-        .map_err(|_| io())??
-        && let Err(error) = revalidate_current_facts(service, &operation, &context.binding).await
-    {
-        let check = context.clone();
-        if tokio::task::spawn_blocking(move || check.before_move())
-            .await
-            .map_err(|_| io())??
-        {
-            return Err(error);
-        }
-    }
     current_library(service, &operation).await?;
-    let work = context.clone();
-    let evidence = tokio::task::spawn_blocking(move || work.publish(options))
-        .await
-        .map_err(|_| io())??;
+    let evidence = context.clone().publish(service, options).await?;
     // Re-open all historical evidence after filesystem durability and before the short DB transaction.
     let after = read_switching_evidence(control, &operation, &context.binding)
         .await
@@ -539,20 +522,58 @@ impl Context {
         }
         Ok(options)
     }
-    fn publish(&self, options: PublishOptions) -> Result<Evidence, AppError> {
-        let mut options = options;
+    async fn publish(
+        self,
+        service: &SkillHubService,
+        options: PublishOptions,
+    ) -> Result<Evidence, AppError> {
+        let preflight = self.clone();
+        let (h, intent, moving, options) =
+            tokio::task::spawn_blocking(move || preflight.prepare_publish(options))
+                .await
+                .map_err(|_| io())??;
+        // Read the frozen facts at the final publication boundary. An already
+        // published directory is identified by its intent and manifest instead.
+        let baseline = if moving {
+            revalidate_current_facts(service, &self.operation, &self.binding).await
+        } else {
+            Ok(())
+        };
+        tokio::task::spawn_blocking(move || {
+            self.finish_publish(h, intent, moving, options, baseline)
+        })
+        .await
+        .map_err(|_| io())?
+    }
+    fn prepare_publish(
+        &self,
+        #[allow(unused_mut)] mut options: PublishOptions,
+    ) -> Result<(Handles, CanonicalIntent, bool, PublishOptions), AppError> {
         let h = self.handles()?;
         self.historical(&h)?;
-        let (intent, intent_bytes) = self.intent(&h)?.ok_or_else(invalid)?;
+        let intent = self.intent(&h)?.ok_or_else(invalid)?;
+        let moving = self.snapshot(&h)?.1;
         // Never infer ownership from content. Both the held capability and its currently
         // reachable path must still identify the exact directory recorded before rename.
-        if self.snapshot(&h)?.1 {
+        if moving {
             self.verify_source()?;
             self.check_handles(&h)?;
             #[cfg(test)]
             if let Some(hook) = options.before_rename.take() {
                 hook();
             }
+        }
+        Ok((h, intent, moving, options))
+    }
+    fn finish_publish(
+        &self,
+        h: Handles,
+        (intent, intent_bytes): CanonicalIntent,
+        moving: bool,
+        mut options: PublishOptions,
+        baseline: Result<(), AppError>,
+    ) -> Result<Evidence, AppError> {
+        if moving {
             self.check_handles(&h)?;
             self.verify_source()?;
             self.historical(&h)?;
@@ -560,6 +581,7 @@ impl Context {
             // Recheck candidate identity and manifest, but deliberately let exclusive rename
             // reject a new target occupant, including an empty directory or dangling link.
             let attempt = (|| -> Result<(), AppError> {
+                baseline?;
                 let folder = &self.binding.source.folder;
                 let candidate = open_or_create_dir(&h.parent, folder, false).map_err(map_io)?;
                 if directory_identity(&candidate)? != intent.candidate_identity {
@@ -592,7 +614,7 @@ impl Context {
                 Ok(())
             })();
             if let Err(error) = attempt {
-                // Another publisher may have moved the candidate after our last inventory
+                // Another publisher may have moved the candidate during the baseline check
                 // or before open/rename. Re-read physical ownership and the full target tree.
                 if !self.location(&h, Some(&intent)).is_ok_and(|moving| !moving) {
                     return Err(error);
