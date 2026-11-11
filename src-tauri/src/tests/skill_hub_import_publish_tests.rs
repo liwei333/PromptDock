@@ -22,6 +22,7 @@ use crate::{
             commit_published_import_after_read, finalize_published_import, publish_import,
             publish_import_with_options,
         },
+        import_recovery::{RecoveryOutcome, recover_interrupted_imports},
         import_stage::checkpoint_import_staged,
         import_switch::checkpoint_import_switching,
         repositories::SkillHubRepository,
@@ -93,27 +94,14 @@ async fn backed_up_fixture_with_folder(
     service.scan_library().await.expect("scan library");
     before_preview(&library);
     let repository = SkillHubRepository::new(database.pool().clone());
-    let store = Mutex::new(ImportPlanStore::default());
-    let plan = service
-        .preview_local_import(source.to_string_lossy().into_owned())
-        .await
-        .expect("preview import");
-    let token = store.lock().expect("plan store").insert(plan).token;
-    let prepared = prepare_import_operation(&store, &service, &repository, &token, idempotency_key)
-        .await
-        .expect("prepare operation")
-        .operation;
-    let backed = checkpoint_import_backed_up(&service, &repository, &control_root, &prepared.id)
-        .await
-        .expect("backed-up checkpoint");
-
-    let operation = checkpoint_import_staged(&service, &repository, &control_root, &backed.id)
-        .await
-        .expect("staged");
-    let operation =
-        checkpoint_import_switching(&service, &repository, &control_root, &operation.id)
-            .await
-            .unwrap();
+    let operation = switch_fixture(
+        &service,
+        &repository,
+        &control_root,
+        &source,
+        idempotency_key,
+    )
+    .await;
     BackedUpFixture {
         database,
         service,
@@ -123,6 +111,47 @@ async fn backed_up_fixture_with_folder(
         library,
         control_root,
     }
+}
+
+async fn switch_fixture(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    source: &Path,
+    idempotency_key: &str,
+) -> ImportOperation {
+    let store = Mutex::new(ImportPlanStore::default());
+    let plan = service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .expect("preview import");
+    let token = store.lock().expect("plan store").insert(plan).token;
+    let prepared = prepare_import_operation(&store, service, repository, &token, idempotency_key)
+        .await
+        .expect("prepare operation")
+        .operation;
+    let backed = checkpoint_import_backed_up(service, repository, control_root, &prepared.id)
+        .await
+        .expect("backed-up checkpoint");
+
+    let operation = checkpoint_import_staged(service, repository, control_root, &backed.id)
+        .await
+        .expect("staged");
+    checkpoint_import_switching(service, repository, control_root, &operation.id)
+        .await
+        .unwrap()
+}
+
+async fn add_switching_fixture(f: &BackedUpFixture, folder: &str) -> ImportOperation {
+    let incoming = f.source.parent().unwrap();
+    write_skill_named(incoming, folder);
+    let source = incoming.join(folder);
+    let path = source.join("SKILL.md");
+    let content = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Staged Checkpoint", folder);
+    fs::write(path, content).unwrap();
+    switch_fixture(&f.service, &f.repository, &f.control_root, &source, folder).await
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -1711,4 +1740,253 @@ async fn finalized_import_rechecks_index_for_first_and_terminal_calls() {
             .len(),
         7
     );
+}
+
+#[tokio::test]
+async fn startup_recovery_resumes_owned_imports_and_isolates_conflicts_after_reopen() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let broken = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    let marker = artifact(&f, "fs-verified.json");
+    fs::write(&marker, b"unrecognized evidence").unwrap();
+
+    let moved = add_switching_fixture(&f, "already-moved").await;
+    let result = publish_import_with_options(
+        &f.service,
+        &f.repository,
+        &f.control_root,
+        &moved.id,
+        PublishOptions {
+            fault: Some(PublishFault::AfterRename),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    let target = f.library.join("already-moved");
+    let physical = identity(&target);
+
+    let verified = add_switching_fixture(&f, "already-verified").await;
+    publish_import(&f.service, &f.repository, &f.control_root, &verified.id)
+        .await
+        .unwrap();
+
+    let indexed = add_switching_fixture(&f, "already-indexed").await;
+    publish_import(&f.service, &f.repository, &f.control_root, &indexed.id)
+        .await
+        .unwrap();
+    commit_published_import(&f.service, &f.repository, &f.control_root, &indexed.id)
+        .await
+        .unwrap();
+    let pool = f.database.pool();
+    sqlx::query("CREATE TRIGGER recovery_cut BEFORE INSERT ON sh_import_operation_events WHEN NEW.to_state = 'cleanup_done' BEGIN SELECT RAISE(FAIL, 'test interruption'); END")
+        .execute(pool).await.unwrap();
+    assert!(
+        finalize_published_import(&f.service, &f.repository, &f.control_root, &indexed.id)
+            .await
+            .is_err()
+    );
+    sqlx::query("DROP TRIGGER recovery_cut")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let pending = add_switching_fixture(&f, "not-moved").await;
+    assert!(
+        publish_import_with_options(
+            &f.service,
+            &f.repository,
+            &f.control_root,
+            &pending.id,
+            PublishOptions {
+                fault: Some(PublishFault::AfterIntent),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let candidate = candidate_path(&f, &pending);
+    let pending_tree = tree_manifest(&candidate);
+    let pending_intent = f
+        .control_root
+        .join("skill_hub/journals")
+        .join(&pending.id)
+        .join("publish-intent.json");
+    let intent_before = (
+        identity(&pending_intent),
+        fs::read(&pending_intent).unwrap(),
+    );
+    f.database.pool().close().await;
+    let database = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(database.pool().clone());
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let report = recover_interrupted_imports(&service, &repository, &f.control_root)
+        .await
+        .unwrap();
+    let by_id = |id: &str| {
+        report
+            .iter()
+            .find(|entry| entry.operation_id.as_deref() == Some(id))
+            .map(|entry| (entry.outcome, entry.reason))
+            .unwrap()
+    };
+    assert_eq!(
+        by_id(&broken.id),
+        (RecoveryOutcome::NeedsReview, Some("IMPORT_PUBLISH_INVALID"))
+    );
+    assert_eq!(by_id(&moved.id), (RecoveryOutcome::Completed, None));
+    assert_eq!(by_id(&indexed.id), (RecoveryOutcome::Completed, None));
+    assert_eq!(by_id(&verified.id), (RecoveryOutcome::Completed, None));
+    assert_eq!(
+        by_id(&pending.id),
+        (
+            RecoveryOutcome::AwaitingConfirmation,
+            Some("IMPORT_AWAITING_MOVE")
+        )
+    );
+    assert_eq!(identity(&target), physical);
+    assert_eq!(fs::read(marker).unwrap(), b"unrecognized evidence");
+    assert_eq!(tree_manifest(&candidate), pending_tree);
+    assert_eq!(
+        (
+            identity(&pending_intent),
+            fs::read(&pending_intent).unwrap()
+        ),
+        intent_before
+    );
+    assert!(!f.library.join("not-moved").exists());
+    for (id, state, events) in [
+        (&broken.id, ImportOperationState::RecoveryRequired, 6),
+        (&moved.id, ImportOperationState::CleanupDone, 7),
+        (&indexed.id, ImportOperationState::CleanupDone, 7),
+        (&verified.id, ImportOperationState::CleanupDone, 7),
+        (&pending.id, ImportOperationState::Switching, 4),
+    ] {
+        let op = repository.get_import_operation(id).await.unwrap().unwrap();
+        assert_eq!(op.state, state);
+        assert_eq!(
+            repository
+                .list_import_operation_events(id)
+                .await
+                .unwrap()
+                .len(),
+            events
+        );
+    }
+    assert_eq!(
+        repository.get_import_operation(&pending.id).await.unwrap(),
+        Some(pending)
+    );
+    let repeat = recover_interrupted_imports(&service, &repository, &f.control_root)
+        .await
+        .unwrap();
+    assert_eq!(repeat.len(), 1);
+    assert_eq!(repeat[0].outcome, RecoveryOutcome::AwaitingConfirmation);
+}
+
+#[tokio::test]
+async fn startup_recovery_never_repeats_a_first_move_or_recreates_a_missing_intent() {
+    for lose_intent in [false, true] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        assert!(
+            with_options(
+                &f,
+                PublishOptions {
+                    fault: Some(PublishFault::AfterRename),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        let candidate = candidate_path(&f, &f.operation);
+        let target = f.library.join("new-skill");
+        let original = identity(&target);
+        let intent = artifact(&f, "publish-intent.json");
+        if lose_intent {
+            fs::remove_file(&intent).unwrap();
+        }
+        let from = target.clone();
+        let to = candidate.clone();
+        let result = with_options(
+            &f,
+            PublishOptions {
+                resume_only: true,
+                after_intent: (!lose_intent).then(|| {
+                    Box::new(move || fs::rename(from, to).unwrap()) as Box<dyn FnOnce() + Send>
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        if lose_intent {
+            assert!(result.is_err());
+            assert!(!intent.exists());
+            assert_eq!(identity(&target), original);
+            assert!(!candidate.exists());
+        } else {
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|op| op.state)
+                    .map_err(|error| error.code()),
+                Err("IMPORT_AWAITING_MOVE")
+            );
+            assert_eq!(identity(&candidate), original);
+            assert!(!target.exists());
+        }
+        assert!(!artifact(&f, "fs-verified.json").exists());
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_continues_past_an_undecodable_operation_row() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let healthy = add_switching_fixture(&f, "healthy").await;
+    publish_import(&f.service, &f.repository, &f.control_root, &healthy.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sh_import_operations SET updated_at = 'invalid timestamp' WHERE id = ?")
+        .bind(&f.operation.id)
+        .execute(f.database.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO sh_import_operations
+         (id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash,
+          source_manifest_json, library_id, library_identity, baseline_identity,
+          baseline_hash, baseline_manifest_json, recovery_metadata_json, state,
+          created_at, updated_at)
+         SELECT x'6162', kind, 'bad-id-test', plan_hash, source_identity, source_manifest_hash,
+          source_manifest_json, library_id, library_identity, baseline_identity,
+          baseline_hash, baseline_manifest_json, recovery_metadata_json, state, 0, 0
+         FROM sh_import_operations WHERE id = ?",
+    )
+    .bind(&f.operation.id)
+    .execute(f.database.pool())
+    .await
+    .unwrap();
+    let report = recover_interrupted_imports(&f.service, &f.repository, &f.control_root)
+        .await
+        .unwrap();
+    assert!(report[0].operation_id.is_none());
+    assert_eq!(report[0].outcome, RecoveryOutcome::RetryLater);
+    assert_eq!(report[0].reason, Some("DATABASE_ERROR"));
+    assert_eq!(
+        report[1].operation_id.as_deref(),
+        Some(f.operation.id.as_str())
+    );
+    assert_eq!(report[1].outcome, RecoveryOutcome::RetryLater);
+    assert_eq!(report[1].reason, Some("DATABASE_ERROR"));
+    assert_eq!(report[2].operation_id.as_deref(), Some(healthy.id.as_str()));
+    assert_eq!(report[2].outcome, RecoveryOutcome::Completed);
 }

@@ -9,10 +9,10 @@ use crate::domain::errors::AppError;
 
 use super::domain::{
     CandidateScan, ImportBaseline, ImportBaselineSkill, ImportOperation, ImportOperationBinding,
-    ImportOperationCreateOutcome, ImportOperationEvent, ImportOperationKind, ImportOperationState,
-    ImportOperationTransition, LibraryStatus, NewImportOperation, SkillDetail, SkillFile,
-    SkillLibrary, SkillListQuery, SkillRevision, SkillScanReport, SkillStatus, SkillSummary,
-    StableSnapshot,
+    ImportOperationCreateOutcome, ImportOperationEvent, ImportOperationFailure,
+    ImportOperationKind, ImportOperationState, ImportOperationTransition, LibraryStatus,
+    NewImportOperation, SkillDetail, SkillFile, SkillLibrary, SkillListQuery, SkillRevision,
+    SkillScanReport, SkillStatus, SkillSummary, StableSnapshot,
 };
 
 #[derive(Clone)]
@@ -147,6 +147,46 @@ impl SkillHubRepository {
             .fetch_optional(&self.pool)
             .await?;
         row.as_ref().map(map_import_operation).transpose()
+    }
+
+    pub(crate) async fn interrupted_import_ids(&self) -> Result<Vec<Option<String>>, AppError> {
+        let rows = sqlx::query(
+            "SELECT id FROM sh_import_operations
+             WHERE state IN ('switching', 'fs_verified', 'db_committed')
+             ORDER BY created_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|row| row.try_get("id").ok()).collect())
+    }
+
+    pub(crate) async fn require_import_recovery_review(
+        &self,
+        observed: &ImportOperation,
+        failure: ImportOperationFailure,
+    ) -> Result<bool, AppError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(&observed.id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let current = row.as_ref().map(map_import_operation).transpose()?;
+        if current.as_ref() != Some(observed) {
+            return Ok(false);
+        }
+        transition_import_operation_in(
+            &mut transaction,
+            &observed.id,
+            ImportOperationTransition {
+                expected_state: observed.state,
+                next_state: ImportOperationState::RecoveryRequired,
+                recovery_metadata: observed.recovery_metadata.clone(),
+                failure: Some(failure),
+            },
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(true)
     }
 
     pub async fn transition_import_operation(
@@ -914,16 +954,16 @@ impl SkillHubRepository {
 
 fn map_library(row: &sqlx::sqlite::SqliteRow) -> Result<SkillLibrary, AppError> {
     Ok(SkillLibrary {
-        id: row.get("id"),
-        display_path: row.get("display_path"),
-        canonical_path: row.get("canonical_path"),
-        identity: row.get("identity"),
-        status: LibraryStatus::parse(row.get::<String, _>("status").as_str())?,
-        error_code: row.get("error_code"),
-        error_message: row.get("error_message"),
-        validated_at: row.get("validated_at"),
-        last_successful_scan_at: row.get("last_successful_scan_at"),
-        updated_at: row.get("updated_at"),
+        id: row.try_get("id")?,
+        display_path: row.try_get("display_path")?,
+        canonical_path: row.try_get("canonical_path")?,
+        identity: row.try_get("identity")?,
+        status: LibraryStatus::parse(row.try_get::<String, _>("status")?.as_str())?,
+        error_code: row.try_get("error_code")?,
+        error_message: row.try_get("error_message")?,
+        validated_at: row.try_get("validated_at")?,
+        last_successful_scan_at: row.try_get("last_successful_scan_at")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
 
@@ -989,22 +1029,25 @@ async fn require_committed_index(
             .bind(&snapshot.manifest_hash).bind(&snapshot.manifest_json).bind(&frontmatter)
             .fetch_optional(&mut **transaction).await?;
     let revision = revision.ok_or_else(import_index_conflict)?;
-    let files = sqlx::query(
+    type IndexedFile = (String, String, i64, bool, String, bool);
+    let files = sqlx::query_as::<_, IndexedFile>(
         "SELECT relative_path, sha256, size_bytes, executable, kind, previewable
-                 FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path",
+         FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path",
     )
     .bind(&revision)
     .fetch_all(&mut **transaction)
     .await?;
     if files.len() != snapshot.files.len()
-        || files.iter().zip(&snapshot.files).any(|(row, file)| {
-            row.get::<String, _>("relative_path") != file.relative_path
-                || row.get::<String, _>("sha256") != file.sha256
-                || row.get::<i64, _>("size_bytes") != file.size_bytes
-                || row.get::<bool, _>("executable") != file.executable
-                || row.get::<String, _>("kind") != file.kind
-                || row.get::<bool, _>("previewable") != file.previewable
-        })
+        || files.iter().zip(&snapshot.files).any(
+            |((path, hash, size, executable, kind, previewable), file)| {
+                path != &file.relative_path
+                    || hash != &file.sha256
+                    || *size != file.size_bytes
+                    || *executable != file.executable
+                    || kind != &file.kind
+                    || *previewable != file.previewable
+            },
+        )
     {
         return Err(import_index_conflict());
     }
@@ -1132,37 +1175,37 @@ async fn transition_import_operation_in(
 }
 
 fn map_import_operation(row: &sqlx::sqlite::SqliteRow) -> Result<ImportOperation, AppError> {
-    let source_manifest_json: String = row.get("source_manifest_json");
-    let baseline_manifest_json: String = row.get("baseline_manifest_json");
-    let recovery_metadata_json: String = row.get("recovery_metadata_json");
+    let source_manifest_json: String = row.try_get("source_manifest_json")?;
+    let baseline_manifest_json: String = row.try_get("baseline_manifest_json")?;
+    let recovery_metadata_json: String = row.try_get("recovery_metadata_json")?;
     let recovery_from_state = row
-        .get::<Option<String>, _>("recovery_from_state")
+        .try_get::<Option<String>, _>("recovery_from_state")?
         .as_deref()
         .map(ImportOperationState::parse)
         .transpose()?;
     Ok(ImportOperation {
-        id: row.get("id"),
-        kind: ImportOperationKind::parse(row.get::<String, _>("kind").as_str())?,
-        idempotency_key: row.get("idempotency_key"),
+        id: row.try_get("id")?,
+        kind: ImportOperationKind::parse(row.try_get::<String, _>("kind")?.as_str())?,
+        idempotency_key: row.try_get("idempotency_key")?,
         binding: ImportOperationBinding {
-            plan_hash: row.get("plan_hash"),
-            source_identity: row.get("source_identity"),
-            source_manifest_hash: row.get("source_manifest_hash"),
+            plan_hash: row.try_get("plan_hash")?,
+            source_identity: row.try_get("source_identity")?,
+            source_manifest_hash: row.try_get("source_manifest_hash")?,
             source_manifest: parse_json_object(&source_manifest_json, "来源 manifest")?,
-            library_id: row.get("library_id"),
-            library_identity: row.get("library_identity"),
-            baseline_identity: row.get("baseline_identity"),
-            baseline_hash: row.get("baseline_hash"),
+            library_id: row.try_get("library_id")?,
+            library_identity: row.try_get("library_identity")?,
+            baseline_identity: row.try_get("baseline_identity")?,
+            baseline_hash: row.try_get("baseline_hash")?,
             baseline_manifest: parse_json_object(&baseline_manifest_json, "基线 manifest")?,
         },
         recovery_metadata: parse_json_object(&recovery_metadata_json, "恢复元数据")?,
-        state: ImportOperationState::parse(row.get::<String, _>("state").as_str())?,
+        state: ImportOperationState::parse(row.try_get::<String, _>("state")?.as_str())?,
         recovery_from_state,
-        error_code: row.get("error_code"),
-        error_summary: row.get("error_summary"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-        finished_at: row.get("finished_at"),
+        error_code: row.try_get("error_code")?,
+        error_summary: row.try_get("error_summary")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        finished_at: row.try_get("finished_at")?,
     })
 }
 

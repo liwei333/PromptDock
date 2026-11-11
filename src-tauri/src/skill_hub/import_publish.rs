@@ -215,6 +215,7 @@ type CanonicalIntent = (PublishIntent, Vec<u8>);
 type ImmutableHook = (&'static str, Box<dyn FnOnce() + Send>);
 #[derive(Default)]
 pub(crate) struct PublishOptions {
+    pub(crate) resume_only: bool,
     #[cfg(test)]
     pub(crate) fault: Option<PublishFault>,
     #[cfg(test)]
@@ -233,6 +234,13 @@ pub(crate) struct PublishOptions {
     pub(crate) after_checkpoint: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) intent_barrier: Option<std::sync::Arc<std::sync::Barrier>>,
+}
+
+impl PublishOptions {
+    pub(crate) fn resume_only(mut self) -> Self {
+        self.resume_only = true;
+        self
+    }
 }
 
 pub(crate) async fn publish_import(
@@ -284,6 +292,9 @@ pub(crate) async fn publish_import_with_options(
         .await
         .map_err(|_| io())??;
     if before_move {
+        if options.resume_only {
+            return Err(awaiting_move());
+        }
         let facts = revalidate_current_facts(service, &operation, &context.binding).await;
         if let Err(error) = facts {
             let retry = context.clone();
@@ -878,6 +889,9 @@ impl Context {
         let h = self.handles()?;
         self.historical(&h)?;
         let (previous, moving) = self.snapshot(&h)?;
+        if options.resume_only && moving {
+            return Err(awaiting_move());
+        }
         let intent = match previous {
             Some((intent, _)) => intent,
             None => {
@@ -892,14 +906,16 @@ impl Context {
             }
         };
         // Bind the just-verified root, and refuse a replacement between inventory and intent.
-        self.location(&h, Some(&intent))?;
+        if self.location(&h, Some(&intent))? && options.resume_only {
+            return Err(awaiting_move());
+        }
         self.check_handles(&h)?;
         let intent_bytes = encode(&intent)?;
         #[cfg(test)]
         if let Some(barrier) = options.intent_barrier.take() {
             barrier.wait();
         }
-        if self.operation.state == ImportOperationState::FsVerified {
+        if options.resume_only || self.operation.state == ImportOperationState::FsVerified {
             require_bytes(&h.journal, INTENT, &intent_bytes)?;
         } else {
             immutable(&h.journal, INTENT, &intent_bytes, &mut options)?;
@@ -964,6 +980,9 @@ impl Context {
         let moving = self.snapshot(&h)?.1;
         if !moving {
             return Ok((h, intent, None, options));
+        }
+        if options.resume_only {
+            return Err(awaiting_move());
         }
         self.verify_source()?;
         self.check_handles(&h)?;
@@ -1344,6 +1363,12 @@ fn exclusive_rename(_: &Dir, _: &str, _: &Dir, _: RenameFault) -> Result<(), Ren
 }
 fn invalid() -> AppError {
     AppError::skill_hub("IMPORT_PUBLISH_INVALID", "发布证据或校验链无效")
+}
+fn awaiting_move() -> AppError {
+    AppError::skill_hub(
+        "IMPORT_AWAITING_MOVE",
+        "导入尚未移动到中央库，需要确认后继续",
+    )
 }
 fn io() -> AppError {
     AppError::skill_hub("IMPORT_PUBLISH_IO", "无法安全持久化中央发布")
