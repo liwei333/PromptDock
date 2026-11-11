@@ -545,3 +545,7 @@ fn io() -> AppError {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod restore_preview;
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod restore_apply;

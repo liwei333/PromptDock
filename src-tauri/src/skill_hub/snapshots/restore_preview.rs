@@ -51,6 +51,18 @@ pub(crate) async fn preview_skill_restore_with_hook(
     snapshot_revision: &str,
     after_files: impl FnOnce(),
 ) -> Result<RestorePreview, AppError> {
+    let (preview, _) =
+        verified_restore_preview(repo, control, skill, snapshot_revision, after_files).await?;
+    Ok(preview)
+}
+
+pub(super) async fn verified_restore_preview(
+    repo: &SkillHubRepository,
+    control: &Path,
+    skill: &str,
+    snapshot_revision: &str,
+    after_files: impl FnOnce(),
+) -> Result<(RestorePreview, PreviewProof), AppError> {
     if !SNAPSHOT_SUPPORTED {
         return Err(AppError::skill_hub(
             "SNAPSHOT_UNSUPPORTED",
@@ -160,40 +172,61 @@ pub(crate) async fn preview_skill_restore_with_hook(
     .map_err(|_| io())??;
     after_files();
     let mut transaction = repo.pool().begin().await?;
-    let checked_live =
-        super::read_revision_row(&mut *transaction, skill, &preview.current_revision_id, true)
-            .await?;
-    let checked_target =
-        super::read_revision_row(&mut *transaction, skill, snapshot_revision, false).await?;
-    let checked_record: Option<super::SkillSnapshot> = sqlx::query_as(super::SNAPSHOT_SELECT)
-        .bind(snapshot_revision)
-        .fetch_optional(&mut *transaction)
-        .await?;
-    if checked_live != proof.live_row
-        || checked_target != proof.historical_row
-        || checked_record.as_ref() != Some(&proof.artifact.record)
-    {
-        return Err(stale());
-    }
+    proof.check_rows(&mut transaction, &preview).await?;
     transaction.commit().await?;
-    tokio::task::spawn_blocking(move || proof.recheck())
-        .await
-        .map_err(|_| io())??;
-    Ok(preview)
+    let proof = tokio::task::spawn_blocking(move || {
+        proof.recheck()?;
+        Ok::<_, AppError>(proof)
+    })
+    .await
+    .map_err(|_| io())??;
+    Ok((preview, proof))
 }
 
-struct PreviewProof {
+pub(super) struct PreviewProof {
     control: PathBuf,
-    live_row: super::RevisionRow,
-    historical_row: super::RevisionRow,
-    live_identity: String,
+    pub(super) live_row: super::RevisionRow,
+    pub(super) historical_row: super::RevisionRow,
+    pub(super) live_identity: String,
     #[cfg(target_os = "macos")]
     live_stamps: super::TreeStamps,
-    artifact: Artifact,
+    pub(super) artifact: Artifact,
 }
 
 impl PreviewProof {
-    fn recheck(&self) -> Result<(), AppError> {
+    pub(super) async fn check_rows(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        preview: &RestorePreview,
+    ) -> Result<(), AppError> {
+        let checked_live = super::read_revision_row(
+            &mut *connection,
+            &preview.skill_id,
+            &preview.current_revision_id,
+            true,
+        )
+        .await?;
+        let checked_target = super::read_revision_row(
+            &mut *connection,
+            &preview.skill_id,
+            &preview.target_revision_id,
+            false,
+        )
+        .await?;
+        let checked_record: Option<super::SkillSnapshot> = sqlx::query_as(super::SNAPSHOT_SELECT)
+            .bind(&preview.target_revision_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+        if checked_live != self.live_row
+            || checked_target != self.historical_row
+            || checked_record.as_ref() != Some(&self.artifact.record)
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), AppError> {
         self.artifact.recheck(&self.control)?;
         let library = open_source_library(&self.live_row)?;
         let source =
