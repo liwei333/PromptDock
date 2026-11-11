@@ -366,3 +366,5 @@ fn restore_root(control: &Path, create: bool) -> Result<(String, Dir), AppError>
     let restores = open_or_create_dir(&hub, "restores", create).map_err(|_| invalid())?;
     Ok((identity(&root)?, restores))
 }
+
+pub(crate) mod execution;

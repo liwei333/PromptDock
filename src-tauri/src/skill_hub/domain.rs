@@ -122,7 +122,7 @@ pub struct SkillRevision {
     pub snapshot_created_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillFile {
     pub relative_path: String,

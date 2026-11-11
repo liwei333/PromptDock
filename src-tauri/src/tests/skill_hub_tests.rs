@@ -1254,7 +1254,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
     assert_eq!(&v7_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        8
+        9
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")

@@ -71,10 +71,19 @@ impl Plan {
         revision: &str,
         current: bool,
     ) -> Result<Self, AppError> {
+        Self::load_in(repo.pool(), skill, revision, current).await
+    }
+
+    async fn load_in<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+        skill: &str,
+        revision: &str,
+        current: bool,
+    ) -> Result<Self, AppError> {
         if !Uuid::parse_str(revision).is_ok_and(|id| id.to_string() == revision) {
             return Err(invalid());
         }
-        let row = read_revision_row(repo.pool(), skill, revision, current).await?;
+        let row = read_revision_row(executor, skill, revision, current).await?;
         let path = Path::new(&row.folder);
         if !matches!(path.components().next(), Some(Component::Normal(_)))
             || path.file_name() != Some(path.as_os_str())
