@@ -19,7 +19,8 @@ use crate::{
         import_prepare::prepare_import_operation,
         import_publish::{
             PublishFault, PublishOptions, commit_published_import,
-            commit_published_import_after_read, publish_import, publish_import_with_options,
+            commit_published_import_after_read, finalize_published_import, publish_import,
+            publish_import_with_options,
         },
         import_stage::checkpoint_import_staged,
         import_switch::checkpoint_import_switching,
@@ -1555,4 +1556,159 @@ async fn verified_import_index_rejects_staging_entry_recreated_after_read() {
     assert!(candidate.is_dir());
     assert!(f.library.join("new-skill").is_dir());
     assert_state(&f, ImportOperationState::FsVerified, 5).await;
+}
+
+#[tokio::test]
+async fn finalized_import_preserves_unknown_staging_and_reuses_durable_checkpoint() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    let committed =
+        commit_published_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+            .await
+            .unwrap();
+    let finalize =
+        || finalize_published_import(&f.service, &f.repository, &f.control_root, &f.operation.id);
+    let candidate = candidate_path(&f, &f.operation);
+    let unknown = candidate.with_file_name("user-file");
+    fs::write(&unknown, b"keep this").unwrap();
+    assert!(finalize().await.is_err());
+    assert_eq!(fs::read(&unknown).unwrap(), b"keep this");
+    let checkpoint = artifact(&f, "cleanup-done.json");
+    assert!(!checkpoint.exists());
+    fs::remove_file(&unknown).unwrap();
+    fs::write(&checkpoint, b"unknown checkpoint").unwrap();
+    assert!(finalize().await.is_err());
+    assert_eq!(fs::read(&checkpoint).unwrap(), b"unknown checkpoint");
+    fs::remove_file(&checkpoint).unwrap();
+
+    let pool = f.database.pool();
+    sqlx::query("CREATE TRIGGER reject_cleanup BEFORE INSERT ON sh_import_operation_events WHEN NEW.to_state = 'cleanup_done' BEGIN SELECT RAISE(FAIL, 'test failure'); END")
+        .execute(pool).await.unwrap();
+    assert!(finalize().await.is_err());
+    let evidence = (identity(&checkpoint), fs::read(&checkpoint).unwrap());
+    assert_eq!(
+        f.repository
+            .get_import_operation(&committed.id)
+            .await
+            .unwrap(),
+        Some(committed.clone())
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(&committed.id)
+            .await
+            .unwrap()
+            .len(),
+        6
+    );
+    sqlx::query("DROP TRIGGER reject_cleanup")
+        .execute(pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let database = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let service = SkillHubService::new(database.pool().clone());
+    let finalize =
+        || finalize_published_import(&service, &repository, &f.control_root, &committed.id);
+    let (a, b) = tokio::join!(finalize(), finalize());
+    let done = a.unwrap();
+    assert_eq!(done, b.unwrap());
+    assert_eq!(done.state, ImportOperationState::CleanupDone);
+    assert_eq!(finalize().await.unwrap(), done);
+    assert_eq!(
+        (identity(&checkpoint), fs::read(&checkpoint).unwrap()),
+        evidence
+    );
+    assert!(f.library.join("new-skill/SKILL.md").is_file());
+    assert!(!candidate.exists());
+    let events = repository
+        .list_import_operation_events(&done.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[6].code, "IMPORT_CLEANUP_DONE");
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
+#[tokio::test]
+async fn finalized_import_rechecks_index_for_first_and_terminal_calls() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let id = &f.operation.id;
+    publish_import(&f.service, &f.repository, &f.control_root, id)
+        .await
+        .unwrap();
+    let committed = commit_published_import(&f.service, &f.repository, &f.control_root, id)
+        .await
+        .unwrap();
+    let finalize = || finalize_published_import(&f.service, &f.repository, &f.control_root, id);
+    let pool = f.database.pool();
+    sqlx::query("UPDATE sh_skills SET description = 'changed index' WHERE folder = 'new-skill'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        finalize()
+            .await
+            .as_ref()
+            .map(|op| op.state)
+            .map_err(|e| e.code()),
+        Err("IMPORT_INDEX_CONFLICT")
+    );
+    assert!(!artifact(&f, "cleanup-done.json").exists());
+    assert_eq!(
+        f.repository.get_import_operation(id).await.unwrap(),
+        Some(committed)
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(id)
+            .await
+            .unwrap()
+            .len(),
+        6
+    );
+
+    sqlx::query(
+        "UPDATE sh_skills SET description = 'Private candidate' WHERE folder = 'new-skill'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let done = finalize().await.unwrap();
+    assert_eq!(done.state, ImportOperationState::CleanupDone);
+    sqlx::query("UPDATE sh_skills SET description = 'changed again' WHERE folder = 'new-skill'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        finalize()
+            .await
+            .as_ref()
+            .map(|op| op.state)
+            .map_err(|e| e.code()),
+        Err("IMPORT_INDEX_CONFLICT")
+    );
+    assert_eq!(
+        f.repository.get_import_operation(id).await.unwrap(),
+        Some(done)
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(id)
+            .await
+            .unwrap()
+            .len(),
+        7
+    );
 }

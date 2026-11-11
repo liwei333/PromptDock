@@ -31,6 +31,7 @@ use crate::domain::errors::AppError;
 const LIMIT: u64 = 2 * 1024 * 1024;
 const INTENT: &str = "publish-intent.json";
 const VERIFIED: &str = "fs-verified.json";
+const CLEANUP_DONE: &str = "cleanup-done.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,7 +53,7 @@ struct VerifiedCandidate {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -76,6 +77,7 @@ impl From<cap_std::fs::Metadata> for FileStamp {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
 struct PublishStamps {
     paths: BTreeSet<PathBuf>,
     tree: Vec<FileStamp>,
@@ -154,6 +156,7 @@ enum Disposition {
 #[serde(rename_all = "snake_case")]
 enum CompletedState {
     FsVerified,
+    CleanupDone,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,6 +185,17 @@ struct FsVerified {
     folder: String,
     target_identity: String,
     manifest: StagedCandidate,
+    last_completed_state: CompletedState,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupCheckpoint {
+    schema_version: u32,
+    checkpoint_version: u32,
+    operation_id: String,
+    previous: Reference,
+    target_identity: String,
     last_completed_state: CompletedState,
 }
 
@@ -395,6 +409,50 @@ pub(crate) async fn commit_published_import_after_read(
         .await
 }
 
+pub(crate) async fn finalize_published_import(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control: &Path,
+    id: &str,
+) -> Result<ImportOperation, AppError> {
+    if Uuid::parse_str(id).map_err(|_| invalid())?.to_string() != id {
+        return Err(invalid());
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(unsupported());
+    }
+    let operation = repository
+        .get_import_operation(id)
+        .await?
+        .ok_or_else(conflict)?;
+    if !matches!(
+        operation.state,
+        ImportOperationState::DbCommitted | ImportOperationState::CleanupDone
+    ) {
+        return Err(conflict());
+    }
+    let context = Context::load(service, control, operation.clone()).await?;
+    let folder = context.binding.source.folder.clone();
+    let verifier = context.clone();
+    let (snapshot, guard) = tokio::task::spawn_blocking(move || verifier.read_published_snapshot())
+        .await
+        .map_err(|_| io())??;
+    if operation.state == ImportOperationState::DbCommitted {
+        repository
+            .verify_committed_import_index(&operation, &folder, &snapshot)
+            .await?;
+    }
+    let prepare = context.clone();
+    let (metadata, evidence) = tokio::task::spawn_blocking(move || prepare.finalize(guard))
+        .await
+        .map_err(|_| io())??;
+    repository
+        .finalize_import_operation(&operation, &folder, &snapshot, metadata, move || {
+            evidence.recheck(&context)
+        })
+        .await
+}
+
 async fn current_library(
     service: &SkillHubService,
     operation: &ImportOperation,
@@ -427,6 +485,7 @@ struct Evidence {
     checkpoint_bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct PublishedGuard {
     target_identity: String,
     #[cfg(target_os = "macos")]
@@ -435,9 +494,34 @@ struct PublishedGuard {
     checkpoint: FileStamp,
 }
 
+#[derive(Clone)]
+struct CleanupEvidence {
+    guard: PublishedGuard,
+    bytes: Vec<u8>,
+}
+
+impl CleanupEvidence {
+    fn recheck(&self, context: &Context) -> Result<(), AppError> {
+        let handles = context.handles()?;
+        self.guard.recheck_with_handles(context, &handles)?;
+        let actual = read_immutable_file(&handles.journal, CLEANUP_DONE, self.bytes.len() as u64)
+            .map_err(map_io)?
+            .ok_or_else(invalid)?;
+        if actual != self.bytes {
+            return Err(invalid());
+        }
+        verify_no_staged_payload(&handles.parent)?;
+        context.check_handles(&handles)
+    }
+}
+
 impl PublishedGuard {
     fn recheck(&self, context: &Context) -> Result<(), AppError> {
         let handles = context.handles()?;
+        self.recheck_with_handles(context, &handles)
+    }
+
+    fn recheck_with_handles(&self, context: &Context, handles: &Handles) -> Result<(), AppError> {
         let folder = &context.binding.source.folder;
         let target = open_or_create_dir(&handles.library, folder, false).map_err(map_io)?;
         if directory_identity(&target)? != self.target_identity {
@@ -454,7 +538,7 @@ impl PublishedGuard {
                 return Err(invalid());
             }
         }
-        context.check_handles(&handles)?;
+        context.check_handles(handles)?;
         if entry_identity(&handles.parent, folder)?.is_some()
             || entry_identity(&handles.library, folder)?.as_deref()
                 != Some(self.target_identity.as_str())
@@ -525,9 +609,19 @@ impl Context {
             checkpoint_bytes,
         };
         let mut persisted = self.operation.recovery_metadata.clone();
-        if self.operation.state == ImportOperationState::DbCommitted {
-            if persisted.get("lastCompletedState").and_then(Value::as_str) != Some("db_committed") {
+        if matches!(
+            self.operation.state,
+            ImportOperationState::DbCommitted | ImportOperationState::CleanupDone
+        ) {
+            if persisted.get("lastCompletedState").and_then(Value::as_str)
+                != Some(self.operation.state.as_str())
+            {
                 return Err(invalid());
+            }
+            if self.operation.state == ImportOperationState::CleanupDone {
+                let object = persisted.as_object_mut().ok_or_else(invalid)?;
+                object.remove("cleanupCheckpointPath");
+                object.remove("cleanupCheckpointSha256");
             }
             persisted["lastCompletedState"] = "fs_verified".into();
         }
@@ -558,6 +652,49 @@ impl Context {
             return Err(invalid());
         }
         Ok((snapshot, guard))
+    }
+
+    fn finalize(&self, guard: PublishedGuard) -> Result<(Value, CleanupEvidence), AppError> {
+        let handles = self.handles()?;
+        guard.recheck_with_handles(self, &handles)?;
+        verify_no_staged_payload(&handles.parent)?;
+        let mut metadata = self.operation.recovery_metadata.clone();
+        let verified_hash = metadata
+            .get("fsVerifiedCheckpointSha256")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?
+            .to_owned();
+        let checkpoint = CleanupCheckpoint {
+            schema_version: 1,
+            checkpoint_version: 1,
+            operation_id: self.operation.id.clone(),
+            previous: Reference {
+                path: relative(&self.operation.id, VERIFIED),
+                sha256: verified_hash,
+            },
+            target_identity: guard.target_identity.clone(),
+            last_completed_state: CompletedState::CleanupDone,
+        };
+        let bytes = encode(&checkpoint)?;
+        metadata["lastCompletedState"] = "cleanup_done".into();
+        metadata["cleanupCheckpointPath"] = relative(&self.operation.id, CLEANUP_DONE).into();
+        metadata["cleanupCheckpointSha256"] = hash(&bytes).into();
+        if self.operation.state == ImportOperationState::CleanupDone {
+            if self.operation.recovery_metadata != metadata {
+                return Err(invalid());
+            }
+            require_bytes(&handles.journal, CLEANUP_DONE, &bytes)?;
+        } else {
+            immutable(
+                &handles.journal,
+                CLEANUP_DONE,
+                &bytes,
+                &mut PublishOptions::default(),
+            )?;
+        }
+        let evidence = CleanupEvidence { guard, bytes };
+        evidence.recheck(self)?;
+        Ok((metadata, evidence))
     }
 
     fn handles(&self) -> Result<Handles, AppError> {
@@ -1021,6 +1158,15 @@ fn descend(root: &Dir, names: &[&str]) -> Result<Dir, AppError> {
         dir = open_or_create_dir(&dir, name, false).map_err(map_io)?;
     }
     Ok(dir)
+}
+
+fn verify_no_staged_payload(parent: &Dir) -> Result<(), AppError> {
+    // A new import moved its whole payload at FS_VERIFIED. Any remaining entry
+    // at the old candidate UUID is unexpected and must stay available for inspection.
+    if parent.entries().map_err(|_| io())?.next().is_some() {
+        return Err(target_conflict());
+    }
+    Ok(())
 }
 fn directory_identity(dir: &Dir) -> Result<String, AppError> {
     Ok(cap_identity(&dir.dir_metadata().map_err(|_| io())?))

@@ -161,6 +161,75 @@ impl SkillHubRepository {
         Ok(updated)
     }
 
+    pub(crate) async fn verify_committed_import_index(
+        &self,
+        operation: &ImportOperation,
+        folder: &str,
+        snapshot: &StableSnapshot,
+    ) -> Result<(), AppError> {
+        let mut transaction = self.pool.begin().await?;
+        require_committed_index(&mut transaction, operation, folder, snapshot).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finalize_import_operation(
+        &self,
+        expected: &ImportOperation,
+        folder: &str,
+        snapshot: &StableSnapshot,
+        recovery_metadata: Value,
+        verify_unchanged: impl FnOnce() -> Result<(), AppError> + Send + 'static,
+    ) -> Result<ImportOperation, AppError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(&expected.id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(import_index_conflict)?;
+        let current = map_import_operation(&row)?;
+        if current.binding != expected.binding || current.recovery_from_state.is_some() {
+            return Err(import_index_conflict());
+        }
+        require_committed_index(&mut transaction, &current, folder, snapshot).await?;
+        let updated = match current.state {
+            ImportOperationState::DbCommitted if current == *expected => {
+                transition_import_operation_in(
+                    &mut transaction,
+                    &expected.id,
+                    ImportOperationTransition {
+                        expected_state: ImportOperationState::DbCommitted,
+                        next_state: ImportOperationState::CleanupDone,
+                        recovery_metadata,
+                        failure: None,
+                    },
+                )
+                .await?
+            }
+            ImportOperationState::CleanupDone if current.recovery_metadata == recovery_metadata => {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ?
+                     AND from_state = 'db_committed' AND to_state = 'cleanup_done'
+                     AND code = 'IMPORT_CLEANUP_DONE' AND occurred_at = ?",
+                )
+                .bind(&current.id)
+                .bind(current.updated_at)
+                .fetch_one(&mut *transaction)
+                .await?;
+                if count != 1 {
+                    return Err(import_index_conflict());
+                }
+                current
+            }
+            _ => return Err(import_index_conflict()),
+        };
+        tokio::task::spawn_blocking(verify_unchanged)
+            .await
+            .map_err(|_| import_index_conflict())??;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
     pub(crate) async fn commit_verified_import(
         &self,
         expected: &ImportOperation,
@@ -204,48 +273,7 @@ impl SkillHubRepository {
             if current.recovery_metadata != recovery {
                 return Err(import_index_conflict());
             }
-            let revision: Option<String> = sqlx::query_scalar(
-                "SELECT r.id FROM sh_skills s JOIN sh_skill_revisions r ON r.id = s.current_revision_id AND r.skill_id = s.id
-                 WHERE s.id = ? AND s.library_id = ? AND s.folder = ? AND s.name = ? AND s.description = ?
-                 AND s.metadata_json = ? AND s.status = 'valid' AND r.manifest_hash = ?
-                 AND r.manifest_json = ? AND r.frontmatter_json = ?",
-            )
-            .bind(&skill_id).bind(library_id).bind(folder)
-            .bind(&snapshot.frontmatter.name).bind(&snapshot.frontmatter.description).bind(&frontmatter)
-            .bind(&snapshot.manifest_hash).bind(&snapshot.manifest_json).bind(&frontmatter)
-            .fetch_optional(&mut *transaction).await?;
-            let revision = revision.ok_or_else(import_index_conflict)?;
-            let files = sqlx::query(
-                "SELECT relative_path, sha256, size_bytes, executable, kind, previewable
-                 FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path",
-            )
-            .bind(&revision)
-            .fetch_all(&mut *transaction)
-            .await?;
-            if files.len() != snapshot.files.len()
-                || files.iter().zip(&snapshot.files).any(|(row, file)| {
-                    row.get::<String, _>("relative_path") != file.relative_path
-                        || row.get::<String, _>("sha256") != file.sha256
-                        || row.get::<i64, _>("size_bytes") != file.size_bytes
-                        || row.get::<bool, _>("executable") != file.executable
-                        || row.get::<String, _>("kind") != file.kind
-                        || row.get::<bool, _>("previewable") != file.previewable
-                })
-            {
-                return Err(import_index_conflict());
-            }
-            let event: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ? AND
-                 from_state = 'fs_verified' AND to_state = 'db_committed' AND
-                 code = 'IMPORT_DB_COMMITTED' AND occurred_at = ?",
-            )
-            .bind(&expected.id)
-            .bind(current.updated_at)
-            .fetch_one(&mut *transaction)
-            .await?;
-            if event != 1 {
-                return Err(import_index_conflict());
-            }
+            require_committed_index(&mut transaction, &current, folder, snapshot).await?;
             tokio::task::spawn_blocking(verify_unchanged)
                 .await
                 .map_err(|_| import_index_conflict())??;
@@ -922,6 +950,79 @@ fn escape_like(value: &str) -> String {
 
 const IMPORT_OPERATION_SELECT_BY_ID: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE id = ? LIMIT 1";
 const IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE idempotency_key = ? LIMIT 1";
+
+async fn require_committed_index(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    current: &ImportOperation,
+    folder: &str,
+    snapshot: &StableSnapshot,
+) -> Result<(), AppError> {
+    let committed_at = match current.state {
+        ImportOperationState::DbCommitted => Some(current.updated_at),
+        ImportOperationState::CleanupDone => None,
+        _ => return Err(import_index_conflict()),
+    };
+    if snapshot.manifest_hash != current.binding.source_manifest_hash {
+        return Err(import_index_conflict());
+    }
+    let library_id = &current.binding.library_id;
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sh_libraries WHERE id = ? AND identity = ? AND active = 1",
+    )
+    .bind(library_id)
+    .bind(&current.binding.library_identity)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if active.is_none() {
+        return Err(import_index_conflict());
+    }
+    let skill_id = indexed_skill_id(library_id, folder);
+    let frontmatter = snapshot.frontmatter.metadata.to_string();
+    let revision: Option<String> = sqlx::query_scalar(
+                "SELECT r.id FROM sh_skills s JOIN sh_skill_revisions r ON r.id = s.current_revision_id AND r.skill_id = s.id
+                 WHERE s.id = ? AND s.library_id = ? AND s.folder = ? AND s.name = ? AND s.description = ?
+                 AND s.metadata_json = ? AND s.status = 'valid' AND r.manifest_hash = ?
+                 AND r.manifest_json = ? AND r.frontmatter_json = ?",
+            )
+            .bind(skill_id).bind(library_id).bind(folder)
+            .bind(&snapshot.frontmatter.name).bind(&snapshot.frontmatter.description).bind(&frontmatter)
+            .bind(&snapshot.manifest_hash).bind(&snapshot.manifest_json).bind(&frontmatter)
+            .fetch_optional(&mut **transaction).await?;
+    let revision = revision.ok_or_else(import_index_conflict)?;
+    let files = sqlx::query(
+        "SELECT relative_path, sha256, size_bytes, executable, kind, previewable
+                 FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path",
+    )
+    .bind(&revision)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if files.len() != snapshot.files.len()
+        || files.iter().zip(&snapshot.files).any(|(row, file)| {
+            row.get::<String, _>("relative_path") != file.relative_path
+                || row.get::<String, _>("sha256") != file.sha256
+                || row.get::<i64, _>("size_bytes") != file.size_bytes
+                || row.get::<bool, _>("executable") != file.executable
+                || row.get::<String, _>("kind") != file.kind
+                || row.get::<bool, _>("previewable") != file.previewable
+        })
+    {
+        return Err(import_index_conflict());
+    }
+    let event: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ? AND
+                 from_state = 'fs_verified' AND to_state = 'db_committed' AND
+                 code = 'IMPORT_DB_COMMITTED' AND (? IS NULL OR occurred_at = ?)",
+    )
+    .bind(&current.id)
+    .bind(committed_at)
+    .bind(committed_at)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if event != 1 {
+        return Err(import_index_conflict());
+    }
+    Ok(())
+}
 
 fn indexed_skill_id(library_id: &str, folder: &str) -> String {
     Uuid::new_v5(
