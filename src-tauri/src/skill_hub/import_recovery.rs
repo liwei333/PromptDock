@@ -22,6 +22,7 @@ pub(crate) enum RecoveryOutcome {
 }
 
 pub(crate) struct RecoveryResult {
+    #[cfg(test)]
     pub(crate) operation_id: Option<String>,
     pub(crate) outcome: RecoveryOutcome,
     pub(crate) reason: Option<&'static str>,
@@ -47,6 +48,7 @@ pub(crate) async fn recover_interrupted_imports(
             None => (RecoveryOutcome::RetryLater, Some("DATABASE_ERROR")),
         };
         results.push(RecoveryResult {
+            #[cfg(test)]
             operation_id,
             outcome,
             reason,

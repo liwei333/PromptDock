@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use chrono::Utc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -9,6 +11,8 @@ use super::{
         ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery,
         SkillScanReport, SkillSummary,
     },
+    import_recovery::{RecoveryOutcome, recover_interrupted_imports},
+    repositories::SkillHubRepository,
     services::SkillHubService,
 };
 
@@ -60,6 +64,42 @@ fn emit_change(app: &AppHandle, action: &'static str, library_id: String, job_id
     );
 }
 
+pub(crate) fn start_import_recovery(
+    app: AppHandle,
+    state: &AppState,
+    control: PathBuf,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    // Setup reserves the gate before exposing AppState. File verification runs
+    // off the UI thread, after Prompt window settings have been loaded.
+    let service = service(state);
+    let repository = SkillHubRepository::new(state.database.pool().clone());
+    tauri::async_runtime::spawn(async move {
+        let _gate = gate;
+        match recover_interrupted_imports(&service, &repository, &control).await {
+            Ok(results) => {
+                for result in &results {
+                    if let Some(code) = result.reason {
+                        // Never log the operation ID, source path or file contents.
+                        eprintln!("skill_hub_startup_recovery: {code}");
+                    }
+                }
+                if results
+                    .iter()
+                    .any(|result| result.outcome != RecoveryOutcome::Unchanged)
+                    && let Ok(Some(library)) = service.get_library().await
+                {
+                    emit_change(&app, "recovered", library.id, None);
+                }
+            }
+            Err(error) => eprintln!("skill_hub_startup_recovery: {}", error.code()),
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn skill_hub_get_library(
     state: State<'_, AppState>,
@@ -73,6 +113,7 @@ pub async fn skill_hub_configure_library(
     state: State<'_, AppState>,
     path: String,
 ) -> CommandResult<SkillLibrary> {
+    let _gate = state.skill_hub_mutation.lock().await;
     let library = service(&state).configure_library(path).await?;
     emit_change(&app, "configured", library.id.clone(), None);
     Ok(library)
@@ -83,6 +124,7 @@ pub async fn skill_hub_scan_library(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<SkillScanReport> {
+    let _gate = state.skill_hub_mutation.lock().await;
     let skill_hub = service(&state);
     let report = skill_hub.scan_library().await?;
     if let Some(library) = skill_hub.get_library().await? {

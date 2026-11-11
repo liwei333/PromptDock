@@ -95,15 +95,30 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .menu(menu::build_menu)
         .setup(|app| {
-            let database_path = app.path().app_data_dir()?.join("promptdock.sqlite3");
+            let app_data = app.path().app_data_dir()?;
+            let database_path = app_data.join("promptdock.sqlite3");
             let database = tauri::async_runtime::block_on(Database::connect_path(&database_path))?;
-            app.manage(AppState::new(database, database_path));
-            let state = app.state::<AppState>().inner().clone();
+            let state = AppState::new(database, database_path);
+            let recovery_gate =
+                state
+                    .skill_hub_mutation
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| {
+                        AppError::skill_hub("IMPORT_STATE_CONFLICT", "无法初始化 Skill 导入恢复")
+                    })?;
+            app.manage(state.clone());
             let runtime = TauriWindowModeRuntime::new(app.handle().clone(), state.clone());
             tauri::async_runtime::block_on(reconcile_startup_mode(
                 &runtime,
                 &state.mode_transition,
             ))?;
+            skill_hub_commands::start_import_recovery(
+                app.handle().clone(),
+                &state,
+                app_data,
+                recovery_gate,
+            );
 
             app.on_menu_event(|app, event| match event.id().as_ref() {
                 "open-main" => {

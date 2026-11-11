@@ -118,6 +118,7 @@ pub struct AppState {
     pub shortcut: Arc<RwLock<ShortcutStatus>>,
     pub pending_imports: Arc<Mutex<HashMap<String, PendingImport>>>,
     pub import_preview_plans: Arc<Mutex<ImportPlanStore>>,
+    pub skill_hub_mutation: Arc<tokio::sync::Mutex<()>>,
     pub mode_transition: Arc<tokio::sync::Mutex<()>>,
     pub pending_main_intent: Arc<tokio::sync::Mutex<MainIntentSlot>>,
 }
@@ -130,6 +131,7 @@ impl AppState {
             shortcut: Arc::new(RwLock::new(ShortcutStatus::default())),
             pending_imports: Arc::new(Mutex::new(HashMap::new())),
             import_preview_plans: Arc::new(Mutex::new(ImportPlanStore::default())),
+            skill_hub_mutation: Arc::new(tokio::sync::Mutex::new(())),
             mode_transition: Arc::new(tokio::sync::Mutex::new(())),
             pending_main_intent: Arc::new(tokio::sync::Mutex::new(MainIntentSlot::default())),
         }

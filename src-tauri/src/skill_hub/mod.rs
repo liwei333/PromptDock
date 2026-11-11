@@ -18,5 +18,4 @@ pub mod services;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_publish;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_recovery;
