@@ -273,7 +273,7 @@ async fn finish_restore(
     };
     let path = control.to_owned();
     let (workspace, proof) = tokio::task::spawn_blocking(move || {
-        let proof = workspace.verify(&path)?;
+        let proof = workspace.verify(&path, outcome == Outcome::RollBack)?;
         Ok::<_, AppError>((workspace, proof))
     })
     .await
@@ -313,8 +313,10 @@ async fn finish_restore(
     }
 
     let path = control.to_owned();
+    // An actual exchange back must still pass full live-tree verification.
+    let preserve_live = proof.live.is_none();
     let (workspace, proof) = tokio::task::spawn_blocking(move || {
-        let proof = workspace.verify(&path)?;
+        let proof = workspace.verify(&path, preserve_live)?;
         if proof.swapped != orientation {
             return Err(conflict());
         }
@@ -520,7 +522,7 @@ struct Entries {
 struct Proof {
     before_backup: super::Artifact,
     target_backup: super::Artifact,
-    live: TreeStamps,
+    live: Option<TreeStamps>,
     private: TreeStamps,
     wrapper: FileStamp,
     marker: FileStamp,
@@ -549,8 +551,6 @@ impl Workspace {
         let device = operation_metadata.dev();
         if identity(&operation)? != intent.operation_identity
             || operation_metadata.mode() & 0o777 != 0o700
-            || live_metadata.mode() & 0o777 != intent.live_mode
-            || private_metadata.mode() & 0o777 != intent.live_mode
             || live_metadata.dev() != device
             || private_metadata.dev() != device
             || library.dir_metadata().map_err(|_| conflict())?.dev() != device
@@ -578,7 +578,24 @@ impl Workspace {
         })
     }
 
-    fn verify(&self, control: &Path) -> Result<Proof, AppError> {
+    fn check_modes(&self, entries: &Entries, preserve_live: bool) -> Result<(), AppError> {
+        if (!preserve_live
+            && entries.live.dir_metadata().map_err(|_| conflict())?.mode() & 0o777
+                != self.intent.live_mode)
+            || entries
+                .private
+                .dir_metadata()
+                .map_err(|_| conflict())?
+                .mode()
+                & 0o777
+                != self.intent.live_mode
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    fn verify(&self, control: &Path, preserve_if_original: bool) -> Result<Proof, AppError> {
         let (control_identity, snapshots) = snapshot_root(control, false)?;
         let before_backup = verify_artifact(
             &snapshots,
@@ -597,6 +614,8 @@ impl Workspace {
             return Err(invalid());
         }
         let entries = self.open(control)?;
+        let preserve_live = preserve_if_original && !entries.swapped;
+        self.check_modes(&entries, preserve_live)?;
         let wrapper = entries
             .operation
             .dir_metadata()
@@ -641,12 +660,28 @@ impl Workspace {
             }
             Ok::<_, AppError>((stamps, snapshot))
         };
-        let (before_stamps, before) = verify(before_dir, &self.before)?;
         let (target_stamps, target) = verify(target_dir, &self.target)?;
-        let (live, private) = if entries.swapped {
-            (target_stamps, before_stamps)
+        let (live, private, before) = if preserve_live {
+            // The original directory is already in place. Verify the old index
+            // against its private snapshot, leaving any later live edits intact.
+            let backup_directory = open_or_create_dir(&snapshots, &self.before.revision_id, false)
+                .map_err(|_| invalid())?;
+            let backup_payload =
+                open_or_create_dir(&backup_directory, "files", false).map_err(|_| invalid())?;
+            if identity(&backup_directory)? != self.intent.before.directory_identity
+                || identity(&backup_payload)? != self.intent.before.payload_identity
+            {
+                return Err(invalid());
+            }
+            let (_, before) = verify(&backup_payload, &self.before)?;
+            (None, target_stamps, before)
         } else {
-            (before_stamps, target_stamps)
+            let (before_stamps, before) = verify(before_dir, &self.before)?;
+            if entries.swapped {
+                (Some(target_stamps), before_stamps, before)
+            } else {
+                (Some(before_stamps), target_stamps, before)
+            }
         };
         let proof = Proof {
             before_backup,
@@ -668,13 +703,17 @@ impl Workspace {
         proof.target_backup.recheck(control)?;
         let entries = self.open(control)?;
         Self::check_wrapper(&entries, proof)?;
-        proof.live.recheck(&entries.live).map_err(|_| conflict())?;
+        self.check_modes(&entries, proof.live.is_none())?;
+        if let Some(live) = &proof.live {
+            live.recheck(&entries.live).map_err(|_| conflict())?;
+        }
         proof
             .private
             .recheck(&entries.private)
             .map_err(|_| conflict())?;
         let fresh = self.open(control)?;
         Self::check_wrapper(&fresh, proof)?;
+        self.check_modes(&fresh, proof.live.is_none())?;
         Ok(fresh)
     }
 

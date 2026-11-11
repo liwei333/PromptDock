@@ -45,7 +45,10 @@ const actionLabel = computed(
     @dismiss="$emit('dismiss')"
   >
     <p v-if="done" role="status">
-      {{ action === "rollback" ? "已完成回滚" : "已恢复快照" }}
+      {{ action === "rollback" ? "已结束恢复" : "已恢复快照" }}
+      <span v-if="action === 'rollback'"
+        >如果中央文件有外部修改，可手工扫描更新索引。</span
+      >
     </p>
     <p v-else-if="loading" role="status">正在核对当前文件与快照…</p>
     <template v-else>
@@ -65,7 +68,7 @@ const actionLabel = computed(
         将重新校验已确认的快照和目录。校验通过后继续恢复。
       </p>
       <p v-else-if="action === 'rollback'">
-        如目录已经交换，校验通过后会换回恢复前的版本。
+        如目录已经交换，校验通过后会换回恢复前的版本。目录仍在原位时，将保留当前文件。
       </p>
     </template>
     <template #footer>

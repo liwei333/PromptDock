@@ -1234,3 +1234,107 @@ async fn restore_confirmation_retry_is_bound_to_skill_revision_and_preview() {
         1
     );
 }
+
+#[tokio::test]
+async fn restore_can_end_without_exchange_and_preserve_external_edits() {
+    use crate::skill_hub::{
+        import_recovery::RecoveryOutcome,
+        snapshots::restore_apply::execution::{
+            execute_skill_restore, recover_interrupted_restores, settle_skill_restore,
+        },
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (database, skill, before, _, operation) = prepared_restore(root).await;
+    let live = root.join("library/review");
+    let private = root
+        .join("skill_hub/restores")
+        .join(&operation)
+        .join("candidate");
+    let original_inode = fs::metadata(&live).unwrap().ino();
+    let candidate_inode = fs::metadata(&private).unwrap().ino();
+    let candidate = fs::read(private.join("SKILL.md")).unwrap();
+    let changed =
+        b"---\nname: External update\ndescription: Edited after confirmation\n---\nexternal";
+    fs::write(live.join("SKILL.md"), changed).unwrap();
+    fs::write(live.join("new.txt"), b"keep external data").unwrap();
+    fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = SkillHubRepository::new(database.pool().clone());
+    assert!(
+        execute_skill_restore(&repo, root, &operation)
+            .await
+            .is_err()
+    );
+    let results = recover_interrupted_restores(&repo, root).await.unwrap();
+    assert_eq!(results[0].outcome, RecoveryOutcome::NeedsReview);
+    let service = SkillHubService::new(database.pool().clone());
+    assert_eq!(service.scan_library().await.unwrap().updating_count, 1);
+
+    sqlx::query("CREATE TRIGGER stop_cancel_event BEFORE INSERT ON sh_skill_restore_events BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        .execute(database.pool()).await.unwrap();
+    assert_eq!(
+        settle_skill_restore(&repo, root, &skill, &operation, true)
+            .await
+            .unwrap_err()
+            .code(),
+        "DATABASE_ERROR"
+    );
+    assert_eq!(
+        repo.get_skill(&skill)
+            .await
+            .unwrap()
+            .current_revision_id
+            .as_deref(),
+        Some(before.as_str())
+    );
+    drop(repo);
+    drop(service);
+    database.close().await;
+
+    let database = Database::connect_path(root.join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER stop_cancel_event")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let repo = SkillHubRepository::new(database.pool().clone());
+    let results = recover_interrupted_restores(&repo, root).await.unwrap();
+    assert_eq!(results[0].outcome, RecoveryOutcome::Completed);
+    settle_skill_restore(&repo, root, &skill, &operation, true)
+        .await
+        .unwrap();
+    let after = repo.get_skill(&skill).await.unwrap();
+    assert!(after.pending_restore.is_none());
+    assert_eq!(after.current_revision_id.as_deref(), Some(before.as_str()));
+    assert_eq!(fs::metadata(&live).unwrap().ino(), original_inode);
+    assert_eq!(fs::metadata(&live).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::read(live.join("SKILL.md")).unwrap(), changed);
+    assert_eq!(
+        fs::read(live.join("new.txt")).unwrap(),
+        b"keep external data"
+    );
+    assert_eq!(fs::metadata(&private).unwrap().ino(), candidate_inode);
+    assert_eq!(fs::read(private.join("SKILL.md")).unwrap(), candidate);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT code FROM sh_skill_restore_events WHERE operation_id = ?"
+        )
+        .bind(&operation)
+        .fetch_one(database.pool())
+        .await
+        .unwrap(),
+        "SKILL_RESTORE_ROLLED_BACK"
+    );
+    let report = SkillHubService::new(database.pool().clone())
+        .scan_library()
+        .await
+        .unwrap();
+    assert_eq!((report.updating_count, report.changed_count), (0, 1));
+    assert_eq!(
+        repo.get_skill(&skill).await.unwrap().name.as_deref(),
+        Some("External update")
+    );
+}

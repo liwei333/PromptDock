@@ -500,7 +500,7 @@ describe("Skill Hub A1 page", () => {
         rollback,
       );
       expect(document.body.textContent).toContain(
-        rollback ? "已完成回滚" : "已恢复快照",
+        rollback ? "已结束恢复" : "已恢复快照",
       );
       wrapper.unmount();
     },
