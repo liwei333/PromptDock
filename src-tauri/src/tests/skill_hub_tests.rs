@@ -2314,6 +2314,9 @@ fn command_boundary_types_and_registered_command_names_are_stable() {
         "skill_hub_list_skills",
         "skill_hub_get_skill",
         "skill_hub_preview_file",
+        "skill_hub_preview_restore",
+        "skill_hub_confirm_restore",
+        "skill_hub_settle_restore",
         "skill_hub_preview_local_import",
         "skill_hub_cancel_import_preview",
     ] {

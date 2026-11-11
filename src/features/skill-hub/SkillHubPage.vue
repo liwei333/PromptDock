@@ -22,6 +22,7 @@ import {
 } from "./api";
 import SkillImportPreviewDialog from "./components/SkillImportPreviewDialog.vue";
 import SkillHubDetailPane from "./components/SkillHubDetailPane.vue";
+import SkillRestoreDialog from "./components/SkillRestoreDialog.vue";
 import SkillHubPathBar from "./components/SkillHubPathBar.vue";
 import { useSkillHubStore } from "./store";
 import type { SkillHubChangeEvent, SkillStatus } from "./types";
@@ -548,12 +549,28 @@ onBeforeUnmount(() => {
               ? store.snapshotError?.error
               : null
           "
+          :restore-busy="store.busy || store.snapshotRequest !== null"
           @preview="store.previewFile"
+          @preview-restore="store.previewRestore"
+          @review-pending-restore="store.reviewPendingRestore"
           @save-snapshot="store.saveSnapshot"
         />
       </section>
     </section>
 
+    <SkillRestoreDialog
+      v-if="store.restoreDialog"
+      :name="store.restoreDialog.skillName"
+      :action="store.restoreDialog.action"
+      :revision-id="store.restoreDialog.revisionId"
+      :plan="store.restorePlan"
+      :loading="store.restoreLoading"
+      :running="store.restoreRunning"
+      :done="store.restoreDone"
+      :error="store.restoreError"
+      @dismiss="store.closeRestore"
+      @confirm="store.confirmRestore"
+    />
     <SkillImportPreviewDialog
       :open="store.importPreviewOpen"
       :source-path="store.importPreviewSourcePath"

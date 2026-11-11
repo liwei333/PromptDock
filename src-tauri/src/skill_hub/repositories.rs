@@ -11,8 +11,8 @@ use super::domain::{
     CandidateScan, ImportBaseline, ImportBaselineSkill, ImportOperation, ImportOperationBinding,
     ImportOperationCreateOutcome, ImportOperationEvent, ImportOperationFailure,
     ImportOperationKind, ImportOperationState, ImportOperationTransition, LibraryStatus,
-    NewImportOperation, SkillDetail, SkillFile, SkillLibrary, SkillListQuery, SkillRevision,
-    SkillScanReport, SkillStatus, SkillSummary, StableSnapshot,
+    NewImportOperation, PendingSkillRestore, SkillDetail, SkillFile, SkillLibrary, SkillListQuery,
+    SkillRevision, SkillScanReport, SkillStatus, SkillSummary, StableSnapshot,
 };
 
 #[derive(Clone)]
@@ -886,7 +886,12 @@ impl SkillHubRepository {
 
     pub async fn get_skill(&self, id: &str) -> Result<SkillDetail, AppError> {
         let row = sqlx::query(
-            "SELECT s.id, s.library_id, s.folder, s.name, s.description, s.metadata_json, s.status, s.error_code, s.error_message, s.current_revision_id, r.manifest_hash, s.first_seen_at, s.last_seen_at, s.updated_at FROM sh_skills s JOIN sh_libraries l ON l.id = s.library_id LEFT JOIN sh_skill_revisions r ON r.id = s.current_revision_id WHERE s.id = ? AND l.active = 1",
+            "SELECT s.id, s.library_id, s.folder, s.name, s.description, s.metadata_json, s.status, s.error_code, s.error_message, s.current_revision_id, r.manifest_hash, s.first_seen_at, s.last_seen_at, s.updated_at,
+                    o.id AS restore_id, o.before_revision_id AS restore_before, o.target_revision_id AS restore_target, o.rollback_requested
+             FROM sh_skills s JOIN sh_libraries l ON l.id = s.library_id
+             LEFT JOIN sh_skill_revisions r ON r.id = s.current_revision_id
+             LEFT JOIN sh_skill_restore_operations o ON o.skill_id = s.id AND o.state = 'prepared'
+             WHERE s.id = ? AND l.active = 1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -920,6 +925,17 @@ impl SkillHubRepository {
         let metadata_json: String = row.get("metadata_json");
         let metadata = serde_json::from_str::<Value>(&metadata_json)
             .map_err(|_| AppError::skill_hub("DATABASE_ERROR", "Skill 元数据索引无效"))?;
+        let pending_restore =
+            if let Some(operation_id) = row.try_get::<Option<String>, _>("restore_id")? {
+                Some(PendingSkillRestore {
+                    operation_id,
+                    before_revision_id: row.try_get("restore_before")?,
+                    target_revision_id: row.try_get("restore_target")?,
+                    rollback_requested: row.try_get("rollback_requested")?,
+                })
+            } else {
+                None
+            };
         Ok(SkillDetail {
             id: row.get("id"),
             library_id: row.get("library_id"),
@@ -934,6 +950,7 @@ impl SkillHubRepository {
             current_manifest_hash: row.get("manifest_hash"),
             current_files,
             can_create_snapshot: super::snapshots::SNAPSHOT_SUPPORTED,
+            pending_restore,
             revisions,
             first_seen_at: row.get("first_seen_at"),
             last_seen_at: row.get("last_seen_at"),

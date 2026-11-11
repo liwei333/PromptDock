@@ -135,6 +135,15 @@ pub struct SkillFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingSkillRestore {
+    pub operation_id: String,
+    pub before_revision_id: String,
+    pub target_revision_id: String,
+    pub rollback_requested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SkillDetail {
     pub id: String,
     pub library_id: String,
@@ -149,6 +158,7 @@ pub struct SkillDetail {
     pub current_manifest_hash: Option<String>,
     pub current_files: Vec<SkillFile>,
     pub can_create_snapshot: bool,
+    pub pending_restore: Option<PendingSkillRestore>,
     pub revisions: Vec<SkillRevision>,
     pub first_seen_at: i64,
     pub last_seen_at: i64,

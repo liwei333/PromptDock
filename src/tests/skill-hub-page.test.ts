@@ -39,6 +39,9 @@ const {
       previewLocalImport: vi.fn(),
       cancelImportPreview: vi.fn(),
       saveSnapshot: vi.fn(),
+      previewRestore: vi.fn(),
+      confirmRestore: vi.fn(),
+      settleRestore: vi.fn(),
     },
     unlisten,
   };
@@ -390,6 +393,118 @@ describe("Skill Hub A1 page", () => {
     );
     wrapper.unmount();
   });
+
+  it("previews saved history without writes and confirms only after explicit approval", async () => {
+    const historical = {
+      ...detail.revisions[0],
+      id: "historical",
+      snapshotCreatedAt: 1_700_000_100_000,
+    };
+    const active = {
+      ...detail,
+      canCreateSnapshot: true,
+      revisions: [...detail.revisions, historical],
+    };
+    skillHubApi.getSkill.mockResolvedValue(active);
+    skillHubApi.previewRestore.mockResolvedValue({
+      skillId: active.id,
+      currentRevisionId: active.currentRevisionId,
+      targetRevisionId: historical.id,
+      planHash: "preview-hash",
+      added: ["scripts/example.sh"],
+      modified: ["SKILL.md"],
+      removed: ["notes.txt"],
+    });
+    skillHubApi.confirmRestore.mockImplementationOnce(async () => {
+      skillHubApi.getSkill.mockResolvedValue({
+        ...active,
+        currentRevisionId: historical.id,
+      });
+    });
+    const wrapper = await mountPage();
+    await wrapper
+      .get('[data-test="skill-detail-tab-versions"]')
+      .trigger("click");
+    const open = () =>
+      wrapper.get('[data-test="preview-skill-restore"]').trigger("click");
+    const clickDialog = async (testId: string) => {
+      const button = document.body.querySelector<HTMLButtonElement>(
+        `[data-test="${testId}"]`,
+      );
+      expect(button).not.toBeNull();
+      button!.click();
+      await flushPromises();
+    };
+    await open();
+    await flushPromises();
+    expect(document.body.textContent).toContain("scripts/example.sh");
+    expect(document.body.textContent).toContain("notes.txt");
+    expect(skillHubApi.confirmRestore).not.toHaveBeenCalled();
+    await clickDialog("close-skill-restore");
+    expect(skillHubApi.confirmRestore).not.toHaveBeenCalled();
+    await open();
+    await flushPromises();
+    await clickDialog("confirm-skill-restore");
+    expect(skillHubApi.confirmRestore).toHaveBeenCalledExactlyOnceWith(
+      active.id,
+      historical.id,
+      "preview-hash",
+      expect.any(String),
+    );
+    expect(document.body.textContent).toContain("已恢复快照");
+    wrapper.unmount();
+  });
+
+  it.each([false, true])(
+    "requires explicit confirmation for pending recovery (rollback=%s)",
+    async (rollback) => {
+      const pendingRestore = {
+        operationId: "prepared-operation",
+        beforeRevisionId: "prior-revision",
+        targetRevisionId: "historical",
+        rollbackRequested: rollback,
+      };
+      const active = { ...detail, canCreateSnapshot: true, pendingRestore };
+      skillHubApi.getSkill.mockResolvedValue(active);
+      skillHubApi.settleRestore.mockImplementationOnce(async () => {
+        skillHubApi.getSkill.mockResolvedValue({
+          ...active,
+          pendingRestore: null,
+        });
+      });
+      const wrapper = await mountPage();
+      await wrapper
+        .get('[data-test="skill-detail-tab-versions"]')
+        .trigger("click");
+      if (rollback)
+        expect(
+          wrapper.find('[data-test="resume-skill-restore"]').exists(),
+        ).toBe(false);
+      await wrapper
+        .get(`[data-test="${rollback ? "rollback" : "resume"}-skill-restore"]`)
+        .trigger("click");
+      await flushPromises();
+      expect(skillHubApi.settleRestore).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(
+        rollback ? "目标修订 prior-revisi" : "目标修订 historical",
+      );
+      document.body
+        .querySelector<HTMLButtonElement>(
+          '[data-test="confirm-skill-restore"]',
+        )!
+        .click();
+      await flushPromises();
+      expect(skillHubApi.settleRestore).toHaveBeenCalledExactlyOnceWith(
+        active.id,
+        pendingRestore.operationId,
+        rollback,
+      );
+      expect(document.body.textContent).toContain(
+        rollback ? "已完成回滚" : "已恢复快照",
+      );
+      wrapper.unmount();
+    },
+  );
 
   it("keeps snapshot progress and failures attached to the requested revision", async () => {
     const first = { ...detail, canCreateSnapshot: true };

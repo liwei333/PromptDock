@@ -23,11 +23,14 @@ const props = defineProps<{
   snapshotSaving?: boolean;
   snapshotBusy?: boolean;
   snapshotError?: SkillHubError | null;
+  restoreBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
   preview: [relativePath: string];
   saveSnapshot: [skillId: string, revisionId: string];
+  previewRestore: [skillId: string, revisionId: string];
+  reviewPendingRestore: [skillId: string, rollback: boolean];
 }>();
 
 type DetailTab = "overview" | "files" | "agent" | "usage" | "versions";
@@ -246,11 +249,45 @@ function switchTabByKey(event: KeyboardEvent, index: number): void {
           <p v-if="snapshotError" class="skill-version-error" role="alert">
             {{ snapshotError.message }}
           </p>
+          <div
+            v-if="detail.canCreateSnapshot && detail.pendingRestore"
+            class="skill-version-pending"
+          >
+            <strong>{{
+              detail.pendingRestore.rollbackRequested
+                ? "待完成回滚"
+                : "有待处理的恢复"
+            }}</strong>
+            <div class="skill-version-actions">
+              <PdButton
+                v-if="!detail.pendingRestore.rollbackRequested"
+                size="sm"
+                data-test="resume-skill-restore"
+                :disabled="restoreBusy"
+                @click="emit('reviewPendingRestore', detail.id, false)"
+                >继续恢复</PdButton
+              >
+              <PdButton
+                size="sm"
+                data-test="rollback-skill-restore"
+                :disabled="restoreBusy"
+                @click="emit('reviewPendingRestore', detail.id, true)"
+                >{{
+                  detail.pendingRestore.rollbackRequested
+                    ? "继续回滚"
+                    : "回滚恢复"
+                }}</PdButton
+              >
+            </div>
+          </div>
           <article v-for="revision in detail.revisions" :key="revision.id">
             <History aria-hidden="true" />
             <div>
               <strong>{{ revision.manifestHash }}</strong>
               <small>
+                <span v-if="revision.id === detail.currentRevisionId"
+                  >当前版本 ·
+                </span>
                 {{ formatTime(revision.createdAt) }} · {{ revision.origin }} ·
                 {{ revision.id }}
               </small>
@@ -261,7 +298,8 @@ function switchTabByKey(event: KeyboardEvent, index: number): void {
                 v-else-if="
                   detail.canCreateSnapshot &&
                   detail.status === 'valid' &&
-                  detail.currentRevisionId === revision.id
+                  detail.currentRevisionId === revision.id &&
+                  !detail.pendingRestore
                 "
                 class="skill-version-snapshot-action"
                 size="sm"
@@ -272,6 +310,21 @@ function switchTabByKey(event: KeyboardEvent, index: number): void {
               >
                 {{ snapshotSaving ? "正在保存快照" : "保存当前版本快照" }}
               </PdButton>
+              <PdButton
+                v-if="
+                  detail.canCreateSnapshot &&
+                  detail.status === 'valid' &&
+                  !detail.pendingRestore &&
+                  revision.snapshotCreatedAt != null &&
+                  revision.id !== detail.currentRevisionId
+                "
+                class="skill-version-snapshot-action"
+                size="sm"
+                data-test="preview-skill-restore"
+                :disabled="restoreBusy"
+                @click="emit('previewRestore', detail.id, revision.id)"
+                >预览恢复</PdButton
+              >
             </div>
           </article>
           <p v-if="detail.revisions.length === 0">尚无稳定修订。</p>

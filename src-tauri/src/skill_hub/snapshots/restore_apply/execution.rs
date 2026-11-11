@@ -86,6 +86,68 @@ pub(crate) async fn recover_interrupted_restores(
     Ok(results)
 }
 
+pub(crate) async fn confirm_skill_restore(
+    repo: &SkillHubRepository,
+    control: &Path,
+    skill: &str,
+    target: &str,
+    approved_hash: &str,
+    operation: &str,
+) -> Result<(), AppError> {
+    validate_operation_id(operation)?;
+    let existing: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT skill_id, target_revision_id, plan_hash FROM sh_skill_restore_operations WHERE id = ?",
+    )
+    .bind(operation)
+    .fetch_optional(repo.pool())
+    .await?;
+    if let Some((bound_skill, bound_target, bound_hash)) = existing {
+        if bound_skill != skill || bound_target != target || bound_hash != approved_hash {
+            return Err(conflict());
+        }
+    } else {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sh_skill_restore_operations WHERE skill_id = ? AND state = 'prepared')",
+        )
+        .bind(skill)
+        .fetch_one(repo.pool())
+        .await?;
+        if pending {
+            return Err(conflict());
+        }
+        super::prepare_skill_restore(repo, control, skill, target, operation, approved_hash)
+            .await?;
+    }
+    execute_skill_restore(repo, control, operation).await
+}
+
+pub(crate) async fn settle_skill_restore(
+    repo: &SkillHubRepository,
+    control: &Path,
+    skill: &str,
+    operation: &str,
+    rollback: bool,
+) -> Result<(), AppError> {
+    validate_operation_id(operation)?;
+    let belongs_to_skill: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sh_skill_restore_operations o
+         JOIN sh_skills s ON s.id = o.skill_id JOIN sh_libraries l ON l.id = s.library_id
+         WHERE o.id = ? AND o.skill_id = ? AND l.active = 1)",
+    )
+    .bind(operation)
+    .bind(skill)
+    .fetch_one(repo.pool())
+    .await?;
+    if !belongs_to_skill {
+        return Err(conflict());
+    }
+    if rollback {
+        roll_back_skill_restore(repo, control, operation).await
+    } else {
+        execute_skill_restore(repo, control, operation).await
+    }
+}
+
 pub(crate) async fn execute_skill_restore(
     repo: &SkillHubRepository,
     control: &Path,

@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 
 import { skillHubApi, toSkillHubError } from "./api";
 import type {
@@ -10,6 +10,7 @@ import type {
   SkillLibrary,
   SkillListQuery,
   SkillScanReport,
+  SkillRestorePreview,
   SkillSummary,
 } from "./types";
 
@@ -47,13 +48,26 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const snapshotError = ref<
     (SnapshotSelection & { error: SkillHubError }) | null
   >(null);
+  const restoreDialog = ref<{
+    skillId: string;
+    skillName: string;
+    revisionId: string;
+    operationId: string;
+    action: "preview" | "resume" | "rollback";
+  } | null>(null);
+  const restorePlan = ref<SkillRestorePreview | null>(null);
+  const restoreLoading = ref(false);
+  const restoreRunning = ref(false);
+  const restoreDone = ref(false);
+  const restoreError = ref<SkillHubError | null>(null);
   let confirmationKey: string | null = null;
   const busy = computed(
     () =>
       configuring.value ||
       scanning.value ||
       importPreviewLoading.value ||
-      importConfirming.value,
+      importConfirming.value ||
+      restoreRunning.value,
   );
   let latestLoadRequest = 0;
   let latestListRequest = 0;
@@ -383,6 +397,138 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     }
   }
 
+  function closeRestore(): void {
+    if (restoreRunning.value) return;
+    restoreDialog.value = null;
+    restorePlan.value = null;
+    restoreLoading.value = false;
+    restoreDone.value = false;
+    restoreError.value = null;
+  }
+
+  watch(selectedId, (id) => {
+    if (id !== restoreDialog.value?.skillId) closeRestore();
+  });
+
+  async function previewRestore(
+    skillId: string,
+    revisionId: string,
+  ): Promise<void> {
+    const selected = detail.value;
+    if (
+      restoreDialog.value ||
+      snapshotRequest.value ||
+      busy.value ||
+      selected?.id !== skillId ||
+      !selected.canCreateSnapshot ||
+      selected.status !== "valid" ||
+      selected.pendingRestore ||
+      selected.currentRevisionId === revisionId ||
+      !selected.revisions.some(
+        (revision) =>
+          revision.id === revisionId && revision.snapshotCreatedAt != null,
+      )
+    )
+      return;
+
+    const operationId = crypto.randomUUID();
+    restoreDialog.value = {
+      skillId,
+      skillName: selected.name ?? selected.folder,
+      revisionId,
+      operationId,
+      action: "preview",
+    };
+    restoreLoading.value = true;
+    try {
+      const plan = await skillHubApi.previewRestore(skillId, revisionId);
+      if (restoreDialog.value?.operationId !== operationId) return;
+      if (
+        plan.skillId !== skillId ||
+        plan.targetRevisionId !== revisionId ||
+        plan.currentRevisionId !== selected.currentRevisionId
+      ) {
+        restoreError.value = {
+          code: "BASE_STALE",
+          message: "Skill 当前版本已变化，请重新预览。",
+        };
+        return;
+      }
+      restorePlan.value = plan;
+    } catch (reason) {
+      if (restoreDialog.value?.operationId === operationId)
+        restoreError.value = toSkillHubError(reason);
+    } finally {
+      if (restoreDialog.value?.operationId === operationId)
+        restoreLoading.value = false;
+    }
+  }
+
+  function reviewPendingRestore(skillId: string, rollback: boolean): void {
+    const selected = detail.value;
+    const pending = selected?.pendingRestore;
+    if (
+      restoreDialog.value ||
+      snapshotRequest.value ||
+      busy.value ||
+      selected?.id !== skillId ||
+      !selected.canCreateSnapshot ||
+      !pending ||
+      (!rollback && pending.rollbackRequested)
+    )
+      return;
+    restoreDialog.value = {
+      skillId,
+      skillName: selected.name ?? selected.folder,
+      revisionId: rollback
+        ? pending.beforeRevisionId
+        : pending.targetRevisionId,
+      operationId: pending.operationId,
+      action: rollback ? "rollback" : "resume",
+    };
+  }
+
+  async function confirmRestore(): Promise<void> {
+    const request = restoreDialog.value;
+    const plan = restorePlan.value;
+    if (
+      !request ||
+      restoreRunning.value ||
+      restoreDone.value ||
+      restoreLoading.value ||
+      selectedId.value !== request.skillId ||
+      (request.action === "preview" && !plan) ||
+      restoreError.value?.code === "BASE_STALE"
+    )
+      return;
+    restoreRunning.value = true;
+    restoreError.value = null;
+    try {
+      if (request.action === "preview" && plan) {
+        await skillHubApi.confirmRestore(
+          request.skillId,
+          request.revisionId,
+          plan.planHash,
+          request.operationId,
+        );
+      } else {
+        await skillHubApi.settleRestore(
+          request.skillId,
+          request.operationId,
+          request.action === "rollback",
+        );
+      }
+      restoreDone.value = true;
+      await load();
+    } catch (reason) {
+      restoreError.value = toSkillHubError(reason);
+      if (selectedId.value === request.skillId)
+        await loadDetail(request.skillId);
+    } finally {
+      restoreRunning.value = false;
+    }
+  }
+
   return {
     library,
     skills,
@@ -414,6 +560,12 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importConfirmError,
     snapshotRequest,
     snapshotError,
+    restoreDialog,
+    restorePlan,
+    restoreLoading,
+    restoreRunning,
+    restoreDone,
+    restoreError,
     busy,
     load,
     refreshList,
@@ -426,6 +578,10 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     expireImportPreview,
     confirmImport,
     saveSnapshot,
+    previewRestore,
+    reviewPendingRestore,
+    confirmRestore,
+    closeRestore,
     clearOperationError,
   };
 });

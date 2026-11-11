@@ -230,8 +230,14 @@ async fn restore_execution_upgrade_resumes_a_real_v8_preparation() {
     let old = historical_snapshot_pool(root, 8).await;
     let skill_id = index_in_pool(root, &old).await;
     let old_repo = SkillHubRepository::new(old.clone());
-    let skill = old_repo.get_skill(&skill_id).await.unwrap();
-    let (_, target, operation) = prepare_restore_fixture(root, &old_repo, &skill).await;
+    let indexed_revision: String =
+        sqlx::query_scalar("SELECT current_revision_id FROM sh_skills WHERE id = ?")
+            .bind(&skill_id)
+            .fetch_one(&old)
+            .await
+            .unwrap();
+    let (_, target, operation) =
+        prepare_restore_fixture(root, &old_repo, &skill_id, indexed_revision).await;
     old.close().await;
 
     let database = Database::connect_path(root.join("promptdock.sqlite3"))
@@ -677,19 +683,20 @@ async fn restore_preparation_rejects_stale_confirmation_and_reuses_durable_candi
 
 async fn prepared_restore(root: &Path) -> (Database, String, String, String, String) {
     let (database, repo, skill) = indexed_skill(root).await;
-    let (before, target, operation) = prepare_restore_fixture(root, &repo, &skill).await;
+    let (before, target, operation) =
+        prepare_restore_fixture(root, &repo, &skill.id, skill.current_revision_id.unwrap()).await;
     (database, skill.id, before, target, operation)
 }
 
 async fn prepare_restore_fixture(
     root: &Path,
     repo: &SkillHubRepository,
-    skill: &SkillDetail,
+    skill_id: &str,
+    target: String,
 ) -> (String, String, String) {
     use crate::skill_hub::snapshots::restore_apply::prepare_skill_restore;
 
-    let target = skill.current_revision_id.clone().unwrap();
-    create_skill_snapshot(repo, root, &skill.id, &target)
+    create_skill_snapshot(repo, root, skill_id, &target)
         .await
         .unwrap();
     fs::write(
@@ -701,14 +708,14 @@ async fn prepare_restore_fixture(
         .scan_library()
         .await
         .unwrap();
-    let preview = preview_skill_restore(repo, root, &skill.id, &target)
+    let preview = preview_skill_restore(repo, root, skill_id, &target)
         .await
         .unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     prepare_skill_restore(
         repo,
         root,
-        &skill.id,
+        skill_id,
         &target,
         &operation,
         &preview.plan_hash,
@@ -1162,4 +1169,68 @@ async fn scan_preserves_pending_restore_and_uses_its_indexed_name_for_conflicts(
     let held = repo.get_skill(&skill).await.unwrap();
     assert_eq!(held.current_revision_id, Some(before));
     assert_eq!(held.status.as_str(), "valid");
+}
+
+#[tokio::test]
+async fn restore_confirmation_retry_is_bound_to_skill_revision_and_preview() {
+    use crate::skill_hub::snapshots::restore_apply::execution::{
+        confirm_skill_restore, settle_skill_restore,
+    };
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (database, skill, before, target, operation) = prepared_restore(root).await;
+    let repo = SkillHubRepository::new(database.pool().clone());
+    let plan = preview_skill_restore(&repo, root, &skill, &target)
+        .await
+        .unwrap();
+    let pending = repo
+        .get_skill(&skill)
+        .await
+        .unwrap()
+        .pending_restore
+        .unwrap();
+    assert_eq!(pending.operation_id, operation);
+    assert_eq!(pending.target_revision_id, target);
+    assert!(!pending.rollback_requested);
+    for (skill, revision, hash) in [
+        ("different-skill", target.as_str(), plan.plan_hash.as_str()),
+        (skill.as_str(), before.as_str(), plan.plan_hash.as_str()),
+        (skill.as_str(), target.as_str(), "different-hash"),
+    ] {
+        assert_eq!(
+            confirm_skill_restore(&repo, root, skill, revision, hash, &operation)
+                .await
+                .unwrap_err()
+                .code(),
+            "RESTORE_CONFLICT"
+        );
+    }
+    assert!(
+        settle_skill_restore(&repo, root, "different-skill", &operation, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        repo.get_skill(&skill)
+            .await
+            .unwrap()
+            .current_revision_id
+            .as_deref(),
+        Some(before.as_str())
+    );
+    for _ in 0..2 {
+        confirm_skill_restore(&repo, root, &skill, &target, &plan.plan_hash, &operation)
+            .await
+            .unwrap();
+    }
+    let detail = repo.get_skill(&skill).await.unwrap();
+    assert_eq!(detail.current_revision_id, Some(target));
+    assert!(detail.pending_restore.is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_skill_restore_events")
+            .fetch_one(database.pool())
+            .await
+            .unwrap(),
+        1
+    );
 }

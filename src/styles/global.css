@@ -3031,6 +3031,35 @@ button.sticky-row:disabled {
   color: var(--pd-text-tertiary);
   font-size: 8px;
 }
+.skill-version-pending {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--pd-border);
+  border-radius: var(--pd-radius-sm);
+}
+
+.skill-version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.skill-restore-dialog section {
+  margin-top: 12px;
+}
+
+.skill-restore-dialog h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+.skill-restore-dialog ul {
+  margin: 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+}
+
 .skill-version-snapshot-action {
   justify-self: start;
   margin-top: 8px;

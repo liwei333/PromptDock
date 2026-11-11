@@ -76,6 +76,25 @@ export type SkillFile = {
   previewable: boolean;
 };
 
+export type SkillRestorePreview = {
+  skillId: string;
+  currentRevisionId: string;
+  targetRevisionId: string;
+  currentManifestHash: string;
+  targetManifestHash: string;
+  planHash: string;
+  added: string[];
+  modified: string[];
+  removed: string[];
+};
+
+export type PendingSkillRestore = {
+  operationId: string;
+  beforeRevisionId: string;
+  targetRevisionId: string;
+  rollbackRequested: boolean;
+};
+
 export type SkillDetail = {
   id: string;
   libraryId: string;
@@ -90,6 +109,7 @@ export type SkillDetail = {
   currentManifestHash: string | null;
   currentFiles: SkillFile[];
   canCreateSnapshot?: boolean;
+  pendingRestore?: PendingSkillRestore | null;
   revisions: SkillRevision[];
   firstSeenAt: number;
   lastSeenAt: number;

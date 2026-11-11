@@ -208,6 +208,118 @@ pub async fn skill_hub_save_snapshot(
     Ok(())
 }
 
+fn restore_control<'a>(
+    window: &WebviewWindow,
+    state: &'a AppState,
+) -> Result<&'a std::path::Path, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::skill_hub(
+            "RESTORE_NOT_ALLOWED",
+            "请在主窗口管理 Skill 恢复",
+        ));
+    }
+    if !super::snapshots::SNAPSHOT_SUPPORTED {
+        return Err(AppError::skill_hub(
+            "SNAPSHOT_UNSUPPORTED",
+            "当前平台尚不支持恢复 Skill 快照",
+        ));
+    }
+    state
+        .database_path
+        .parent()
+        .ok_or_else(|| AppError::skill_hub("SNAPSHOT_IO", "无法访问应用数据目录"))
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_preview_restore(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    skill_id: String,
+    revision_id: String,
+) -> CommandResult<super::snapshots::restore_preview::RestorePreview> {
+    let control = restore_control(&window, &state)?;
+    let _gate = state.skill_hub_mutation.lock().await;
+    let repo = SkillHubRepository::new(state.database.pool().clone());
+    super::snapshots::restore_preview::preview_skill_restore(
+        &repo,
+        control,
+        &skill_id,
+        &revision_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn skill_hub_confirm_restore(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    skill_id: String,
+    revision_id: String,
+    plan_hash: String,
+    operation_id: String,
+) -> CommandResult<()> {
+    let control = restore_control(&window, &state)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _gate = state.skill_hub_mutation.lock().await;
+        let repo = SkillHubRepository::new(state.database.pool().clone());
+        let result = super::snapshots::restore_apply::execution::confirm_skill_restore(
+            &repo,
+            control,
+            &skill_id,
+            &revision_id,
+            &plan_hash,
+            &operation_id,
+        )
+        .await;
+        if let Ok(Some(library)) = service(&state).get_library().await {
+            emit_change(&app, "restore-updated", library.id, None);
+        }
+        result.map_err(Into::into)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, control, skill_id, revision_id, plan_hash, operation_id);
+        Err(AppError::skill_hub("SNAPSHOT_UNSUPPORTED", "当前平台尚不支持恢复 Skill 快照").into())
+    }
+}
+
+#[tauri::command]
+pub async fn skill_hub_settle_restore(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    skill_id: String,
+    operation_id: String,
+    rollback: bool,
+) -> CommandResult<()> {
+    let control = restore_control(&window, &state)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _gate = state.skill_hub_mutation.lock().await;
+        let repo = SkillHubRepository::new(state.database.pool().clone());
+        let result = super::snapshots::restore_apply::execution::settle_skill_restore(
+            &repo,
+            control,
+            &skill_id,
+            &operation_id,
+            rollback,
+        )
+        .await;
+        if let Ok(Some(library)) = service(&state).get_library().await {
+            emit_change(&app, "restore-updated", library.id, None);
+        }
+        result.map_err(Into::into)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, control, skill_id, operation_id, rollback);
+        Err(AppError::skill_hub("SNAPSHOT_UNSUPPORTED", "当前平台尚不支持恢复 Skill 快照").into())
+    }
+}
+
 #[tauri::command]
 pub async fn skill_hub_preview_file(
     state: State<'_, AppState>,

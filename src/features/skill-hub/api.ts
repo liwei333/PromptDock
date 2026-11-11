@@ -11,6 +11,7 @@ import type {
   SkillLibrary,
   SkillListQuery,
   SkillScanReport,
+  SkillRestorePreview,
   SkillSummary,
 } from "./types";
 
@@ -24,6 +25,29 @@ export const skillHubApi = {
   getSkill: (id: string) => invoke<SkillDetail>("skill_hub_get_skill", { id }),
   saveSnapshot: (skillId: string, revisionId: string) =>
     invoke<void>("skill_hub_save_snapshot", { skillId, revisionId }),
+  previewRestore: (skillId: string, revisionId: string) =>
+    invoke<SkillRestorePreview>("skill_hub_preview_restore", {
+      skillId,
+      revisionId,
+    }),
+  confirmRestore: (
+    skillId: string,
+    revisionId: string,
+    planHash: string,
+    operationId: string,
+  ) =>
+    invoke<void>("skill_hub_confirm_restore", {
+      skillId,
+      revisionId,
+      planHash,
+      operationId,
+    }),
+  settleRestore: (skillId: string, operationId: string, rollback: boolean) =>
+    invoke<void>("skill_hub_settle_restore", {
+      skillId,
+      operationId,
+      rollback,
+    }),
   previewFile: (skillId: string, relativePath: string) =>
     invoke<SkillFilePreview>("skill_hub_preview_file", {
       skillId,
