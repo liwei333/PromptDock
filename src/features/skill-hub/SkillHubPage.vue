@@ -27,6 +27,15 @@ import { useSkillHubStore } from "./store";
 import type { SkillHubChangeEvent, SkillStatus } from "./types";
 
 const store = useSkillHubStore();
+function matchesSnapshotSelection(
+  selection: { skillId: string; revisionId: string } | null,
+): boolean {
+  return (
+    selection != null &&
+    selection.skillId === store.detail?.id &&
+    selection.revisionId === store.detail.currentRevisionId
+  );
+}
 const keyword = ref(store.query.keyword ?? "");
 const status = ref(
   store.query.statuses?.length === 1 ? store.query.statuses[0] : "",
@@ -532,7 +541,15 @@ onBeforeUnmount(() => {
           :preview="store.preview"
           :preview-loading="store.previewLoading"
           :preview-error="store.previewError"
+          :snapshot-busy="store.snapshotRequest !== null"
+          :snapshot-saving="matchesSnapshotSelection(store.snapshotRequest)"
+          :snapshot-error="
+            matchesSnapshotSelection(store.snapshotError)
+              ? store.snapshotError?.error
+              : null
+          "
           @preview="store.previewFile"
+          @save-snapshot="store.saveSnapshot"
         />
       </section>
     </section>

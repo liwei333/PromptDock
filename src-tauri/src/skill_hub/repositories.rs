@@ -862,19 +862,24 @@ impl SkillHubRepository {
         .ok_or(AppError::NotFound("Skill"))?;
         let current_revision_id: Option<String> = row.get("current_revision_id");
         let revisions = sqlx::query(
-            "SELECT id, manifest_hash, origin, created_at FROM sh_skill_revisions WHERE skill_id = ? ORDER BY created_at ASC, id ASC",
+            "SELECT r.id, r.manifest_hash, r.origin, r.created_at, snapshot.created_at AS snapshot_created_at
+             FROM sh_skill_revisions r LEFT JOIN sh_skill_snapshots snapshot ON snapshot.revision_id = r.id
+             WHERE r.skill_id = ? ORDER BY r.created_at ASC, r.id ASC",
         )
         .bind(id)
         .fetch_all(&self.pool)
         .await?
         .into_iter()
-        .map(|row| SkillRevision {
-            id: row.get("id"),
-            manifest_hash: row.get("manifest_hash"),
-            origin: row.get("origin"),
-            created_at: row.get("created_at"),
+        .map(|row| {
+            Ok(SkillRevision {
+                id: row.try_get("id")?,
+                manifest_hash: row.try_get("manifest_hash")?,
+                origin: row.try_get("origin")?,
+                created_at: row.try_get("created_at")?,
+                snapshot_created_at: row.try_get("snapshot_created_at")?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
         let current_files = if let Some(revision_id) = &current_revision_id {
             self.files_for_revision(revision_id).await?
         } else {
@@ -896,6 +901,7 @@ impl SkillHubRepository {
             current_revision_id,
             current_manifest_hash: row.get("manifest_hash"),
             current_files,
+            can_create_snapshot: super::snapshots::SNAPSHOT_SUPPORTED,
             revisions,
             first_seen_at: row.get("first_seen_at"),
             last_seen_at: row.get("last_seen_at"),

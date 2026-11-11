@@ -18,6 +18,7 @@ use super::{
     import_recovery::{RecoveryOutcome, recover_interrupted_imports},
     repositories::SkillHubRepository,
     services::SkillHubService,
+    snapshots::create_skill_snapshot,
 };
 
 type CommandResult<T> = Result<T, ErrorPayload>;
@@ -161,6 +162,28 @@ pub async fn skill_hub_get_skill(
     id: String,
 ) -> CommandResult<SkillDetail> {
     service(&state).get_skill(&id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn skill_hub_save_snapshot(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    skill_id: String,
+    revision_id: String,
+) -> CommandResult<()> {
+    if window.label() != "main" {
+        return Err(
+            AppError::skill_hub("SNAPSHOT_NOT_ALLOWED", "请在主窗口保存 Skill 快照").into(),
+        );
+    }
+    let _gate = state.skill_hub_mutation.lock().await;
+    let control = state
+        .database_path
+        .parent()
+        .ok_or_else(|| AppError::skill_hub("SNAPSHOT_IO", "无法访问应用数据目录"))?;
+    let repo = SkillHubRepository::new(state.database.pool().clone());
+    create_skill_snapshot(&repo, control, &skill_id, &revision_id).await?;
+    Ok(())
 }
 
 #[tauri::command]

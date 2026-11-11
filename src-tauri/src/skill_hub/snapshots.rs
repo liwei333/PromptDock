@@ -27,6 +27,7 @@ use super::{
 
 const MARKER: &str = "snapshot.json";
 const MARKER_LIMIT: u64 = 4096;
+pub(crate) const SNAPSHOT_SUPPORTED: bool = cfg!(target_os = "macos");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -151,7 +152,7 @@ pub(crate) async fn create_skill_snapshot_with_hook(
     revision: &str,
     after_capture: impl FnOnce(),
 ) -> Result<SkillSnapshot, AppError> {
-    if !cfg!(target_os = "macos") {
+    if !SNAPSHOT_SUPPORTED {
         return Err(AppError::skill_hub(
             "SNAPSHOT_UNSUPPORTED",
             "当前平台尚不支持创建 Skill 快照",

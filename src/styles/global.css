@@ -3031,6 +3031,13 @@ button.sticky-row:disabled {
   color: var(--pd-text-tertiary);
   font-size: 8px;
 }
+.skill-version-snapshot-action {
+  justify-self: start;
+  margin-top: 8px;
+}
+.skill-version-list > .skill-version-error {
+  color: var(--pd-danger-foreground);
+}
 
 @media (max-width: 1180px) {
   .v3-app-shell {

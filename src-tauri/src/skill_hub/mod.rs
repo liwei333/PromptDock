@@ -16,7 +16,6 @@ pub(crate) mod import_switch;
 pub mod repositories;
 pub mod security;
 pub mod services;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod snapshots;
 
 #[cfg_attr(not(test), allow(dead_code))]

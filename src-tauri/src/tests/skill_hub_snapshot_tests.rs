@@ -16,12 +16,13 @@ async fn indexed_skill(root: &Path) -> (Database, SkillHubRepository, SkillDetai
     let database = Database::connect_path(root.join("promptdock.sqlite3"))
         .await
         .unwrap();
-    let detail = index_in_pool(root, database.pool()).await;
+    let id = index_in_pool(root, database.pool()).await;
     let repo = SkillHubRepository::new(database.pool().clone());
+    let detail = repo.get_skill(&id).await.unwrap();
     (database, repo, detail)
 }
 
-async fn index_in_pool(root: &Path, pool: &sqlx::SqlitePool) -> SkillDetail {
+async fn index_in_pool(root: &Path, pool: &sqlx::SqlitePool) -> String {
     let library = root.join("library");
     let skill = library.join("review");
     fs::create_dir_all(skill.join("scripts")).unwrap();
@@ -39,13 +40,12 @@ async fn index_in_pool(root: &Path, pool: &sqlx::SqlitePool) -> SkillDetail {
         .await
         .unwrap();
     service.scan_library().await.unwrap();
-    let id = service
+    service
         .query_skills(SkillListQuery::default())
         .await
         .unwrap()
         .remove(0)
-        .id;
-    service.get_skill(&id).await.unwrap()
+        .id
 }
 
 #[tokio::test]
@@ -247,7 +247,16 @@ async fn snapshot_upgrade_preserves_v6_skill_and_prompt_facts() {
         .run(&old)
         .await
         .unwrap();
-    let skill = index_in_pool(root, &old).await;
+    let skill_id = index_in_pool(root, &old).await;
+    let revision: String =
+        sqlx::query_scalar("SELECT current_revision_id FROM sh_skills WHERE id = ?")
+            .bind(&skill_id)
+            .fetch_one(&old)
+            .await
+            .unwrap();
+    let files: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT relative_path, sha256, size_bytes FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path"
+    ).bind(&revision).fetch_all(&old).await.unwrap();
     sqlx::query("INSERT INTO categories (id,name,created_at,updated_at) VALUES ('legacy-category','Legacy',1,1)")
         .execute(&old).await.unwrap();
     sqlx::query("INSERT INTO prompts (id,title,body,category_id,created_at,updated_at) VALUES ('legacy-prompt','Legacy','preserved body','legacy-category',1,1)")
@@ -275,9 +284,16 @@ async fn snapshot_upgrade_preserves_v6_skill_and_prompt_facts() {
         .unwrap();
     assert_eq!(body, "preserved body");
     let repo = SkillHubRepository::new(pool.clone());
-    let after = repo.get_skill(&skill.id).await.unwrap();
-    assert_eq!(after.current_revision_id, skill.current_revision_id);
-    assert_eq!(after.current_files, skill.current_files);
+    let after = repo.get_skill(&skill_id).await.unwrap();
+    assert_eq!(after.current_revision_id, Some(revision));
+    assert_eq!(
+        after
+            .current_files
+            .into_iter()
+            .map(|file| (file.relative_path, file.sha256, file.size_bytes))
+            .collect::<Vec<_>>(),
+        files
+    );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sh_skill_snapshots")
         .fetch_one(pool)
         .await
@@ -294,5 +310,30 @@ async fn snapshot_upgrade_preserves_v6_skill_and_prompt_facts() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn skill_detail_reports_saved_snapshot_and_handles_malformed_timestamp() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (database, repo, skill) = indexed_skill(root).await;
+    let revision = skill.current_revision_id.as_deref().unwrap();
+    assert!(skill.revisions[0].snapshot_created_at.is_none());
+    create_skill_snapshot(&repo, root, &skill.id, revision)
+        .await
+        .unwrap();
+    let detail = repo.get_skill(&skill.id).await.unwrap();
+    assert!(detail.revisions[0].snapshot_created_at.is_some());
+    sqlx::query(
+        "UPDATE sh_skill_snapshots SET created_at = 'not a timestamp' WHERE revision_id = ?",
+    )
+    .bind(revision)
+    .execute(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_skill(&skill.id).await.unwrap_err().code(),
+        "DATABASE_ERROR"
     );
 }

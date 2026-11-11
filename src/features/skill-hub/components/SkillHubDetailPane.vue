@@ -10,6 +10,7 @@ import {
 import { computed, ref, watch } from "vue";
 
 import PdBadge from "@/components/ui/PdBadge.vue";
+import PdButton from "@/components/ui/PdButton.vue";
 import type { SkillDetail, SkillFilePreview, SkillHubError } from "../types";
 
 const props = defineProps<{
@@ -19,10 +20,14 @@ const props = defineProps<{
   preview: SkillFilePreview | null;
   previewLoading: boolean;
   previewError: SkillHubError | null;
+  snapshotSaving?: boolean;
+  snapshotBusy?: boolean;
+  snapshotError?: SkillHubError | null;
 }>();
 
 const emit = defineEmits<{
   preview: [relativePath: string];
+  saveSnapshot: [skillId: string, revisionId: string];
 }>();
 
 type DetailTab = "overview" | "files" | "agent" | "usage" | "versions";
@@ -238,6 +243,9 @@ function switchTabByKey(event: KeyboardEvent, index: number): void {
         </section>
 
         <section v-else class="skill-version-list">
+          <p v-if="snapshotError" class="skill-version-error" role="alert">
+            {{ snapshotError.message }}
+          </p>
           <article v-for="revision in detail.revisions" :key="revision.id">
             <History aria-hidden="true" />
             <div>
@@ -246,6 +254,24 @@ function switchTabByKey(event: KeyboardEvent, index: number): void {
                 {{ formatTime(revision.createdAt) }} · {{ revision.origin }} ·
                 {{ revision.id }}
               </small>
+              <small v-if="revision.snapshotCreatedAt != null">
+                已保存快照 · {{ formatTime(revision.snapshotCreatedAt) }}
+              </small>
+              <PdButton
+                v-else-if="
+                  detail.canCreateSnapshot &&
+                  detail.status === 'valid' &&
+                  detail.currentRevisionId === revision.id
+                "
+                class="skill-version-snapshot-action"
+                size="sm"
+                data-test="save-skill-snapshot"
+                :loading="snapshotSaving"
+                :disabled="snapshotBusy"
+                @click="$emit('saveSnapshot', detail.id, revision.id)"
+              >
+                {{ snapshotSaving ? "正在保存快照" : "保存当前版本快照" }}
+              </PdButton>
             </div>
           </article>
           <p v-if="detail.revisions.length === 0">尚无稳定修订。</p>

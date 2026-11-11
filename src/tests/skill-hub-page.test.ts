@@ -38,6 +38,7 @@ const {
       previewFile: vi.fn(),
       previewLocalImport: vi.fn(),
       cancelImportPreview: vi.fn(),
+      saveSnapshot: vi.fn(),
     },
     unlisten,
   };
@@ -354,6 +355,84 @@ describe("Skill Hub A1 page", () => {
       "<script>alert('never')</script>",
     );
     expect(wrapper.find("script").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("saves the current revision explicitly and displays persisted snapshot metadata", async () => {
+    const active = {
+      ...detail,
+      canCreateSnapshot: true,
+    };
+    skillHubApi.getSkill.mockResolvedValue(active);
+    skillHubApi.saveSnapshot.mockImplementationOnce(async () => {
+      skillHubApi.getSkill.mockResolvedValue({
+        ...active,
+        revisions: active.revisions.map((revision) => ({
+          ...revision,
+          snapshotCreatedAt: 1_700_000_100_000,
+        })),
+      });
+    });
+    const wrapper = await mountPage();
+    await wrapper
+      .get('[data-test="skill-detail-tab-versions"]')
+      .trigger("click");
+    expect(skillHubApi.saveSnapshot).not.toHaveBeenCalled();
+    await wrapper.get('[data-test="save-skill-snapshot"]').trigger("click");
+    await flushPromises();
+    expect(skillHubApi.saveSnapshot).toHaveBeenCalledWith(
+      active.id,
+      active.currentRevisionId,
+    );
+    expect(wrapper.text()).toContain("已保存快照");
+    expect(wrapper.find('[data-test="save-skill-snapshot"]').exists()).toBe(
+      false,
+    );
+    wrapper.unmount();
+  });
+
+  it("keeps snapshot progress and failures attached to the requested revision", async () => {
+    const first = { ...detail, canCreateSnapshot: true };
+    const second = {
+      ...first,
+      id: "second",
+      name: "Second",
+      currentRevisionId: "revision-other",
+      revisions: first.revisions.map((item) => ({
+        ...item,
+        id: "revision-other",
+      })),
+    };
+    skillHubApi.listSkills.mockResolvedValue([first, second]);
+    skillHubApi.getSkill.mockImplementation(async (id: string) =>
+      id === second.id ? second : first,
+    );
+    let rejectSave!: (reason: unknown) => void;
+    skillHubApi.saveSnapshot.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const wrapper = await mountPage();
+    const versions = () =>
+      wrapper.get('[data-test="skill-detail-tab-versions"]').trigger("click");
+    const action = () => wrapper.get('[data-test="save-skill-snapshot"]');
+    await versions();
+    await action().trigger("click");
+    expect(action().text()).toContain("正在保存快照");
+    await wrapper.get('[data-test="skill-row-second"]').trigger("click");
+    await flushPromises();
+    await versions();
+    expect(action().text()).toBe("保存当前版本快照");
+    expect(action().attributes("disabled")).toBeDefined();
+    rejectSave({ code: "SNAPSHOT_IO", message: "测试保存失败" });
+    await flushPromises();
+    expect(wrapper.text()).not.toContain("测试保存失败");
+    await wrapper.get('[data-test="skill-row-valid-1"]').trigger("click");
+    await flushPromises();
+    await versions();
+    expect(wrapper.text()).toContain("测试保存失败");
     wrapper.unmount();
   });
 

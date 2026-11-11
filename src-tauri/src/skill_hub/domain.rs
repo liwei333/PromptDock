@@ -119,6 +119,7 @@ pub struct SkillRevision {
     pub manifest_hash: String,
     pub origin: String,
     pub created_at: i64,
+    pub snapshot_created_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +148,7 @@ pub struct SkillDetail {
     pub current_revision_id: Option<String>,
     pub current_manifest_hash: Option<String>,
     pub current_files: Vec<SkillFile>,
+    pub can_create_snapshot: bool,
     pub revisions: Vec<SkillRevision>,
     pub first_seen_at: i64,
     pub last_seen_at: i64,

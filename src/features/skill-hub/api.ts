@@ -22,6 +22,8 @@ export const skillHubApi = {
   listSkills: (query: SkillListQuery = {}) =>
     invoke<SkillSummary[]>("skill_hub_list_skills", { query }),
   getSkill: (id: string) => invoke<SkillDetail>("skill_hub_get_skill", { id }),
+  saveSnapshot: (skillId: string, revisionId: string) =>
+    invoke<void>("skill_hub_save_snapshot", { skillId, revisionId }),
   previewFile: (skillId: string, relativePath: string) =>
     invoke<SkillFilePreview>("skill_hub_preview_file", {
       skillId,

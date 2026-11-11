@@ -222,6 +222,7 @@ pub fn run() {
             skill_hub_commands::skill_hub_scan_library,
             skill_hub_commands::skill_hub_list_skills,
             skill_hub_commands::skill_hub_get_skill,
+            skill_hub_commands::skill_hub_save_snapshot,
             skill_hub_commands::skill_hub_preview_file,
             skill_hub_commands::skill_hub_preview_local_import,
             skill_hub_commands::skill_hub_cancel_import_preview,

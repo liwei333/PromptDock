@@ -42,6 +42,11 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const importConfirming = ref(false);
   const importConfirmed = ref(false);
   const importConfirmError = ref<SkillHubError | null>(null);
+  type SnapshotSelection = { skillId: string; revisionId: string };
+  const snapshotRequest = ref<SnapshotSelection | null>(null);
+  const snapshotError = ref<
+    (SnapshotSelection & { error: SkillHubError }) | null
+  >(null);
   let confirmationKey: string | null = null;
   const busy = computed(
     () =>
@@ -351,6 +356,33 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     }
   }
 
+  async function saveSnapshot(
+    skillId: string,
+    revisionId: string,
+  ): Promise<void> {
+    if (
+      snapshotRequest.value ||
+      detail.value?.id !== skillId ||
+      detail.value.currentRevisionId !== revisionId ||
+      !detail.value.canCreateSnapshot
+    )
+      return;
+    snapshotRequest.value = { skillId, revisionId };
+    snapshotError.value = null;
+    try {
+      await skillHubApi.saveSnapshot(skillId, revisionId);
+      if (selectedId.value === skillId) await loadDetail(skillId);
+    } catch (reason) {
+      snapshotError.value = {
+        skillId,
+        revisionId,
+        error: toSkillHubError(reason),
+      };
+    } finally {
+      snapshotRequest.value = null;
+    }
+  }
+
   return {
     library,
     skills,
@@ -380,6 +412,8 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importConfirming,
     importConfirmed,
     importConfirmError,
+    snapshotRequest,
+    snapshotError,
     busy,
     load,
     refreshList,
@@ -391,6 +425,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     closeImportPreview,
     expireImportPreview,
     confirmImport,
+    saveSnapshot,
     clearOperationError,
   };
 });

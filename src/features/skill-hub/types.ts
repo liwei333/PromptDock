@@ -64,6 +64,7 @@ export type SkillRevision = {
   manifestHash: string;
   origin: string;
   createdAt: number;
+  snapshotCreatedAt?: number | null;
 };
 
 export type SkillFile = {
@@ -88,6 +89,7 @@ export type SkillDetail = {
   currentRevisionId: string | null;
   currentManifestHash: string | null;
   currentFiles: SkillFile[];
+  canCreateSnapshot?: boolean;
   revisions: SkillRevision[];
   firstSeenAt: number;
   lastSeenAt: number;
