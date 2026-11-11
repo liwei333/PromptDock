@@ -15,6 +15,7 @@ use crate::{
     skill_hub::{
         domain::{ImportOperation, ImportOperationState},
         import_backup::checkpoint_import_backed_up,
+        import_confirm::confirm_new_import,
         import_plans::ImportPlanStore,
         import_prepare::prepare_import_operation,
         import_publish::{
@@ -1989,4 +1990,112 @@ async fn startup_recovery_continues_past_an_undecodable_operation_row() {
     assert_eq!(report[1].reason, Some("DATABASE_ERROR"));
     assert_eq!(report[2].operation_id.as_deref(), Some(healthy.id.as_str()));
     assert_eq!(report[2].outcome, RecoveryOutcome::Completed);
+}
+
+#[tokio::test]
+async fn confirm_new_import_requires_live_preview_and_is_idempotent() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let source_root = f.source.parent().unwrap();
+    write_skill_named(source_root, "confirmed-skill");
+    let source = source_root.join("confirmed-skill");
+    let path = source.join("SKILL.md");
+    let body = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Staged Checkpoint", "Confirmed Skill");
+    fs::write(path, body).unwrap();
+    let plan = f
+        .service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let store = Mutex::new(ImportPlanStore::default());
+    let cancelled = store.lock().unwrap().insert(plan.clone()).token;
+    assert!(store.lock().unwrap().cancel(&cancelled));
+    let confirm = |token: &str, key: &str| {
+        let token = token.to_owned();
+        let key = key.to_owned();
+        let f = &f;
+        let store = &store;
+        async move {
+            confirm_new_import(
+                store,
+                &f.service,
+                &f.repository,
+                &f.control_root,
+                &token,
+                &key,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        confirm(&cancelled, "cancelled").await.unwrap_err().code(),
+        "PLAN_EXPIRED"
+    );
+    let target = f.library.join("confirmed-skill");
+    let pool = f.database.pool();
+    let operation_count = || {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_import_operations").fetch_one(pool)
+    };
+    assert!(!target.exists());
+    assert_eq!(operation_count().await.unwrap(), 1);
+
+    let stale = store.lock().unwrap().insert(plan.clone()).token;
+    let changed = f.library.join("added-after-preview");
+    fs::create_dir(&changed).unwrap();
+    assert_eq!(
+        confirm(&stale, "stale").await.unwrap_err().code(),
+        "BASE_STALE"
+    );
+    assert!(!target.exists());
+    assert_eq!(operation_count().await.unwrap(), 1);
+    fs::remove_dir(changed).unwrap();
+
+    let ready = f
+        .service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let token = store.lock().unwrap().insert(ready.clone()).token;
+    sqlx::query("CREATE TRIGGER interrupt_confirm BEFORE INSERT ON sh_import_operation_events WHEN NEW.to_state = 'backed_up' BEGIN SELECT RAISE(FAIL, 'test interruption'); END")
+        .execute(pool).await.unwrap();
+    assert!(confirm(&token, "confirmed").await.is_err());
+    assert_eq!(operation_count().await.unwrap(), 2);
+    sqlx::query("DROP TRIGGER interrupt_confirm")
+        .execute(pool)
+        .await
+        .unwrap();
+    let wrong = store.lock().unwrap().insert(ready).token;
+    assert!(store.lock().unwrap().cancel(&wrong));
+    assert_eq!(
+        confirm(&wrong, "confirmed").await.unwrap_err().code(),
+        "PLAN_EXPIRED"
+    );
+    assert!(!target.exists());
+    let prepared: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sh_import_operations WHERE state = 'prepared'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(prepared, 1);
+    let done = confirm(&token, "confirmed").await.unwrap();
+    assert_eq!(done.state, ImportOperationState::CleanupDone);
+    assert_eq!(confirm(&token, "confirmed").await.unwrap(), done);
+    assert_eq!(
+        fs::read(target.join("SKILL.md")).unwrap(),
+        fs::read(source.join("SKILL.md")).unwrap()
+    );
+    let events = f
+        .repository
+        .list_import_operation_events(&done.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[6].code, "IMPORT_CLEANUP_DONE");
+    let rows: Vec<String> = sqlx::query_scalar("SELECT folder FROM sh_skills")
+        .fetch_all(f.database.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, ["confirmed-skill"]);
 }

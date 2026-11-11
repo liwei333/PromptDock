@@ -23,11 +23,13 @@ const props = withDefaults(
     description?: string;
     closeLabel?: string;
     closeOnOutside?: boolean;
+    dismissible?: boolean;
   }>(),
   {
     description: undefined,
     closeLabel: undefined,
     closeOnOutside: true,
+    dismissible: true,
   },
 );
 
@@ -75,7 +77,7 @@ function restoreFocus(event: Event): void {
 }
 
 function requestDismiss(): void {
-  if (dismissRequested) return;
+  if (!props.dismissible || dismissRequested) return;
   dismissRequested = true;
   emit("dismiss");
   queueMicrotask(() => {
@@ -134,7 +136,7 @@ onBeforeUnmount(queueFocusRestoration);
           <slot name="footer" />
         </footer>
 
-        <DialogClose as-child>
+        <DialogClose v-if="dismissible" as-child>
           <PdIconButton
             class="pd-dialog-close"
             :label="resolvedCloseLabel"

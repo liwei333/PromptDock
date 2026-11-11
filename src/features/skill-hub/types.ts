@@ -177,6 +177,7 @@ export type SkillImportDiff = {
 
 export type SkillImportPreviewPlan = {
   planToken: string;
+  canConfirm?: boolean;
   expiresAt: number;
   planHash: string;
   source: SkillImportSource;
@@ -188,6 +189,10 @@ export type SkillImportPreviewPlan = {
   libraryId: string;
   libraryIdentity: string;
   baselineHash: string;
+};
+
+export type ConfirmSkillImportResult = {
+  operationId: string;
 };
 
 export type CancelSkillImportPreviewResult = {

@@ -2,15 +2,19 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
-use crate::{domain::errors::ErrorPayload, state::AppState};
+use crate::{
+    domain::errors::{AppError, ErrorPayload},
+    state::AppState,
+};
 
 use super::{
     domain::{
-        ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery,
-        SkillScanReport, SkillSummary,
+        ImportClassification, ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary,
+        SkillListQuery, SkillScanReport, SkillSummary,
     },
+    import_confirm::{NEW_IMPORT_SUPPORTED, confirm_new_import},
     import_recovery::{RecoveryOutcome, recover_interrupted_imports},
     repositories::SkillHubRepository,
     services::SkillHubService,
@@ -43,6 +47,7 @@ pub(crate) fn skill_hub_change_event(
 pub struct ImportPreviewPlanResult {
     pub plan_token: String,
     pub expires_at: i64,
+    pub can_confirm: bool,
     #[serde(flatten)]
     pub plan: ImportPreviewPlanCore,
 }
@@ -51,6 +56,12 @@ pub struct ImportPreviewPlanResult {
 #[serde(rename_all = "camelCase")]
 pub struct CancelImportPreviewResult {
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmImportResult {
+    pub operation_id: String,
 }
 
 fn service(state: &AppState) -> SkillHubService {
@@ -184,7 +195,45 @@ pub async fn skill_hub_preview_local_import(
     Ok(ImportPreviewPlanResult {
         plan_token: issued.token,
         expires_at: Utc::now().timestamp_millis().saturating_add(ttl_millis),
+        can_confirm: NEW_IMPORT_SUPPORTED && plan.classification == ImportClassification::New,
         plan,
+    })
+}
+
+#[tauri::command]
+pub async fn skill_hub_confirm_import(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    token: String,
+    idempotency_key: String,
+) -> CommandResult<ConfirmImportResult> {
+    if window.label() != "main" {
+        return Err(AppError::skill_hub("IMPORT_NOT_ALLOWED", "请在主窗口确认 Skill 导入").into());
+    }
+    let _gate = state.skill_hub_mutation.lock().await;
+    let control = state
+        .database_path
+        .parent()
+        .ok_or_else(|| AppError::skill_hub("IMPORT_PUBLISH_IO", "无法访问应用数据目录"))?;
+    let service = service(&state);
+    let repository = SkillHubRepository::new(state.database.pool().clone());
+    let result = confirm_new_import(
+        &state.import_preview_plans,
+        &service,
+        &repository,
+        control,
+        &token,
+        &idempotency_key,
+    )
+    .await;
+    // A late cleanup failure can still leave an already committed index.
+    if let Ok(Some(library)) = service.get_library().await {
+        emit_change(&app, "import-updated", library.id, None);
+    }
+    let operation = result?;
+    Ok(ConfirmImportResult {
+        operation_id: operation.id,
     })
 }
 

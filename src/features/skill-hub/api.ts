@@ -3,6 +3,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import type {
+  ConfirmSkillImportResult,
   SkillDetail,
   SkillFilePreview,
   SkillHubError,
@@ -28,6 +29,11 @@ export const skillHubApi = {
     }),
   previewLocalImport: (path: string) =>
     invoke<SkillImportPreviewPlan>("skill_hub_preview_local_import", { path }),
+  confirmImport: (token: string, idempotencyKey: string) =>
+    invoke<ConfirmSkillImportResult>("skill_hub_confirm_import", {
+      token,
+      idempotencyKey,
+    }),
   cancelImportPreview: (token: string) =>
     invoke<{ cancelled: boolean }>("skill_hub_cancel_import_preview", {
       token,

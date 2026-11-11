@@ -39,8 +39,16 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const importPreviewExpired = ref(false);
   const importPreviewError = ref<SkillHubError | null>(null);
   const importPreviewSourcePath = ref("");
+  const importConfirming = ref(false);
+  const importConfirmed = ref(false);
+  const importConfirmError = ref<SkillHubError | null>(null);
+  let confirmationKey: string | null = null;
   const busy = computed(
-    () => configuring.value || scanning.value || importPreviewLoading.value,
+    () =>
+      configuring.value ||
+      scanning.value ||
+      importPreviewLoading.value ||
+      importConfirming.value,
   );
   let latestLoadRequest = 0;
   let latestListRequest = 0;
@@ -242,6 +250,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   }
 
   async function previewLocalImport(path: string): Promise<void> {
+    if (importConfirming.value) return;
     const request = ++latestImportPreviewRequest;
     const previousToken = importPreview.value?.planToken;
     importPreviewOpen.value = true;
@@ -250,6 +259,9 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importPreviewError.value = null;
     importPreviewSourcePath.value = path;
     importPreview.value = null;
+    importConfirmed.value = false;
+    importConfirmError.value = null;
+    confirmationKey = null;
     if (previousToken) {
       void skillHubApi
         .cancelImportPreview(previousToken)
@@ -276,6 +288,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   }
 
   async function closeImportPreview(): Promise<void> {
+    if (importConfirming.value) return;
     latestImportPreviewRequest += 1;
     const token = importPreview.value?.planToken;
     importPreviewOpen.value = false;
@@ -284,18 +297,57 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importPreviewError.value = null;
     importPreviewSourcePath.value = "";
     importPreview.value = null;
+    importConfirmed.value = false;
+    importConfirmError.value = null;
+    confirmationKey = null;
     if (token) {
       await skillHubApi.cancelImportPreview(token).catch(() => undefined);
     }
   }
 
   async function expireImportPreview(): Promise<void> {
+    // A confirmed request may already have consumed the preview. Keep the
+    // same request key available for a retry of that operation.
+    if (confirmationKey) return;
     latestImportPreviewRequest += 1;
     const token = importPreview.value?.planToken;
     importPreviewLoading.value = false;
     importPreviewExpired.value = true;
     if (token) {
       await skillHubApi.cancelImportPreview(token).catch(() => undefined);
+    }
+  }
+
+  async function confirmImport(): Promise<void> {
+    const plan = importPreview.value;
+    if (
+      !importPreviewOpen.value ||
+      !plan?.canConfirm ||
+      plan.classification !== "new" ||
+      importPreviewExpired.value ||
+      importConfirming.value ||
+      importConfirmed.value
+    )
+      return;
+    importConfirming.value = true;
+    importConfirmError.value = null;
+    try {
+      if (!confirmationKey) {
+        confirmationKey = Array.from(
+          crypto.getRandomValues(new Uint8Array(16)),
+          (byte) => byte.toString(16).padStart(2, "0"),
+        ).join("");
+      }
+      await skillHubApi.confirmImport(plan.planToken, confirmationKey);
+      importConfirmed.value = true;
+      await load();
+    } catch (reason) {
+      const error = toSkillHubError(reason);
+      importConfirmError.value = error;
+      if (error.code === "PLAN_EXPIRED" || error.code === "BASE_STALE")
+        importPreviewExpired.value = true;
+    } finally {
+      importConfirming.value = false;
     }
   }
 
@@ -325,6 +377,9 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importPreviewExpired,
     importPreviewError,
     importPreviewSourcePath,
+    importConfirming,
+    importConfirmed,
+    importConfirmError,
     busy,
     load,
     refreshList,
@@ -335,6 +390,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     previewLocalImport,
     closeImportPreview,
     expireImportPreview,
+    confirmImport,
     clearOperationError,
   };
 });

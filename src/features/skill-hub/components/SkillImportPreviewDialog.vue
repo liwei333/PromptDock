@@ -27,6 +27,9 @@ const props = withDefaults(
     loading?: boolean;
     error?: SkillHubError | null;
     expired?: boolean;
+    confirming?: boolean;
+    confirmed?: boolean;
+    confirmError?: SkillHubError | null;
   }>(),
   {
     sourcePath: "",
@@ -34,13 +37,27 @@ const props = withDefaults(
     loading: false,
     error: null,
     expired: false,
+    confirming: false,
+    confirmed: false,
+    confirmError: null,
   },
 );
 
 const emit = defineEmits<{
   dismiss: [];
   expired: [];
+  confirm: [];
 }>();
+
+const canConfirm = computed(
+  () =>
+    props.plan?.canConfirm === true &&
+    props.plan.classification === "new" &&
+    !props.loading &&
+    !props.error &&
+    !props.expired &&
+    !props.confirmed,
+);
 
 const footerActions = ref<HTMLElement | null>(null);
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -159,8 +176,10 @@ onBeforeUnmount(() => {
   <PdDialog
     :open="open"
     title="导入本地 Skill 预览"
-    description="安全校验与冲突分析结果；本任务不提供实际导入。"
+    description="核对本地文件与中央库的检查结果。"
     close-label="关闭导入本地 Skill 预览"
+    :dismissible="!confirming"
+    :close-on-outside="!confirming"
     class="skill-import-dialog"
     @dismiss="$emit('dismiss')"
   >
@@ -187,14 +206,36 @@ onBeforeUnmount(() => {
         <div v-if="expired" class="skill-import-expired" role="alert">
           <Clock3 aria-hidden="true" />
           <span>
-            <strong>预览计划已过期</strong>
-            该短时 Token 已失效；关闭后可重新选择并预览。
+            <strong v-if="confirmError?.code === 'BASE_STALE'"
+              >预览需要更新</strong
+            >
+            <strong v-else>预览计划已过期</strong>
+            关闭后重新选择并预览。
           </span>
         </div>
 
+        <div v-if="confirmError" class="skill-import-state danger" role="alert">
+          <AlertCircle aria-hidden="true" />
+          <div>
+            <strong>导入未完成</strong>
+            <p>{{ confirmError.message }}</p>
+          </div>
+        </div>
         <div class="skill-import-safety" role="status">
           <ShieldCheck aria-hidden="true" />
-          <strong>当前仅预览，不会修改来源或中央库</strong>
+          <strong v-if="confirmed">导入完成</strong>
+          <strong v-else-if="confirming">正在导入 Skill</strong>
+          <strong v-else-if="canConfirm"
+            >确认后将完整复制到中央库，保留来源文件</strong
+          >
+          <strong
+            v-else-if="
+              plan.canConfirm === false && plan.classification === 'new'
+            "
+          >
+            当前平台仅支持导入预览
+          </strong>
+          <strong v-else>当前仅预览，不会修改来源或中央库</strong>
         </div>
 
         <section class="skill-import-summary">
@@ -352,12 +393,21 @@ onBeforeUnmount(() => {
 
     <template #footer>
       <div ref="footerActions" class="skill-import-footer-actions">
-        <p class="skill-import-footer-note">后续受控提交将另行授权。</p>
         <PdButton
           data-test="close-skill-import-preview"
+          :disabled="confirming"
           @click="$emit('dismiss')"
         >
-          关闭预览
+          {{ confirmed ? "完成" : "关闭预览" }}
+        </PdButton>
+        <PdButton
+          v-if="canConfirm"
+          data-test="confirm-skill-import"
+          variant="primary"
+          :loading="confirming"
+          @click="$emit('confirm')"
+        >
+          {{ confirming ? "正在导入" : confirmError ? "重试导入" : "确认导入" }}
         </PdButton>
       </div>
     </template>

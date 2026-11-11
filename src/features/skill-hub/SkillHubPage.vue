@@ -163,6 +163,7 @@ async function chooseLocalSkill(trigger: HTMLElement | null): Promise<void> {
 }
 
 async function dismissImportPreview(): Promise<void> {
+  if (store.importConfirming) return;
   const target = importFocusTarget.value;
   importFocusTarget.value = null;
   await store.closeImportPreview();
@@ -236,7 +237,7 @@ onBeforeUnmount(() => {
       <div>
         <span class="eyebrow">本地离线索引</span>
         <h1 id="skill-hub-title">Skill Hub</h1>
-        <p>中央目录是内容事实源；PromptDock 只读扫描并保存索引与修订。</p>
+        <p>中央目录保存 Skill 内容，PromptDock 保存索引与修订。</p>
       </div>
       <span class="skill-offline-mark"
         ><CheckCircle2 aria-hidden="true" /> 离线</span
@@ -543,8 +544,12 @@ onBeforeUnmount(() => {
       :loading="store.importPreviewLoading"
       :error="store.importPreviewError"
       :expired="store.importPreviewExpired"
+      :confirming="store.importConfirming"
+      :confirmed="store.importConfirmed"
+      :confirm-error="store.importConfirmError"
       @dismiss="dismissImportPreview"
       @expired="store.expireImportPreview"
+      @confirm="store.confirmImport"
     />
   </main>
 </template>

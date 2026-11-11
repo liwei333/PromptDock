@@ -124,6 +124,28 @@ describe("SkillImportPreviewDialog", () => {
     },
   );
 
+  it("allows an explicit confirmation only for an eligible live plan", async () => {
+    const wrapper = mount(SkillImportPreviewDialog, {
+      attachTo: document.body,
+      props: { open: true, plan: { ...plan(), canConfirm: true } },
+      global: { stubs: { Teleport: false } },
+    });
+    await settle();
+    const action = () =>
+      document.body.querySelector<HTMLButtonElement>(
+        '[data-test="confirm-skill-import"]',
+      );
+    expect(action()).not.toBeNull();
+    action()?.click();
+    expect(wrapper.emitted("confirm")).toHaveLength(1);
+    await wrapper.setProps({ confirming: true });
+    expect(action()?.disabled).toBe(true);
+    await wrapper.setProps({ confirming: false, confirmed: true });
+    expect(action()).toBeNull();
+    expect(document.body.textContent).toContain("导入完成");
+    wrapper.unmount();
+  });
+
   it("shows distinct loading, error, and expired states without a false commit action", async () => {
     const wrapper = mount(SkillImportPreviewDialog, {
       attachTo: document.body,

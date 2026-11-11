@@ -16,6 +16,7 @@ const { skillHubApi } = vi.hoisted(() => ({
     getSkill: vi.fn(),
     previewFile: vi.fn(),
     previewLocalImport: vi.fn(),
+    confirmImport: vi.fn(),
     cancelImportPreview: vi.fn(),
   },
 }));
@@ -81,6 +82,37 @@ describe("Skill Hub store", () => {
     skillHubApi.getLibrary.mockResolvedValue(library);
     skillHubApi.listSkills.mockResolvedValue([skill("one"), skill("two")]);
     skillHubApi.getSkill.mockImplementation(async (id: string) => detail(id));
+  });
+
+  it("keeps the same confirmation key on retry and reloads the index after success", async () => {
+    const store = useSkillHubStore();
+    skillHubApi.previewLocalImport.mockResolvedValue({
+      canConfirm: true,
+      classification: "new",
+      planToken: "test-preview",
+    });
+    const attempt = deferred<{ operationId: string }>();
+    skillHubApi.confirmImport
+      .mockImplementationOnce(() => attempt.promise)
+      .mockResolvedValueOnce({ operationId: "operation-1" });
+    await store.previewLocalImport("/tmp/incoming");
+    expect(skillHubApi.confirmImport).not.toHaveBeenCalled();
+    const first = store.confirmImport();
+    await store.confirmImport();
+    await store.closeImportPreview();
+    await store.expireImportPreview();
+    expect(store.importPreviewOpen).toBe(true);
+    expect(skillHubApi.confirmImport).toHaveBeenCalledTimes(1);
+    attempt.reject({ code: "DATABASE_ERROR", message: "写入暂时失败" });
+    await first;
+    expect(store.importConfirmed).toBe(false);
+    expect(store.importConfirmError?.message).toBe("写入暂时失败");
+    await store.confirmImport();
+    expect(skillHubApi.confirmImport.mock.calls[1]).toEqual(
+      skillHubApi.confirmImport.mock.calls[0],
+    );
+    expect(store.importConfirmed).toBe(true);
+    expect(skillHubApi.listSkills).toHaveBeenCalledTimes(1);
   });
 
   it("loads a real snapshot and keeps a stable selection", async () => {

@@ -2,6 +2,7 @@ pub mod commands;
 pub mod domain;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_backup;
+pub(crate) mod import_confirm;
 pub(crate) mod import_persistence;
 pub mod import_plans;
 #[cfg_attr(not(test), allow(dead_code))]

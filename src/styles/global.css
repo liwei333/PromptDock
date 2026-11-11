@@ -2343,8 +2343,7 @@ button.sticky-row:disabled {
 }
 .skill-import-state p,
 .skill-import-ownership p,
-.skill-import-diff p,
-.skill-import-footer-note {
+.skill-import-diff p {
   margin: 3px 0 0;
   color: var(--pd-text-secondary);
 }
@@ -2508,11 +2507,8 @@ button.sticky-row:disabled {
   flex: 1;
   gap: 12px;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   min-width: 0;
-}
-.skill-import-footer-note {
-  font-size: 9px;
 }
 .skill-banner {
   display: flex;
