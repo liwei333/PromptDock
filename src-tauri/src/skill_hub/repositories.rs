@@ -649,11 +649,43 @@ impl SkillHubRepository {
         &self,
         library_id: &str,
         job_id: &str,
-        candidates: Vec<CandidateScan>,
+        mut candidates: Vec<CandidateScan>,
         root_excluded_count: usize,
     ) -> Result<SkillScanReport, AppError> {
         let now = Utc::now().timestamp_millis();
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let pending = sqlx::query(
+            "SELECT s.folder, s.name,
+                    json_extract(o.intent_json, '$.liveIdentity') AS original_identity,
+                    json_extract(o.intent_json, '$.candidateIdentity') AS candidate_identity
+             FROM sh_skills s JOIN sh_skill_restore_operations o ON o.skill_id = s.id
+             WHERE s.library_id = ? AND o.state = 'prepared'",
+        )
+        .bind(library_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let mut protected = HashMap::new();
+        let mut protected_identities = HashSet::new();
+        for row in pending {
+            let folder: String = row.try_get("folder")?;
+            let name: Option<String> = row.try_get("name")?;
+            protected.insert(folder, name);
+            // Broken intent rows still protect the indexed folder. A valid directory
+            // identity additionally catches an owned directory renamed within the library.
+            for column in ["original_identity", "candidate_identity"] {
+                if let Ok(Some(identity)) = row.try_get::<Option<String>, _>(column) {
+                    protected_identities.insert(identity);
+                }
+            }
+        }
+        candidates.retain(|candidate| {
+            !protected.contains_key(&candidate.folder)
+                && !candidate
+                    .directory_identity
+                    .as_ref()
+                    .is_some_and(|identity| protected_identities.contains(identity))
+        });
+        mark_name_conflicts(&mut candidates, protected.values().flatten());
         let existing_rows = sqlx::query(
             "SELECT s.id, s.folder, s.current_revision_id, r.manifest_hash FROM sh_skills s LEFT JOIN sh_skill_revisions r ON r.id = s.current_revision_id WHERE s.library_id = ?",
         )
@@ -674,7 +706,7 @@ impl SkillHubRepository {
         let present: HashSet<&str> = candidates.iter().map(|item| item.folder.as_str()).collect();
         let mut missing_count = 0;
         for (folder, (id, _, _)) in &existing {
-            if !present.contains(folder.as_str()) {
+            if !protected.contains_key(folder) && !present.contains(folder.as_str()) {
                 missing_count += 1;
                 sqlx::query("UPDATE sh_skills SET status = 'missing', error_code = 'ENTRY_MISSING', error_message = 'Skill 目录已丢失', updated_at = ? WHERE id = ?")
                     .bind(now)
@@ -687,7 +719,7 @@ impl SkillHubRepository {
         let mut valid_count = 0;
         let mut invalid_count = 0;
         let mut conflict_count = 0;
-        let mut updating_count = 0;
+        let mut updating_count = protected.len();
         let mut changed_count = 0;
         let mut unchanged_count = 0;
         let mut excluded_count = root_excluded_count;
@@ -1322,4 +1354,30 @@ async fn insert_log(
         .execute(&mut **transaction)
         .await?;
     Ok(())
+}
+
+fn mark_name_conflicts<'a>(
+    candidates: &mut [CandidateScan],
+    protected_names: impl Iterator<Item = &'a String>,
+) {
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for name in protected_names {
+        *names.entry(name.to_lowercase()).or_default() += 1;
+    }
+    for candidate in candidates.iter() {
+        if let Some(parsed) = &candidate.parsed {
+            *names.entry(parsed.name.to_lowercase()).or_default() += 1;
+        }
+    }
+    for candidate in candidates.iter_mut() {
+        let conflict = candidate
+            .parsed
+            .as_ref()
+            .is_some_and(|parsed| names.get(&parsed.name.to_lowercase()).copied().unwrap_or(0) > 1);
+        if conflict {
+            candidate.status = SkillStatus::Conflict;
+            candidate.error_code = Some("SKILL_NAME_CONFLICT");
+            candidate.error_message = Some("不同目录声明了相同的 Skill 名称".to_string());
+        }
+    }
 }

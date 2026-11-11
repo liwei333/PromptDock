@@ -585,6 +585,7 @@ pub(crate) struct StableSnapshot {
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateScan {
     pub folder: String,
+    pub directory_identity: Option<String>,
     pub snapshot: Option<StableSnapshot>,
     pub parsed: Option<ParsedFrontmatter>,
     pub status: SkillStatus,

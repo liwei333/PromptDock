@@ -76,7 +76,7 @@ fn emit_change(app: &AppHandle, action: &'static str, library_id: String, job_id
     );
 }
 
-pub(crate) fn start_import_recovery(
+pub(crate) fn start_skill_hub_recovery(
     app: AppHandle,
     state: &AppState,
     control: PathBuf,
@@ -91,25 +91,47 @@ pub(crate) fn start_import_recovery(
     let repository = SkillHubRepository::new(state.database.pool().clone());
     tauri::async_runtime::spawn(async move {
         let _gate = gate;
-        match recover_interrupted_imports(&service, &repository, &control).await {
-            Ok(results) => {
-                for result in &results {
-                    if let Some(code) = result.reason {
-                        // Never log the operation ID, source path or file contents.
-                        eprintln!("skill_hub_startup_recovery: {code}");
-                    }
-                }
-                if results
-                    .iter()
-                    .any(|result| result.outcome != RecoveryOutcome::Unchanged)
-                    && let Ok(Some(library)) = service.get_library().await
-                {
-                    emit_change(&app, "recovered", library.id, None);
-                }
-            }
-            Err(error) => eprintln!("skill_hub_startup_recovery: {}", error.code()),
+        let imported = report_startup_recovery(
+            recover_interrupted_imports(&service, &repository, &control).await,
+        );
+        #[cfg(target_os = "macos")]
+        let restored = report_startup_recovery(
+            super::snapshots::restore_apply::execution::recover_interrupted_restores(
+                &repository,
+                &control,
+            )
+            .await,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let restored = false;
+        if (imported || restored)
+            && let Ok(Some(library)) = service.get_library().await
+        {
+            emit_change(&app, "recovered", library.id, None);
         }
     });
+}
+
+fn report_startup_recovery(
+    result: Result<Vec<super::import_recovery::RecoveryResult>, AppError>,
+) -> bool {
+    match result {
+        Ok(results) => {
+            for result in &results {
+                if let Some(code) = result.reason {
+                    // Never log operation IDs, paths or file contents.
+                    eprintln!("skill_hub_startup_recovery: {code}");
+                }
+            }
+            results
+                .iter()
+                .any(|result| result.outcome != RecoveryOutcome::Unchanged)
+        }
+        Err(error) => {
+            eprintln!("skill_hub_startup_recovery: {}", error.code());
+            false
+        }
+    }
 }
 
 #[tauri::command]

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::OsStr,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -860,6 +860,13 @@ fn scan_root(
                 continue;
             }
         };
+        let directory_identity = match skill_dir.dir_metadata() {
+            Ok(metadata) => cap_identity(&metadata),
+            Err(error) => {
+                candidates.push(error_candidate(folder, safe_io_error(&error, "Skill 目录")));
+                continue;
+            }
+        };
         match stable_snapshot(
             root,
             Path::new(&name),
@@ -872,17 +879,21 @@ fn scan_root(
         ) {
             Ok(snapshot) => candidates.push(CandidateScan {
                 folder,
+                directory_identity: Some(directory_identity),
                 parsed: Some(snapshot.frontmatter.clone()),
                 snapshot: Some(snapshot),
                 status: SkillStatus::Valid,
                 error_code: None,
                 error_message: None,
             }),
-            Err(error) => candidates.push(error_candidate(folder, error)),
+            Err(error) => {
+                let mut candidate = error_candidate(folder, error);
+                candidate.directory_identity = Some(directory_identity);
+                candidates.push(candidate);
+            }
         }
     }
     candidates.sort_by(|left, right| left.folder.cmp(&right.folder));
-    mark_name_conflicts(&mut candidates);
     Ok((candidates, excluded))
 }
 
@@ -890,6 +901,7 @@ fn error_candidate(folder: String, error: AppError) -> CandidateScan {
     let code = error.code();
     CandidateScan {
         folder,
+        directory_identity: None,
         snapshot: None,
         parsed: None,
         status: if code == "CONTENT_UPDATING" {
@@ -899,26 +911,6 @@ fn error_candidate(folder: String, error: AppError) -> CandidateScan {
         },
         error_code: Some(code),
         error_message: Some(error.to_string()),
-    }
-}
-
-fn mark_name_conflicts(candidates: &mut [CandidateScan]) {
-    let mut names: HashMap<String, usize> = HashMap::new();
-    for candidate in candidates.iter() {
-        if let Some(parsed) = &candidate.parsed {
-            *names.entry(parsed.name.to_lowercase()).or_default() += 1;
-        }
-    }
-    for candidate in candidates.iter_mut() {
-        let conflict = candidate
-            .parsed
-            .as_ref()
-            .is_some_and(|parsed| names.get(&parsed.name.to_lowercase()).copied().unwrap_or(0) > 1);
-        if conflict {
-            candidate.status = SkillStatus::Conflict;
-            candidate.error_code = Some("SKILL_NAME_CONFLICT");
-            candidate.error_message = Some("不同目录声明了相同的 Skill 名称".to_string());
-        }
     }
 }
 

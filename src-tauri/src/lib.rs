@@ -105,7 +105,7 @@ pub fn run() {
                     .clone()
                     .try_lock_owned()
                     .map_err(|_| {
-                        AppError::skill_hub("IMPORT_STATE_CONFLICT", "无法初始化 Skill 导入恢复")
+                        AppError::skill_hub("IMPORT_STATE_CONFLICT", "无法初始化 Skill 操作恢复")
                     })?;
             app.manage(state.clone());
             let runtime = TauriWindowModeRuntime::new(app.handle().clone(), state.clone());
@@ -113,7 +113,7 @@ pub fn run() {
                 &runtime,
                 &state.mode_transition,
             ))?;
-            skill_hub_commands::start_import_recovery(
+            skill_hub_commands::start_skill_hub_recovery(
                 app.handle().clone(),
                 &state,
                 app_data,

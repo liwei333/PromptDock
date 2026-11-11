@@ -8,6 +8,7 @@ use crate::{
     domain::errors::AppError,
     skill_hub::{
         domain::{SkillFile, StableSnapshot},
+        import_recovery::{RecoveryOutcome, RecoveryResult},
         services::read_published_skill,
     },
 };
@@ -41,12 +42,64 @@ impl Outcome {
     }
 }
 
+enum Request {
+    Explicit(Outcome),
+    Resume,
+}
+
+pub(crate) async fn recover_interrupted_restores(
+    repo: &SkillHubRepository,
+    control: &Path,
+) -> Result<Vec<RecoveryResult>, AppError> {
+    let rows = sqlx::query(
+        "SELECT id FROM sh_skill_restore_operations WHERE state = 'prepared' ORDER BY created_at, id",
+    )
+    .fetch_all(repo.pool())
+    .await?;
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        use sqlx::Row;
+        let id = row.try_get::<String, _>("id").ok();
+        let (outcome, reason) = if let Some(id) = id.as_deref() {
+            match finish_restore(repo, control, id, Request::Resume, || {}).await {
+                Ok(outcome) => (outcome, None),
+                Err(error) => {
+                    let code = error.code();
+                    let outcome = if matches!(code, "DATABASE_ERROR" | "SNAPSHOT_IO") {
+                        RecoveryOutcome::RetryLater
+                    } else {
+                        RecoveryOutcome::NeedsReview
+                    };
+                    (outcome, Some(code))
+                }
+            }
+        } else {
+            (RecoveryOutcome::RetryLater, Some("DATABASE_ERROR"))
+        };
+        results.push(RecoveryResult {
+            #[cfg(test)]
+            operation_id: id,
+            outcome,
+            reason,
+        });
+    }
+    Ok(results)
+}
+
 pub(crate) async fn execute_skill_restore(
     repo: &SkillHubRepository,
     control: &Path,
     operation_id: &str,
 ) -> Result<(), AppError> {
-    finish_restore(repo, control, operation_id, Outcome::Commit, || {}).await
+    finish_restore(
+        repo,
+        control,
+        operation_id,
+        Request::Explicit(Outcome::Commit),
+        || {},
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -60,10 +113,11 @@ pub(crate) async fn execute_skill_restore_with_hook(
         repo,
         control,
         operation_id,
-        Outcome::Commit,
+        Request::Explicit(Outcome::Commit),
         before_exchange,
     )
     .await
+    .map(|_| ())
 }
 
 pub(crate) async fn roll_back_skill_restore(
@@ -89,7 +143,15 @@ pub(crate) async fn roll_back_skill_restore(
         }
     }
     transaction.commit().await?;
-    finish_restore(repo, control, operation_id, Outcome::RollBack, || {}).await
+    finish_restore(
+        repo,
+        control,
+        operation_id,
+        Request::Explicit(Outcome::RollBack),
+        || {},
+    )
+    .await
+    .map(|_| ())
 }
 
 #[derive(sqlx::FromRow)]
@@ -108,12 +170,17 @@ async fn finish_restore(
     repo: &SkillHubRepository,
     control: &Path,
     operation_id: &str,
-    outcome: Outcome,
+    request: Request,
     before_exchange: impl FnOnce(),
-) -> Result<(), AppError> {
+) -> Result<RecoveryOutcome, AppError> {
     validate_operation_id(operation_id)?;
     let mut transaction = repo.pool().begin_with("BEGIN IMMEDIATE").await?;
     let (row, intent) = load_operation(&mut transaction, operation_id).await?;
+    let outcome = match request {
+        Request::Explicit(outcome) => outcome,
+        Request::Resume if row.rollback_requested => Outcome::RollBack,
+        Request::Resume => Outcome::Commit,
+    };
     let event: Option<String> =
         sqlx::query_scalar("SELECT code FROM sh_skill_restore_events WHERE operation_id = ?")
             .bind(operation_id)
@@ -126,7 +193,7 @@ async fn finish_restore(
         // Acknowledge the recorded outcome. Later legitimate edits or restores may
         // already have changed the live files or current revision.
         transaction.commit().await?;
-        return Ok(());
+        return Ok(RecoveryOutcome::Unchanged);
     }
     if row.state != "prepared" || event.is_some() {
         return Err(conflict());
@@ -149,6 +216,9 @@ async fn finish_restore(
     })
     .await
     .map_err(|_| io())??;
+    if matches!(request, Request::Resume) && outcome == Outcome::Commit && !proof.swapped {
+        return Ok(RecoveryOutcome::AwaitingConfirmation);
+    }
     check_revision_index(&mut transaction, &workspace.intent.before, &proof.before).await?;
     check_revision_index(&mut transaction, &workspace.intent.target, &proof.target).await?;
     check_current_index(&mut transaction, &workspace.intent, &proof.before).await?;
@@ -236,7 +306,7 @@ async fn finish_restore(
         .await
         .map_err(|_| io())??;
     transaction.commit().await?;
-    Ok(())
+    Ok(RecoveryOutcome::Completed)
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), AppError> {

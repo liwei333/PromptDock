@@ -297,7 +297,42 @@ async fn assert_snapshot_upgrade(version: u32) {
     let root = temp.path();
     let path = root.join("promptdock.sqlite3");
     let old = historical_snapshot_pool(root, version).await;
-    let skill_id = index_in_pool(root, &old).await;
+    // Seed the unchanged index tables with a real scan from a separate database.
+    // The current scanner requires v8, while the database under test stays at v6/v7.
+    let seed_path = root.join("current-seed.sqlite3");
+    let seed = Database::connect_path(&seed_path).await.unwrap();
+    let skill_id = index_in_pool(root, seed.pool()).await;
+    seed.close().await;
+    let mut connection = old.acquire().await.unwrap();
+    sqlx::query("ATTACH DATABASE ? AS current_seed")
+        .bind(seed_path.to_str().unwrap())
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let mut transaction = sqlx::Connection::begin(&mut *connection).await.unwrap();
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    for table in [
+        "sh_libraries",
+        "sh_skills",
+        "sh_skill_revisions",
+        "sh_skill_files",
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO {table} SELECT * FROM current_seed.{table}"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    sqlx::query("DETACH DATABASE current_seed")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    drop(connection);
     let revision: String =
         sqlx::query_scalar("SELECT current_revision_id FROM sh_skills WHERE id = ?")
             .bind(&skill_id)
@@ -776,8 +811,11 @@ async fn restore_execution_reopens_after_event_failure_and_commits_once() {
 
 #[tokio::test]
 async fn restore_rollback_keeps_unknown_objects_and_recovers_only_the_owned_pair() {
-    use crate::skill_hub::snapshots::restore_apply::execution::{
-        execute_skill_restore, roll_back_skill_restore,
+    use crate::skill_hub::{
+        import_recovery::RecoveryOutcome,
+        snapshots::restore_apply::execution::{
+            execute_skill_restore, recover_interrupted_restores, roll_back_skill_restore,
+        },
     };
     use std::os::unix::fs::MetadataExt;
 
@@ -894,9 +932,9 @@ async fn restore_rollback_keeps_unknown_objects_and_recovers_only_the_owned_pair
         .execute(database.pool())
         .await
         .unwrap();
-    roll_back_skill_restore(&repo, root, &operation)
-        .await
-        .unwrap();
+    let recovered = recover_interrupted_restores(&repo, root).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].outcome, RecoveryOutcome::Completed);
     roll_back_skill_restore(&repo, root, &operation)
         .await
         .unwrap();
@@ -961,4 +999,167 @@ async fn restore_execution_rejects_late_candidate_edit_before_exchange() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn restore_startup_resumes_owned_exchange_but_never_makes_first_move() {
+    use crate::skill_hub::{
+        import_recovery::RecoveryOutcome,
+        snapshots::restore_apply::execution::{
+            execute_skill_restore, recover_interrupted_restores,
+        },
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    for moved in [false, true] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let (database, skill, before, target, operation) = prepared_restore(root).await;
+        let live = root.join("library/review");
+        let candidate = root
+            .join("skill_hub/restores")
+            .join(&operation)
+            .join("candidate");
+        let before_id = fs::metadata(&live).unwrap().ino();
+        let target_id = fs::metadata(&candidate).unwrap().ino();
+        let repo = SkillHubRepository::new(database.pool().clone());
+        if moved {
+            sqlx::query("CREATE TRIGGER stop_restore_event BEFORE INSERT ON sh_skill_restore_events BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+                .execute(database.pool()).await.unwrap();
+            assert!(
+                execute_skill_restore(&repo, root, &operation)
+                    .await
+                    .is_err()
+            );
+            sqlx::query("DROP TRIGGER stop_restore_event")
+                .execute(database.pool())
+                .await
+                .unwrap();
+        }
+        let malformed_id = uuid::Uuid::new_v4().to_string();
+        if moved {
+            sqlx::query(
+                "INSERT INTO sh_skills (id, library_id, folder, status, first_seen_at, last_seen_at, updated_at)
+                 SELECT 'malformed-skill', library_id, 'malformed', 'valid', 0, 0, 0 FROM sh_skills WHERE id = ?",
+            ).bind(&skill).execute(database.pool()).await.unwrap();
+            sqlx::query(
+                "INSERT INTO sh_skill_restore_operations
+                    (id, skill_id, before_revision_id, target_revision_id, plan_hash, intent_json, state, created_at)
+                 VALUES (?, 'malformed-skill', ?, ?, ?, '{}', 'prepared', 0)",
+            ).bind(&malformed_id).bind(&before).bind(&target).bind("0".repeat(64))
+                .execute(database.pool()).await.unwrap();
+        }
+        drop(repo);
+        database.close().await;
+        let database = Database::connect_path(root.join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let repo = SkillHubRepository::new(database.pool().clone());
+        let results = recover_interrupted_restores(&repo, root).await.unwrap();
+        assert_eq!(results.len(), 1 + usize::from(moved));
+        if moved {
+            assert_eq!(
+                results[0].operation_id.as_deref(),
+                Some(malformed_id.as_str())
+            );
+            assert_eq!(results[0].outcome, RecoveryOutcome::NeedsReview);
+        }
+        let recovered = results.last().unwrap();
+        assert_eq!(recovered.operation_id.as_deref(), Some(operation.as_str()));
+        let (outcome, revision, inode) = if moved {
+            (RecoveryOutcome::Completed, target, target_id)
+        } else {
+            (RecoveryOutcome::AwaitingConfirmation, before, before_id)
+        };
+        assert_eq!(recovered.outcome, outcome);
+        assert_eq!(
+            repo.get_skill(&skill).await.unwrap().current_revision_id,
+            Some(revision)
+        );
+        assert_eq!(fs::metadata(&live).unwrap().ino(), inode);
+        let again = recover_interrupted_restores(&repo, root).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            again[0].outcome,
+            if moved {
+                RecoveryOutcome::NeedsReview
+            } else {
+                RecoveryOutcome::AwaitingConfirmation
+            }
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_skill_restore_events")
+                .fetch_one(database.pool())
+                .await
+                .unwrap(),
+            i64::from(moved)
+        );
+    }
+}
+
+#[tokio::test]
+async fn scan_preserves_pending_restore_and_uses_its_indexed_name_for_conflicts() {
+    use crate::skill_hub::snapshots::restore_apply::execution::execute_skill_restore;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (database, skill, before, _, operation) = prepared_restore(root).await;
+    let repo = SkillHubRepository::new(database.pool().clone());
+    let service = SkillHubService::new(database.pool().clone());
+    sqlx::query("CREATE TRIGGER stop_restore_event BEFORE INSERT ON sh_skill_restore_events BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        .execute(database.pool()).await.unwrap();
+    assert!(
+        execute_skill_restore(&repo, root, &operation)
+            .await
+            .is_err()
+    );
+    let other = root.join("library/other");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        other.join("SKILL.md"),
+        b"---\nname: Review\ndescription: Unrelated skill\n---\nnew",
+    )
+    .unwrap();
+    let report = service.scan_library().await.unwrap();
+    assert_eq!(
+        (
+            report.updating_count,
+            report.valid_count,
+            report.conflict_count
+        ),
+        (1, 1, 0)
+    );
+    let held = repo.get_skill(&skill).await.unwrap();
+    assert_eq!(held.current_revision_id.as_deref(), Some(before.as_str()));
+    assert_eq!(held.name.as_deref(), Some("Updated Review"));
+    let listed = service.list_skills().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|item| item.folder == "other" && item.status.as_str() == "valid")
+    );
+    fs::rename(
+        root.join("library/review"),
+        root.join("library/held-target"),
+    )
+    .unwrap();
+    let report = service.scan_library().await.unwrap();
+    assert_eq!(
+        (
+            report.updating_count,
+            report.missing_count,
+            report.valid_count
+        ),
+        (1, 0, 1)
+    );
+    assert!(
+        !service
+            .list_skills()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.folder == "held-target")
+    );
+    let held = repo.get_skill(&skill).await.unwrap();
+    assert_eq!(held.current_revision_id, Some(before));
+    assert_eq!(held.status.as_str(), "valid");
 }
