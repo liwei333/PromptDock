@@ -262,37 +262,7 @@ pub(crate) async fn publish_import_with_options(
     {
         return Err(invalid());
     }
-    let binding = validate_binding(&operation).map_err(|_| invalid())?;
-    let chain = read_switching_evidence(control, &operation, &binding)
-        .await
-        .map_err(|_| invalid())?;
-    if operation.state == ImportOperationState::Switching && operation.recovery_metadata != chain.2
-    {
-        return Err(invalid());
-    }
-    let library = current_library(service, &operation).await?;
-    let control_path = control.to_path_buf();
-    let control_canonical = tokio::task::spawn_blocking(move || {
-        let root = open_control_root(&control_path).map_err(map_io)?;
-        let canonical = control_path.canonicalize().map_err(|_| io())?;
-        let canonical_root = open_control_root(&canonical).map_err(map_io)?;
-        if directory_identity(&root)? != directory_identity(&canonical_root)? {
-            return Err(invalid());
-        }
-        Ok(canonical)
-    })
-    .await
-    .map_err(|_| io())??;
-    let context = Context {
-        control: control.to_path_buf(),
-        control_canonical,
-        library: PathBuf::from(library),
-        operation: operation.clone(),
-        binding: std::sync::Arc::new(binding),
-        candidate: chain.0.clone(),
-        switching_bytes: chain.1.clone(),
-        historical: chain.2.clone(),
-    };
+    let context = Context::load(service, control, operation.clone()).await?;
     // Only the pre-rename location requires a New baseline. A concurrent publisher can have
     // completed the rename while preview was running; re-inspect the ownership evidence.
     let initial = context.clone();
@@ -321,7 +291,13 @@ pub(crate) async fn publish_import_with_options(
     let after = read_switching_evidence(control, &operation, &context.binding)
         .await
         .map_err(|_| invalid())?;
-    if after != chain {
+    if after
+        != (
+            context.candidate.clone(),
+            context.switching_bytes.clone(),
+            context.historical.clone(),
+        )
+    {
         return Err(invalid());
     }
     current_library(service, &operation).await?;
@@ -330,7 +306,7 @@ pub(crate) async fn publish_import_with_options(
     tokio::task::spawn_blocking(move || final_context.verify_final(&final_evidence))
         .await
         .map_err(|_| io())??;
-    let metadata = recovery(&chain.2, &evidence);
+    let metadata = recovery(&context.historical, &evidence);
     if operation.state == ImportOperationState::FsVerified {
         if operation.recovery_metadata != metadata {
             return Err(invalid());
@@ -373,6 +349,52 @@ pub(crate) async fn publish_import_with_options(
     }
 }
 
+pub(crate) async fn commit_published_import(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control: &Path,
+    id: &str,
+) -> Result<ImportOperation, AppError> {
+    commit_published_import_after_read(service, repository, control, id, || {}).await
+}
+
+pub(crate) async fn commit_published_import_after_read(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control: &Path,
+    id: &str,
+    after_read: impl FnOnce(),
+) -> Result<ImportOperation, AppError> {
+    if Uuid::parse_str(id).map_err(|_| invalid())?.to_string() != id {
+        return Err(invalid());
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(unsupported());
+    }
+    let operation = repository
+        .get_import_operation(id)
+        .await?
+        .ok_or_else(conflict)?;
+    if !matches!(
+        operation.state,
+        ImportOperationState::FsVerified | ImportOperationState::DbCommitted
+    ) {
+        return Err(conflict());
+    }
+    let context = Context::load(service, control, operation.clone()).await?;
+    let folder = context.binding.source.folder.clone();
+    let verifier = context.clone();
+    let (snapshot, guard) = tokio::task::spawn_blocking(move || verifier.read_published_snapshot())
+        .await
+        .map_err(|_| io())??;
+    after_read();
+    repository
+        .commit_verified_import(&operation, &folder, &snapshot, move || {
+            guard.recheck(&context)
+        })
+        .await
+}
+
 async fn current_library(
     service: &SkillHubService,
     operation: &ImportOperation,
@@ -404,6 +426,44 @@ struct Evidence {
     checkpoint: FsVerified,
     checkpoint_bytes: Vec<u8>,
 }
+
+struct PublishedGuard {
+    target_identity: String,
+    #[cfg(target_os = "macos")]
+    stamps: PublishStamps,
+    #[cfg(target_os = "macos")]
+    checkpoint: FileStamp,
+}
+
+impl PublishedGuard {
+    fn recheck(&self, context: &Context) -> Result<(), AppError> {
+        let handles = context.handles()?;
+        let folder = &context.binding.source.folder;
+        let target = open_or_create_dir(&handles.library, folder, false).map_err(map_io)?;
+        if directory_identity(&target)? != self.target_identity {
+            return Err(target_conflict());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.stamps.recheck(&target, &handles.journal)?;
+            let checkpoint = handles
+                .journal
+                .symlink_metadata(VERIFIED)
+                .map_err(|_| invalid())?;
+            if FileStamp::from(checkpoint) != self.checkpoint {
+                return Err(invalid());
+            }
+        }
+        context.check_handles(&handles)?;
+        if entry_identity(&handles.parent, folder)?.is_some()
+            || entry_identity(&handles.library, folder)?.as_deref()
+                != Some(self.target_identity.as_str())
+        {
+            return Err(target_conflict());
+        }
+        Ok(())
+    }
+}
 struct Handles {
     control: Dir,
     journal: Dir,
@@ -412,6 +472,94 @@ struct Handles {
 }
 
 impl Context {
+    async fn load(
+        service: &SkillHubService,
+        control: &Path,
+        operation: ImportOperation,
+    ) -> Result<Self, AppError> {
+        let binding = validate_binding(&operation).map_err(|_| invalid())?;
+        let chain = read_switching_evidence(control, &operation, &binding)
+            .await
+            .map_err(|_| invalid())?;
+        if operation.state == ImportOperationState::Switching
+            && operation.recovery_metadata != chain.2
+        {
+            return Err(invalid());
+        }
+        let library = current_library(service, &operation).await?;
+        let control_path = control.to_path_buf();
+        let control_canonical = tokio::task::spawn_blocking(move || {
+            let root = open_control_root(&control_path).map_err(map_io)?;
+            let canonical = control_path.canonicalize().map_err(|_| io())?;
+            let canonical_root = open_control_root(&canonical).map_err(map_io)?;
+            if directory_identity(&root)? != directory_identity(&canonical_root)? {
+                return Err(invalid());
+            }
+            Ok(canonical)
+        })
+        .await
+        .map_err(|_| io())??;
+        Ok(Self {
+            control: control.to_path_buf(),
+            control_canonical,
+            library: PathBuf::from(library),
+            operation,
+            binding: std::sync::Arc::new(binding),
+            candidate: chain.0.clone(),
+            switching_bytes: chain.1.clone(),
+            historical: chain.2.clone(),
+        })
+    }
+
+    fn read_published_snapshot(
+        &self,
+    ) -> Result<(super::domain::StableSnapshot, PublishedGuard), AppError> {
+        let handles = self.handles()?;
+        let (intent, intent_bytes) = self.intent(&handles)?.ok_or_else(invalid)?;
+        let checkpoint = self.checkpoint(&intent, &intent_bytes);
+        let checkpoint_bytes = encode(&checkpoint)?;
+        let evidence = Evidence {
+            intent,
+            intent_bytes,
+            checkpoint,
+            checkpoint_bytes,
+        };
+        let mut persisted = self.operation.recovery_metadata.clone();
+        if self.operation.state == ImportOperationState::DbCommitted {
+            if persisted.get("lastCompletedState").and_then(Value::as_str) != Some("db_committed") {
+                return Err(invalid());
+            }
+            persisted["lastCompletedState"] = "fs_verified".into();
+        }
+        if persisted != recovery(&self.historical, &evidence) {
+            return Err(invalid());
+        }
+        let target = open_or_create_dir(&handles.library, &self.binding.source.folder, false)
+            .map_err(map_io)?;
+        if directory_identity(&target)? != evidence.intent.candidate_identity {
+            return Err(target_conflict());
+        }
+        let guard = PublishedGuard {
+            target_identity: evidence.intent.candidate_identity.clone(),
+            #[cfg(target_os = "macos")]
+            stamps: PublishStamps::capture(&target, &handles.journal, &self.binding)?,
+            #[cfg(target_os = "macos")]
+            checkpoint: handles
+                .journal
+                .symlink_metadata(VERIFIED)
+                .map_err(|_| invalid())?
+                .into(),
+        };
+        self.verify_final(&evidence)?;
+        let snapshot = super::services::read_published_skill(&target, &self.binding.source.folder)?;
+        if snapshot.manifest_hash != self.binding.source.manifest_hash
+            || snapshot.excluded_count != 0
+        {
+            return Err(invalid());
+        }
+        Ok((snapshot, guard))
+    }
+
     fn handles(&self) -> Result<Handles, AppError> {
         if self.control.canonicalize().map_err(|_| invalid())? != self.control_canonical {
             return Err(invalid());
@@ -797,21 +945,7 @@ impl Context {
             return Err(target_conflict());
         }
         require_bytes(&h.journal, INTENT, &intent_bytes)?;
-        let checkpoint = FsVerified {
-            schema_version: 1,
-            checkpoint_version: 1,
-            operation_id: self.operation.id.clone(),
-            previous: Reference {
-                path: relative(&self.operation.id, INTENT),
-                sha256: hash(&intent_bytes),
-            },
-            switching: intent.previous.clone(),
-            library: intent.library.clone(),
-            folder: intent.folder.clone(),
-            target_identity: intent.candidate_identity.clone(),
-            manifest: self.candidate.clone(),
-            last_completed_state: CompletedState::FsVerified,
-        };
+        let checkpoint = self.checkpoint(&intent, &intent_bytes);
         let checkpoint_bytes = encode(&checkpoint)?;
         #[cfg(test)]
         if options.fault == Some(PublishFault::BeforeCheckpoint) {
@@ -839,6 +973,24 @@ impl Context {
         }
         Ok(evidence)
     }
+    fn checkpoint(&self, intent: &PublishIntent, intent_bytes: &[u8]) -> FsVerified {
+        FsVerified {
+            schema_version: 1,
+            checkpoint_version: 1,
+            operation_id: self.operation.id.clone(),
+            previous: Reference {
+                path: relative(&self.operation.id, INTENT),
+                sha256: hash(intent_bytes),
+            },
+            switching: intent.previous.clone(),
+            library: intent.library.clone(),
+            folder: intent.folder.clone(),
+            target_identity: intent.candidate_identity.clone(),
+            manifest: self.candidate.clone(),
+            last_completed_state: CompletedState::FsVerified,
+        }
+    }
+
     fn verify_final(&self, e: &Evidence) -> Result<(), AppError> {
         let h = self.handles()?;
         self.historical(&h)?;

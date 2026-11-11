@@ -12,6 +12,7 @@ use super::domain::{
     ImportOperationCreateOutcome, ImportOperationEvent, ImportOperationKind, ImportOperationState,
     ImportOperationTransition, LibraryStatus, NewImportOperation, SkillDetail, SkillFile,
     SkillLibrary, SkillListQuery, SkillRevision, SkillScanReport, SkillStatus, SkillSummary,
+    StableSnapshot,
 };
 
 #[derive(Clone)]
@@ -153,94 +154,172 @@ impl SkillHubRepository {
         operation_id: &str,
         request: ImportOperationTransition,
     ) -> Result<ImportOperation, AppError> {
-        request.validate()?;
-        let recovery_metadata_json = serde_json::to_string(&request.recovery_metadata)?;
         let mut transaction = self.pool.begin().await?;
-        let current_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
-            .bind(operation_id)
+        let updated =
+            transition_import_operation_in(&mut transaction, operation_id, request).await?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    pub(crate) async fn commit_verified_import(
+        &self,
+        expected: &ImportOperation,
+        folder: &str,
+        snapshot: &StableSnapshot,
+        verify_unchanged: impl FnOnce() -> Result<(), AppError> + Send + 'static,
+    ) -> Result<ImportOperation, AppError> {
+        if !matches!(
+            expected.state,
+            ImportOperationState::FsVerified | ImportOperationState::DbCommitted
+        ) || snapshot.manifest_hash != expected.binding.source_manifest_hash
+        {
+            return Err(import_index_conflict());
+        }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+            .bind(&expected.id)
             .fetch_optional(&mut *transaction)
             .await?
-            .ok_or(AppError::NotFound("导入操作"))?;
-        let current = map_import_operation(&current_row)?;
-        if current.state != request.expected_state
-            || !current
-                .state
-                .permits(request.next_state, current.recovery_from_state)
+            .ok_or_else(import_index_conflict)?;
+        let current = map_import_operation(&row)?;
+        let library_id = &expected.binding.library_id;
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sh_libraries WHERE id = ? AND identity = ? AND active = 1",
+        )
+        .bind(library_id)
+        .bind(&expected.binding.library_identity)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if active.is_none()
+            || current.binding != expected.binding
+            || current.recovery_from_state.is_some()
         {
-            return Err(AppError::skill_hub(
-                "IMPORT_STATE_CONFLICT",
-                "导入操作状态已变化或目标跳转不合法",
-            ));
+            return Err(import_index_conflict());
         }
-
-        let now = Utc::now()
-            .timestamp_millis()
-            .max(current.updated_at.saturating_add(1));
-        let recovery_from_state = if request.next_state == ImportOperationState::RecoveryRequired {
-            Some(current.state.as_str())
-        } else {
-            None
-        };
-        let (error_code, error_summary) = request
-            .failure
-            .as_ref()
-            .map(|failure| {
-                (
-                    Some(failure.code.as_str()),
-                    Some(failure.safe_summary.as_str()),
-                )
-            })
-            .unwrap_or((None, None));
-        let finished_at = request.next_state.is_terminal().then_some(now);
-        let update = sqlx::query(
-            "UPDATE sh_import_operations SET state = ?, recovery_from_state = ?, recovery_metadata_json = ?, error_code = ?, error_summary = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state = ?",
-        )
-        .bind(request.next_state.as_str())
-        .bind(recovery_from_state)
-        .bind(recovery_metadata_json)
-        .bind(error_code)
-        .bind(error_summary)
-        .bind(now)
-        .bind(finished_at)
-        .bind(operation_id)
-        .bind(current.state.as_str())
-        .execute(&mut *transaction)
-        .await?;
-        if update.rows_affected() != 1 {
-            return Err(AppError::skill_hub(
-                "IMPORT_STATE_CONFLICT",
-                "导入操作状态已被并发更新",
-            ));
-        }
-
-        let sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM sh_import_operation_events WHERE operation_id = ?",
-        )
-        .bind(operation_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        let safe_detail = request
-            .failure
-            .as_ref()
-            .map(|failure| json!({"errorCode": failure.code}))
-            .unwrap_or_else(|| json!({}));
-        insert_import_operation_event(
-            &mut transaction,
-            operation_id,
-            sequence,
-            Some(current.state),
-            request.next_state,
-            import_transition_event_code(current.state, request.next_state),
-            &safe_detail,
-            now,
-        )
-        .await?;
-
-        let updated_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
-            .bind(operation_id)
+        let mut recovery = expected.recovery_metadata.clone();
+        recovery["lastCompletedState"] = "db_committed".into();
+        let skill_id = indexed_skill_id(library_id, folder);
+        let frontmatter = snapshot.frontmatter.metadata.to_string();
+        if current.state == ImportOperationState::DbCommitted {
+            if current.recovery_metadata != recovery {
+                return Err(import_index_conflict());
+            }
+            let revision: Option<String> = sqlx::query_scalar(
+                "SELECT r.id FROM sh_skills s JOIN sh_skill_revisions r ON r.id = s.current_revision_id AND r.skill_id = s.id
+                 WHERE s.id = ? AND s.library_id = ? AND s.folder = ? AND s.name = ? AND s.description = ?
+                 AND s.metadata_json = ? AND s.status = 'valid' AND r.manifest_hash = ?
+                 AND r.manifest_json = ? AND r.frontmatter_json = ?",
+            )
+            .bind(&skill_id).bind(library_id).bind(folder)
+            .bind(&snapshot.frontmatter.name).bind(&snapshot.frontmatter.description).bind(&frontmatter)
+            .bind(&snapshot.manifest_hash).bind(&snapshot.manifest_json).bind(&frontmatter)
+            .fetch_optional(&mut *transaction).await?;
+            let revision = revision.ok_or_else(import_index_conflict)?;
+            let files = sqlx::query(
+                "SELECT relative_path, sha256, size_bytes, executable, kind, previewable
+                 FROM sh_skill_files WHERE revision_id = ? ORDER BY relative_path",
+            )
+            .bind(&revision)
+            .fetch_all(&mut *transaction)
+            .await?;
+            if files.len() != snapshot.files.len()
+                || files.iter().zip(&snapshot.files).any(|(row, file)| {
+                    row.get::<String, _>("relative_path") != file.relative_path
+                        || row.get::<String, _>("sha256") != file.sha256
+                        || row.get::<i64, _>("size_bytes") != file.size_bytes
+                        || row.get::<bool, _>("executable") != file.executable
+                        || row.get::<String, _>("kind") != file.kind
+                        || row.get::<bool, _>("previewable") != file.previewable
+                })
+            {
+                return Err(import_index_conflict());
+            }
+            let event: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sh_import_operation_events WHERE operation_id = ? AND
+                 from_state = 'fs_verified' AND to_state = 'db_committed' AND
+                 code = 'IMPORT_DB_COMMITTED' AND occurred_at = ?",
+            )
+            .bind(&expected.id)
+            .bind(current.updated_at)
             .fetch_one(&mut *transaction)
             .await?;
-        let updated = map_import_operation(&updated_row)?;
+            if event != 1 {
+                return Err(import_index_conflict());
+            }
+            tokio::task::spawn_blocking(verify_unchanged)
+                .await
+                .map_err(|_| import_index_conflict())??;
+            transaction.commit().await?;
+            return Ok(current);
+        }
+        if current != *expected || current.state != ImportOperationState::FsVerified {
+            return Err(import_index_conflict());
+        }
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sh_skills WHERE library_id = ? AND status != 'missing' AND name IS NOT NULL",
+        )
+        .bind(library_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let name = snapshot.frontmatter.name.to_lowercase();
+        if names.iter().any(|existing| existing.to_lowercase() == name) {
+            return Err(import_index_conflict());
+        }
+        let now = Utc::now().timestamp_millis();
+        let insert = sqlx::query(
+            "INSERT INTO sh_skills (id, library_id, folder, name, description, metadata_json, status, first_seen_at, last_seen_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'valid', ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(&skill_id).bind(library_id).bind(folder)
+        .bind(&snapshot.frontmatter.name).bind(&snapshot.frontmatter.description).bind(&frontmatter)
+        .bind(now).bind(now).bind(now).execute(&mut *transaction).await?;
+        if insert.rows_affected() != 1 {
+            return Err(import_index_conflict());
+        }
+        let revision_id = Uuid::new_v4().to_string();
+        let revision = sqlx::query(
+            "INSERT INTO sh_skill_revisions (id, skill_id, manifest_hash, manifest_json, frontmatter_json, origin, created_at)
+             VALUES (?, ?, ?, ?, ?, 'scan', ?)",
+        )
+        .bind(&revision_id).bind(&skill_id).bind(&snapshot.manifest_hash)
+        .bind(&snapshot.manifest_json).bind(&frontmatter).bind(now)
+        .execute(&mut *transaction).await?;
+        if revision.rows_affected() != 1 {
+            return Err(import_index_conflict());
+        }
+        for file in &snapshot.files {
+            let inserted = sqlx::query("INSERT INTO sh_skill_files (revision_id, relative_path, sha256, size_bytes, executable, kind, previewable) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                .bind(&revision_id).bind(&file.relative_path).bind(&file.sha256).bind(file.size_bytes)
+                .bind(file.executable).bind(&file.kind).bind(file.previewable)
+                .execute(&mut *transaction).await?;
+            if inserted.rows_affected() != 1 {
+                return Err(import_index_conflict());
+            }
+        }
+        let indexed = sqlx::query("UPDATE sh_skills SET current_revision_id = ? WHERE id = ?")
+            .bind(&revision_id)
+            .bind(&skill_id)
+            .execute(&mut *transaction)
+            .await?;
+        if indexed.rows_affected() != 1 {
+            return Err(import_index_conflict());
+        }
+        let updated = transition_import_operation_in(
+            &mut transaction,
+            &expected.id,
+            ImportOperationTransition {
+                expected_state: ImportOperationState::FsVerified,
+                next_state: ImportOperationState::DbCommitted,
+                recovery_metadata: recovery,
+                failure: None,
+            },
+        )
+        .await?;
+        // Full content hashing ran before the transaction. Only recheck the
+        // captured metadata now, after acquiring the SQLite writer lock.
+        tokio::task::spawn_blocking(verify_unchanged)
+            .await
+            .map_err(|_| import_index_conflict())??;
         transaction.commit().await?;
         Ok(updated)
     }
@@ -553,19 +632,10 @@ impl SkillHubRepository {
                 SkillStatus::Updating => updating_count += 1,
                 SkillStatus::Missing => missing_count += 1,
             }
-            let (skill_id, current_revision_id, current_hash) =
-                existing.get(&candidate.folder).cloned().unwrap_or_else(|| {
-                    (
-                        Uuid::new_v5(
-                            &Uuid::NAMESPACE_URL,
-                            format!("promptdock-skill:{library_id}:{}", candidate.folder)
-                                .as_bytes(),
-                        )
-                        .to_string(),
-                        None,
-                        None,
-                    )
-                });
+            let (skill_id, current_revision_id, current_hash) = existing
+                .get(&candidate.folder)
+                .cloned()
+                .unwrap_or_else(|| (indexed_skill_id(library_id, &candidate.folder), None, None));
             let parsed = candidate
                 .parsed
                 .as_ref()
@@ -853,6 +923,113 @@ fn escape_like(value: &str) -> String {
 const IMPORT_OPERATION_SELECT_BY_ID: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE id = ? LIMIT 1";
 const IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE idempotency_key = ? LIMIT 1";
 
+fn indexed_skill_id(library_id: &str, folder: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("promptdock-skill:{library_id}:{folder}").as_bytes(),
+    )
+    .to_string()
+}
+
+fn import_index_conflict() -> AppError {
+    AppError::skill_hub("IMPORT_INDEX_CONFLICT", "导入操作或 Skill 索引已发生变化")
+}
+
+async fn transition_import_operation_in(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    operation_id: &str,
+    request: ImportOperationTransition,
+) -> Result<ImportOperation, AppError> {
+    request.validate()?;
+    let recovery_metadata_json = serde_json::to_string(&request.recovery_metadata)?;
+    let current_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+        .bind(operation_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(AppError::NotFound("导入操作"))?;
+    let current = map_import_operation(&current_row)?;
+    if current.state != request.expected_state
+        || !current
+            .state
+            .permits(request.next_state, current.recovery_from_state)
+    {
+        return Err(AppError::skill_hub(
+            "IMPORT_STATE_CONFLICT",
+            "导入操作状态已变化或目标跳转不合法",
+        ));
+    }
+
+    let now = Utc::now()
+        .timestamp_millis()
+        .max(current.updated_at.saturating_add(1));
+    let recovery_from_state = if request.next_state == ImportOperationState::RecoveryRequired {
+        Some(current.state.as_str())
+    } else {
+        None
+    };
+    let (error_code, error_summary) = request
+        .failure
+        .as_ref()
+        .map(|failure| {
+            (
+                Some(failure.code.as_str()),
+                Some(failure.safe_summary.as_str()),
+            )
+        })
+        .unwrap_or((None, None));
+    let finished_at = request.next_state.is_terminal().then_some(now);
+    let update = sqlx::query(
+            "UPDATE sh_import_operations SET state = ?, recovery_from_state = ?, recovery_metadata_json = ?, error_code = ?, error_summary = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state = ?",
+        )
+        .bind(request.next_state.as_str())
+        .bind(recovery_from_state)
+        .bind(recovery_metadata_json)
+        .bind(error_code)
+        .bind(error_summary)
+        .bind(now)
+        .bind(finished_at)
+        .bind(operation_id)
+        .bind(current.state.as_str())
+        .execute(&mut **transaction)
+        .await?;
+    if update.rows_affected() != 1 {
+        return Err(AppError::skill_hub(
+            "IMPORT_STATE_CONFLICT",
+            "导入操作状态已被并发更新",
+        ));
+    }
+
+    let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM sh_import_operation_events WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    let safe_detail = request
+        .failure
+        .as_ref()
+        .map(|failure| json!({"errorCode": failure.code}))
+        .unwrap_or_else(|| json!({}));
+    insert_import_operation_event(
+        transaction,
+        operation_id,
+        sequence,
+        Some(current.state),
+        request.next_state,
+        import_transition_event_code(current.state, request.next_state),
+        &safe_detail,
+        now,
+    )
+    .await?;
+
+    let updated_row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+        .bind(operation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    let updated = map_import_operation(&updated_row)?;
+    Ok(updated)
+}
+
 fn map_import_operation(row: &sqlx::sqlite::SqliteRow) -> Result<ImportOperation, AppError> {
     let source_manifest_json: String = row.get("source_manifest_json");
     let baseline_manifest_json: String = row.get("baseline_manifest_json");
@@ -957,7 +1134,7 @@ async fn insert_import_operation_event(
     safe_detail: &Value,
     occurred_at: i64,
 ) -> Result<(), AppError> {
-    sqlx::query("INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    let inserted = sqlx::query("INSERT INTO sh_import_operation_events (id, operation_id, sequence, from_state, to_state, code, safe_detail_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(Uuid::new_v4().to_string())
         .bind(operation_id)
         .bind(sequence)
@@ -968,6 +1145,12 @@ async fn insert_import_operation_event(
         .bind(occurred_at)
         .execute(&mut **transaction)
         .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(AppError::skill_hub(
+            "IMPORT_STATE_CONFLICT",
+            "导入事件未写入",
+        ));
+    }
     Ok(())
 }
 

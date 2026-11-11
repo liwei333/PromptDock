@@ -985,6 +985,10 @@ fn stable_snapshot(
     ))
 }
 
+pub(crate) fn read_published_skill(root: &Dir, folder: &str) -> Result<StableSnapshot, AppError> {
+    snapshot_once(root, Path::new(folder), ScanConfig::default(), None)
+}
+
 fn snapshot_once(
     skill_root: &Dir,
     library_relative_skill: &Path,

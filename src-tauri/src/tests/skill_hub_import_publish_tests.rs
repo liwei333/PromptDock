@@ -18,7 +18,8 @@ use crate::{
         import_plans::ImportPlanStore,
         import_prepare::prepare_import_operation,
         import_publish::{
-            PublishFault, PublishOptions, publish_import, publish_import_with_options,
+            PublishFault, PublishOptions, commit_published_import,
+            commit_published_import_after_read, publish_import, publish_import_with_options,
         },
         import_stage::checkpoint_import_staged,
         import_switch::checkpoint_import_switching,
@@ -1306,4 +1307,252 @@ async fn assert_changed_publish_input_stays_staged(file: impl FnOnce(&BackedUpFi
     assert_eq!(op, f.operation);
     assert_eq!(events, original_events);
     assert_state(&f, ImportOperationState::Switching, 4).await;
+}
+
+#[tokio::test]
+async fn verified_import_index_and_state_roll_back_if_commit_event_fails() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, ImportOperationState::FsVerified);
+    let pool = f.database.pool();
+    sqlx::query("CREATE TRIGGER reject_db_committed BEFORE INSERT ON sh_import_operation_events WHEN NEW.to_state = 'db_committed' BEGIN SELECT RAISE(FAIL, 'test failure'); END")
+        .execute(pool).await.unwrap();
+    let commit =
+        || commit_published_import(&f.service, &f.repository, &f.control_root, &verified.id);
+    assert!(commit().await.is_err());
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
+    sqlx::query("DROP TRIGGER reject_db_committed")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER ignore_db_committed BEFORE INSERT ON sh_import_operation_events WHEN NEW.to_state = 'db_committed' BEGIN SELECT RAISE(IGNORE); END")
+        .execute(pool).await.unwrap();
+    assert!(commit().await.is_err());
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
+    sqlx::query("DROP TRIGGER ignore_db_committed")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(commit(), commit());
+    let committed = first.unwrap();
+    assert_eq!(committed, second.unwrap());
+    assert_eq!(committed.state, ImportOperationState::DbCommitted);
+    let events = f
+        .repository
+        .list_import_operation_events(&verified.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[5].sequence, 5);
+    assert_eq!(events[5].code, "IMPORT_DB_COMMITTED");
+    let facts: (String, String, String, i64) = sqlx::query_as(
+        "SELECT s.folder, s.name, r.manifest_hash, COUNT(f.relative_path)
+         FROM sh_skills s JOIN sh_skill_revisions r ON r.id = s.current_revision_id
+         JOIN sh_skill_files f ON f.revision_id = r.id GROUP BY s.id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        facts,
+        (
+            "new-skill".into(),
+            "Staged Checkpoint".into(),
+            verified.binding.source_manifest_hash.clone(),
+            3
+        )
+    );
+    assert_eq!(commit().await.unwrap(), committed);
+    pool.close().await;
+    let database = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let repository = SkillHubRepository::new(database.pool().clone());
+    let service = SkillHubService::new(database.pool().clone());
+    assert_eq!(
+        commit_published_import(&service, &repository, &f.control_root, &verified.id)
+            .await
+            .unwrap(),
+        committed
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(database.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn verified_import_index_rejects_changed_target_or_checkpoint() {
+    for artifact_name in ["target", "fs-verified.json"] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+            .await
+            .unwrap();
+        let path = if artifact_name == "target" {
+            f.library.join("new-skill/references/info.txt")
+        } else {
+            artifact(&f, artifact_name)
+        };
+        fs::write(&path, "changed after publication").unwrap();
+        assert!(
+            commit_published_import(&f.service, &f.repository, &f.control_root, &verified.id)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "changed after publication"
+        );
+        assert_state(&f, ImportOperationState::FsVerified, 5).await;
+    }
+}
+
+#[tokio::test]
+async fn verified_import_index_preserves_an_existing_index_conflict() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    f.service.scan_library().await.unwrap();
+    let db = f.database.pool();
+    let rows = || {
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT id, current_revision_id, updated_at FROM sh_skills WHERE folder = 'new-skill'",
+        )
+        .fetch_all(db)
+    };
+    let before = rows().await.unwrap();
+    assert_eq!(before.len(), 1);
+    let result =
+        commit_published_import(&f.service, &f.repository, &f.control_root, &verified.id).await;
+    assert_eq!(
+        result.as_ref().map(|op| op.state).map_err(|e| e.code()),
+        Err("IMPORT_INDEX_CONFLICT")
+    );
+    assert_eq!(rows().await.unwrap(), before);
+    assert_eq!(
+        f.repository
+            .get_import_operation(&verified.id)
+            .await
+            .unwrap(),
+        Some(verified.clone())
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(&verified.id)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn verified_import_index_rechecks_target_after_read_before_commit() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    let target = f.library.join("new-skill/references/info.txt");
+    let original = fs::read(&target).unwrap();
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    let result = commit_published_import_after_read(
+        &f.service,
+        &f.repository,
+        &f.control_root,
+        &verified.id,
+        || fs::write(&target, &changed).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result.as_ref().map(|op| op.state).map_err(|e| e.code()),
+        Err("IMPORT_PUBLISH_INVALID")
+    );
+    assert_eq!(fs::read(&target).unwrap(), changed);
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
+}
+
+#[tokio::test]
+async fn verified_import_index_rejects_same_name_in_another_indexed_folder() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    let db = f.database.pool();
+    sqlx::query(
+        "INSERT INTO sh_skills
+        (id, library_id, folder, name, status, first_seen_at, last_seen_at, updated_at)
+        VALUES ('other-indexed-id', ?, 'other-folder', 'STAGED CHECKPOINT', 'valid', 1, 1, 1)",
+    )
+    .bind(&verified.binding.library_id)
+    .execute(db)
+    .await
+    .unwrap();
+    let result =
+        commit_published_import(&f.service, &f.repository, &f.control_root, &verified.id).await;
+    assert_eq!(
+        result.as_ref().map(|op| op.state).map_err(|e| e.code()),
+        Err("IMPORT_INDEX_CONFLICT")
+    );
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM sh_skills")
+        .fetch_all(db)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["other-indexed-id"]);
+    assert_eq!(
+        f.repository
+            .get_import_operation(&verified.id)
+            .await
+            .unwrap(),
+        Some(verified.clone())
+    );
+    assert_eq!(
+        f.repository
+            .list_import_operation_events(&verified.id)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn verified_import_index_rejects_staging_entry_recreated_after_read() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let verified = publish_import(&f.service, &f.repository, &f.control_root, &f.operation.id)
+        .await
+        .unwrap();
+    let candidate = candidate_path(&f, &f.operation);
+    let result = commit_published_import_after_read(
+        &f.service,
+        &f.repository,
+        &f.control_root,
+        &verified.id,
+        || fs::create_dir(&candidate).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result.as_ref().map(|op| op.state).map_err(|e| e.code()),
+        Err("IMPORT_TARGET_CONFLICT")
+    );
+    assert!(candidate.is_dir());
+    assert!(f.library.join("new-skill").is_dir());
+    assert_state(&f, ImportOperationState::FsVerified, 5).await;
 }
