@@ -4,6 +4,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(target_os = "macos")]
+use std::{collections::BTreeSet, path::PathBuf};
+
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
@@ -214,4 +217,92 @@ pub(crate) fn sync_dir(directory: &Dir) -> Result<(), PersistenceError> {
         .into_std_file()
         .sync_all()
         .map_err(|_| PersistenceError::Io)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    size: u64,
+    changed: (i64, i64),
+}
+
+#[cfg(target_os = "macos")]
+impl From<cap_std::fs::Metadata> for FileStamp {
+    fn from(value: cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt as UnixMetadataExt;
+        Self {
+            device: UnixMetadataExt::dev(&value),
+            inode: UnixMetadataExt::ino(&value),
+            mode: value.mode(),
+            size: value.len(),
+            changed: (value.ctime(), value.ctime_nsec()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct TreeStamps {
+    paths: BTreeSet<PathBuf>,
+    tree: Vec<FileStamp>,
+}
+
+#[cfg(target_os = "macos")]
+impl TreeStamps {
+    pub(crate) fn capture<'a>(
+        root: &Dir,
+        files: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, PersistenceError> {
+        let mut paths = BTreeSet::new();
+        for file in files {
+            let path = super::security::validate_relative_path(file)
+                .map_err(|_| PersistenceError::Invalid)?;
+            paths.extend(path.ancestors().map(Path::to_path_buf));
+        }
+        let tree = Self::tree(root, &paths)?;
+        Ok(Self { paths, tree })
+    }
+
+    pub(crate) fn recheck(&self, root: &Dir) -> Result<(), PersistenceError> {
+        if Self::tree(root, &self.paths)? != self.tree {
+            return Err(PersistenceError::Invalid);
+        }
+        Ok(())
+    }
+
+    fn tree(
+        candidate: &Dir,
+        paths: &BTreeSet<PathBuf>,
+    ) -> Result<Vec<FileStamp>, PersistenceError> {
+        paths
+            .iter()
+            .map(|path| {
+                let Some(name) = path.file_name() else {
+                    return Ok(candidate
+                        .dir_metadata()
+                        .map_err(|_| PersistenceError::Invalid)?
+                        .into());
+                };
+                let mut directories = Vec::new();
+                let mut parent = candidate;
+                for component in path.parent().ok_or(PersistenceError::Invalid)?.components() {
+                    let name = component
+                        .as_os_str()
+                        .to_str()
+                        .ok_or(PersistenceError::Invalid)?;
+                    let child = open_or_create_dir(parent, name, false)
+                        .map_err(|_| PersistenceError::Invalid)?;
+                    directories.push(child);
+                    parent = directories.last().ok_or(PersistenceError::Invalid)?;
+                }
+                Ok(parent
+                    .symlink_metadata(name)
+                    .map_err(|_| PersistenceError::Invalid)?
+                    .into())
+            })
+            .collect()
+    }
 }

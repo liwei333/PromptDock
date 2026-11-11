@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
-use std::collections::BTreeSet;
+use super::import_persistence::{FileStamp, TreeStamps};
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -53,34 +53,9 @@ struct VerifiedCandidate {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    mode: u32,
-    size: u64,
-    changed: (i64, i64),
-}
-
-#[cfg(target_os = "macos")]
-impl From<cap_std::fs::Metadata> for FileStamp {
-    fn from(value: cap_std::fs::Metadata) -> Self {
-        use cap_std::fs::MetadataExt;
-        Self {
-            device: value.dev(),
-            inode: value.ino(),
-            mode: value.mode(),
-            size: value.len(),
-            changed: (value.ctime(), value.ctime_nsec()),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct PublishStamps {
-    paths: BTreeSet<PathBuf>,
-    tree: Vec<FileStamp>,
+    tree: TreeStamps,
     journal: Vec<FileStamp>,
 }
 
@@ -91,39 +66,17 @@ impl PublishStamps {
         journal: &Dir,
         binding: &ValidatedBinding,
     ) -> Result<Self, AppError> {
-        let mut paths = BTreeSet::new();
-        for file in &binding.source.files {
-            let path = super::security::validate_relative_path(&file.relative_path)
-                .map_err(|_| invalid())?;
-            paths.extend(path.ancestors().map(Path::to_path_buf));
-        }
-        let tree = Self::tree(candidate, &paths)?;
+        let tree = TreeStamps::capture(
+            candidate,
+            binding
+                .source
+                .files
+                .iter()
+                .map(|file| file.relative_path.as_str()),
+        )
+        .map_err(|_| invalid())?;
         let journal = Self::journal(journal)?;
-        Ok(Self {
-            paths,
-            tree,
-            journal,
-        })
-    }
-
-    fn tree(candidate: &Dir, paths: &BTreeSet<PathBuf>) -> Result<Vec<FileStamp>, AppError> {
-        paths
-            .iter()
-            .map(|path| {
-                let Some(name) = path.file_name() else {
-                    return Ok(candidate.dir_metadata().map_err(|_| invalid())?.into());
-                };
-                let mut directories = Vec::new();
-                let mut parent = candidate;
-                for component in path.parent().ok_or_else(invalid)?.components() {
-                    let name = component.as_os_str().to_str().ok_or_else(invalid)?;
-                    let child = open_or_create_dir(parent, name, false).map_err(|_| invalid())?;
-                    directories.push(child);
-                    parent = directories.last().ok_or_else(invalid)?;
-                }
-                Ok(parent.symlink_metadata(name).map_err(|_| invalid())?.into())
-            })
-            .collect()
+        Ok(Self { tree, journal })
     }
 
     fn journal(directory: &Dir) -> Result<Vec<FileStamp>, AppError> {
@@ -139,9 +92,8 @@ impl PublishStamps {
     }
 
     fn recheck(&self, candidate: &Dir, journal: &Dir) -> Result<(), AppError> {
-        if Self::tree(candidate, &self.paths)? != self.tree
-            || Self::journal(journal)? != self.journal
-        {
+        self.tree.recheck(candidate).map_err(|_| invalid())?;
+        if Self::journal(journal)? != self.journal {
             return Err(invalid());
         }
         Ok(())

@@ -1081,13 +1081,27 @@ pub(crate) fn verify_candidate_tree(
     root: &Dir,
     source: &FrozenSourceManifest,
 ) -> Result<(), AppError> {
-    let expected_files = source
-        .files
+    verify_frozen_tree(root, &source.files)
+}
+
+pub(crate) fn copy_frozen_tree(
+    source: &Dir,
+    destination: &Dir,
+    files: &[FrozenSkillFile],
+) -> Result<(), AppError> {
+    for file in files {
+        copy_frozen_file(source, destination, file, StageFault::None)?;
+    }
+    sync_dir(destination).map_err(map_persistence_error)
+}
+
+pub(crate) fn verify_frozen_tree(root: &Dir, files: &[FrozenSkillFile]) -> Result<(), AppError> {
+    let expected_files = files
         .iter()
         .map(|file| (file.relative_path.as_str(), file))
         .collect::<BTreeMap<_, _>>();
     let mut expected_directories = BTreeSet::new();
-    for file in &source.files {
+    for file in files {
         let path = validate_relative_path(&file.relative_path).map_err(|_| staging_invalid())?;
         let mut parent = path.parent();
         while let Some(value) = parent {
