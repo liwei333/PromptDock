@@ -102,6 +102,8 @@ pub(crate) struct PublishOptions {
     #[cfg(test)]
     pub(crate) before_rename: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    pub(crate) before_final_rechecks: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     pub(crate) after_intent: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) immutable_fault: Option<(&'static str, ImmutablePublishFault)>,
@@ -528,19 +530,19 @@ impl Context {
         options: PublishOptions,
     ) -> Result<Evidence, AppError> {
         let preflight = self.clone();
-        let (h, intent, moving, options) =
+        let (h, intent, candidate, options) =
             tokio::task::spawn_blocking(move || preflight.prepare_publish(options))
                 .await
                 .map_err(|_| io())??;
-        // Read the frozen facts at the final publication boundary. An already
-        // published directory is identified by its intent and manifest instead.
-        let baseline = if moving {
+        // Read the central facts only after the full source, history and staged
+        // tree checks. An already published directory is verified by ownership.
+        let baseline = if candidate.is_some() {
             revalidate_current_facts(service, &self.operation, &self.binding).await
         } else {
             Ok(())
         };
         tokio::task::spawn_blocking(move || {
-            self.finish_publish(h, intent, moving, options, baseline)
+            self.finish_publish(h, intent, candidate, options, baseline)
         })
         .await
         .map_err(|_| io())?
@@ -548,46 +550,68 @@ impl Context {
     fn prepare_publish(
         &self,
         #[allow(unused_mut)] mut options: PublishOptions,
-    ) -> Result<(Handles, CanonicalIntent, bool, PublishOptions), AppError> {
+    ) -> Result<(Handles, CanonicalIntent, Option<Dir>, PublishOptions), AppError> {
         let h = self.handles()?;
         self.historical(&h)?;
         let intent = self.intent(&h)?.ok_or_else(invalid)?;
         let moving = self.snapshot(&h)?.1;
-        // Never infer ownership from content. Both the held capability and its currently
-        // reachable path must still identify the exact directory recorded before rename.
-        if moving {
-            self.verify_source()?;
-            self.check_handles(&h)?;
-            #[cfg(test)]
-            if let Some(hook) = options.before_rename.take() {
-                hook();
-            }
+        if !moving {
+            return Ok((h, intent, None, options));
         }
-        Ok((h, intent, moving, options))
+        self.verify_source()?;
+        self.check_handles(&h)?;
+        #[cfg(test)]
+        if let Some(hook) = options.before_rename.take() {
+            hook();
+        }
+        #[cfg(test)]
+        if let Some(hook) = options.before_final_rechecks.take() {
+            hook();
+        }
+        self.check_handles(&h)?;
+        self.verify_source()?;
+        self.historical(&h)?;
+        require_bytes(&h.journal, INTENT, &intent.1)?;
+        let candidate = match self.verify_staged_candidate(&h, &intent.0) {
+            Ok(candidate) => Some(candidate),
+            // The candidate can disappear here if another publisher moved it.
+            Err(_)
+                if self
+                    .location(&h, Some(&intent.0))
+                    .is_ok_and(|moving| !moving) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((h, intent, candidate, options))
+    }
+    fn verify_staged_candidate(
+        &self,
+        h: &Handles,
+        intent: &PublishIntent,
+    ) -> Result<Dir, AppError> {
+        let candidate =
+            open_or_create_dir(&h.parent, &self.binding.source.folder, false).map_err(map_io)?;
+        if directory_identity(&candidate)? != intent.candidate_identity {
+            return Err(target_conflict());
+        }
+        verify_candidate_tree(&candidate, &self.binding.source).map_err(|_| invalid())?;
+        Ok(candidate)
     }
     fn finish_publish(
         &self,
         h: Handles,
         (intent, intent_bytes): CanonicalIntent,
-        moving: bool,
+        candidate: Option<Dir>,
         mut options: PublishOptions,
         baseline: Result<(), AppError>,
     ) -> Result<Evidence, AppError> {
-        if moving {
+        if let Some(candidate) = candidate {
             self.check_handles(&h)?;
-            self.verify_source()?;
-            self.historical(&h)?;
-            require_bytes(&h.journal, INTENT, &intent_bytes)?;
-            // Recheck candidate identity and manifest, but deliberately let exclusive rename
-            // reject a new target occupant, including an empty directory or dangling link.
             let attempt = (|| -> Result<(), AppError> {
                 baseline?;
                 let folder = &self.binding.source.folder;
-                let candidate = open_or_create_dir(&h.parent, folder, false).map_err(map_io)?;
-                if directory_identity(&candidate)? != intent.candidate_identity {
-                    return Err(target_conflict());
-                }
-                verify_candidate_tree(&candidate, &self.binding.source).map_err(|_| invalid())?;
                 if entry_identity(&h.parent, folder)?.as_deref()
                     != Some(intent.candidate_identity.as_str())
                 {
@@ -603,6 +627,8 @@ impl Context {
                         return Err(unsupported());
                     }
                 }
+                // The baseline read and rename are separate filesystem operations.
+                // RENAME_EXCL protects the target name from concurrent creation.
                 let result =
                     exclusive_rename(&h.parent, folder, &h.library, options_fault(&options));
                 match result {

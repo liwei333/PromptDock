@@ -870,16 +870,49 @@ async fn source_chain_and_intent_changes_at_rename_boundary_stop_before_moving()
 
 #[tokio::test]
 async fn unrelated_directory_added_at_rename_boundary_rejects_frozen_baseline() {
-    let temp = tempdir().unwrap();
-    let f = backed_up_fixture(temp.path()).await;
-    let unrelated = f.library.join("unindexed");
-    let path = unrelated.clone();
-    assert_stale_baseline_at_rename(&f, move || fs::create_dir(path).unwrap()).await;
-    assert!(unrelated.is_dir());
+    assert_directory_addition_rejects_frozen_baseline(false).await;
 }
 
 #[tokio::test]
 async fn existing_skill_changed_at_rename_boundary_rejects_frozen_baseline() {
+    assert_existing_skill_change_rejects_frozen_baseline(false).await;
+}
+
+#[tokio::test]
+async fn unrelated_directory_added_before_final_rechecks_rejects_frozen_baseline() {
+    assert_directory_addition_rejects_frozen_baseline(true).await;
+}
+
+#[tokio::test]
+async fn existing_skill_changed_before_final_rechecks_rejects_frozen_baseline() {
+    assert_existing_skill_change_rejects_frozen_baseline(true).await;
+}
+
+fn baseline_change_options(
+    before_final_rechecks: bool,
+    change: impl FnOnce() + Send + 'static,
+) -> PublishOptions {
+    let mut options = PublishOptions::default();
+    if before_final_rechecks {
+        options.before_final_rechecks = Some(Box::new(change));
+    } else {
+        options.before_rename = Some(Box::new(change));
+    }
+    options
+}
+
+async fn assert_directory_addition_rejects_frozen_baseline(before_final_rechecks: bool) {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let unrelated = f.library.join("unindexed");
+    let path = unrelated.clone();
+    let options =
+        baseline_change_options(before_final_rechecks, move || fs::create_dir(path).unwrap());
+    assert_stale_baseline_at_rename(&f, options).await;
+    assert!(unrelated.is_dir());
+}
+
+async fn assert_existing_skill_change_rejects_frozen_baseline(before_final_rechecks: bool) {
     let temp = tempdir().unwrap();
     let f = backed_up_fixture_with_folder(temp.path(), "new-skill", "private-key", |library| {
         let existing = library.join("existing-skill");
@@ -894,14 +927,14 @@ async fn existing_skill_changed_at_rename_boundary_rejects_frozen_baseline() {
     let path = f.library.join("existing-skill/SKILL.md");
     let updated = "---\nname: Existing Skill\ndescription: Central content\n---\nupdated body";
     let changed = path.clone();
-    assert_stale_baseline_at_rename(&f, move || fs::write(changed, updated).unwrap()).await;
+    let options = baseline_change_options(before_final_rechecks, move || {
+        fs::write(changed, updated).unwrap()
+    });
+    assert_stale_baseline_at_rename(&f, options).await;
     assert_eq!(fs::read_to_string(path).unwrap(), updated);
 }
 
-async fn assert_stale_baseline_at_rename(
-    f: &BackedUpFixture,
-    change: impl FnOnce() + Send + 'static,
-) {
+async fn assert_stale_baseline_at_rename(f: &BackedUpFixture, options: PublishOptions) {
     assert!(
         with_options(
             f,
@@ -930,14 +963,28 @@ async fn assert_stale_baseline_at_rename(
         .list_import_operation_events(&f.operation.id)
         .await
         .unwrap();
-    let result = with_options(
-        f,
-        PublishOptions {
-            before_rename: Some(Box::new(change)),
-            ..Default::default()
-        },
-    )
-    .await;
+    let result = with_options(f, options).await;
+    let actual = f
+        .repository
+        .get_import_operation(&f.operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let actual_events = f
+        .repository
+        .list_import_operation_events(&f.operation.id)
+        .await
+        .unwrap();
+    let target = f.library.join("new-skill");
+    let checkpoint = artifact(f, "fs-verified.json");
+    eprintln!(
+        "BASELINE_RACE state={:?} events={} candidate={} target={} checkpoint={}",
+        actual.state,
+        actual_events.len(),
+        candidate.exists(),
+        target.exists(),
+        checkpoint.exists(),
+    );
     assert_eq!(
         result
             .as_ref()
@@ -949,23 +996,10 @@ async fn assert_stale_baseline_at_rename(
     for (bytes, inode, path) in evidence {
         assert_eq!((fs::read(&path).unwrap(), identity(&path)), (bytes, inode));
     }
-    assert_eq!(
-        f.repository
-            .get_import_operation(&f.operation.id)
-            .await
-            .unwrap()
-            .unwrap(),
-        f.operation
-    );
-    assert_eq!(
-        f.repository
-            .list_import_operation_events(&f.operation.id)
-            .await
-            .unwrap(),
-        events
-    );
-    assert!(!f.library.join("new-skill").exists());
-    assert!(!artifact(f, "fs-verified.json").exists());
+    assert_eq!(actual, f.operation);
+    assert_eq!(actual_events, events);
+    assert!(!target.exists());
+    assert!(!checkpoint.exists());
     assert_state(f, ImportOperationState::Switching, 4).await;
 }
 
