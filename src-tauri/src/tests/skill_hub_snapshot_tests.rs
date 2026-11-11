@@ -8,7 +8,10 @@ use crate::{
         domain::{SkillDetail, SkillListQuery},
         repositories::SkillHubRepository,
         services::SkillHubService,
-        snapshots::{create_skill_snapshot, create_skill_snapshot_with_hook, open_skill_snapshot},
+        snapshots::{
+            create_skill_snapshot, create_skill_snapshot_with_hook, open_skill_snapshot,
+            restore_preview::{preview_skill_restore, preview_skill_restore_with_hook},
+        },
     },
 };
 
@@ -335,5 +338,76 @@ async fn skill_detail_reports_saved_snapshot_and_handles_malformed_timestamp() {
     assert_eq!(
         repo.get_skill(&skill.id).await.unwrap_err().code(),
         "DATABASE_ERROR"
+    );
+}
+
+#[tokio::test]
+async fn restore_preview_compares_verified_history_without_writing_and_rejects_stale_live_tree() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (database, repo, skill) = indexed_skill(root).await;
+    let historical = skill.current_revision_id.as_deref().unwrap();
+    create_skill_snapshot(&repo, root, &skill.id, historical)
+        .await
+        .unwrap();
+    let source = root.join("library/review");
+    let modified = b"---\nname: Review\ndescription: Keep decisions\n---\nnew body";
+    fs::write(source.join("SKILL.md"), modified).unwrap();
+    fs::remove_file(source.join("scripts/local.sh")).unwrap();
+    fs::remove_dir(source.join("scripts")).unwrap();
+    fs::write(source.join("notes.txt"), b"new notes").unwrap();
+    SkillHubService::new(database.pool().clone())
+        .scan_library()
+        .await
+        .unwrap();
+
+    let first = preview_skill_restore(&repo, root, &skill.id, historical)
+        .await
+        .unwrap();
+    let repeated = preview_skill_restore(&repo, root, &skill.id, historical)
+        .await
+        .unwrap();
+    assert_eq!(first, repeated);
+    assert_eq!(first.target_revision_id, historical);
+    assert_ne!(first.current_revision_id, historical);
+    assert_eq!(first.added, ["scripts/local.sh"]);
+    assert_eq!(first.modified, ["SKILL.md"]);
+    assert_eq!(first.removed, ["notes.txt"]);
+    assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), modified);
+    assert!(source.join("notes.txt").is_file());
+    assert!(!source.join("scripts/local.sh").exists());
+    let snapshots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sh_skill_snapshots")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(snapshots, 1);
+
+    let prior_directory = root.join("prior-live-directory");
+    fs::rename(&source, &prior_directory).unwrap();
+    fs::create_dir(&source).unwrap();
+    for file in ["SKILL.md", "notes.txt"] {
+        fs::copy(prior_directory.join(file), source.join(file)).unwrap();
+    }
+    let same_bytes_new_identity = preview_skill_restore(&repo, root, &skill.id, historical)
+        .await
+        .unwrap();
+    assert_eq!(
+        same_bytes_new_identity.current_manifest_hash,
+        first.current_manifest_hash
+    );
+    assert_ne!(same_bytes_new_identity.plan_hash, first.plan_hash);
+
+    let notes = source.join("notes.txt");
+    let late = preview_skill_restore_with_hook(&repo, root, &skill.id, historical, || {
+        fs::write(&notes, b"changed after file verification").unwrap();
+    })
+    .await;
+    assert_eq!(late.unwrap_err().code(), "BASE_STALE");
+    assert_eq!(
+        preview_skill_restore(&repo, root, &skill.id, historical)
+            .await
+            .unwrap_err()
+            .code(),
+        "BASE_STALE"
     );
 }

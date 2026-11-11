@@ -47,7 +47,7 @@ struct SnapshotMarker {
     snapshot: SkillSnapshot,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(PartialEq, Eq, sqlx::FromRow)]
 struct RevisionRow {
     library_id: String,
     canonical_path: String,
@@ -74,20 +74,7 @@ impl Plan {
         if !Uuid::parse_str(revision).is_ok_and(|id| id.to_string() == revision) {
             return Err(invalid());
         }
-        let row: RevisionRow = sqlx::query_as(
-            "SELECT l.id AS library_id, l.canonical_path, l.identity AS library_identity,
-                    s.folder, r.manifest_hash, r.manifest_json
-             FROM sh_skill_revisions r JOIN sh_skills s ON r.skill_id = s.id
-             JOIN sh_libraries l ON s.library_id = l.id
-             WHERE s.id = ? AND r.id = ? AND l.active = 1
-               AND (? = 0 OR (s.status = 'valid' AND s.current_revision_id = r.id))",
-        )
-        .bind(skill)
-        .bind(revision)
-        .bind(current)
-        .fetch_optional(repo.pool())
-        .await?
-        .ok_or_else(stale)?;
+        let row = read_revision_row(repo.pool(), skill, revision, current).await?;
         let path = Path::new(&row.folder);
         if !matches!(path.components().next(), Some(Component::Normal(_)))
             || path.file_name() != Some(path.as_os_str())
@@ -134,6 +121,28 @@ impl Plan {
                 .collect(),
         })
     }
+}
+
+async fn read_revision_row<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    skill: &str,
+    revision: &str,
+    current: bool,
+) -> Result<RevisionRow, AppError> {
+    sqlx::query_as(
+        "SELECT l.id AS library_id, l.canonical_path, l.identity AS library_identity,
+                    s.folder, r.manifest_hash, r.manifest_json
+             FROM sh_skill_revisions r JOIN sh_skills s ON r.skill_id = s.id
+             JOIN sh_libraries l ON s.library_id = l.id
+             WHERE s.id = ? AND r.id = ? AND l.active = 1
+               AND (? = 0 OR (s.status = 'valid' AND s.current_revision_id = r.id))",
+    )
+    .bind(skill)
+    .bind(revision)
+    .bind(current)
+    .fetch_optional(executor)
+    .await?
+    .ok_or_else(stale)
 }
 
 pub(crate) async fn create_skill_snapshot(
@@ -261,7 +270,7 @@ fn capture(control: &Path, plan: &Plan) -> Result<Artifact, AppError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(io()),
     }
-    let library_root = open_source_library(plan)?;
+    let library_root = open_source_library(&plan.row)?;
     let source = open_or_create_dir(&library_root, &plan.row.folder, false).map_err(|_| stale())?;
     verify_frozen_tree(&source, &plan.files).map_err(|_| stale())?;
 
@@ -272,7 +281,7 @@ fn capture(control: &Path, plan: &Plan) -> Result<Artifact, AppError> {
     copy_frozen_tree(&source, &payload, &plan.files)?;
     verify_frozen_tree(&payload, &plan.files).map_err(|_| invalid())?;
     verify_frozen_tree(&source, &plan.files).map_err(|_| stale())?;
-    let fresh_library = open_source_library(plan)?;
+    let fresh_library = open_source_library(&plan.row)?;
     let fresh_source =
         open_or_create_dir(&fresh_library, &plan.row.folder, false).map_err(|_| stale())?;
     if identity(&source)? != identity(&fresh_source)? {
@@ -332,13 +341,13 @@ fn capture(control: &Path, plan: &Plan) -> Result<Artifact, AppError> {
     Ok(artifact)
 }
 
-fn open_source_library(plan: &Plan) -> Result<Dir, AppError> {
-    let path = PathBuf::from(&plan.row.canonical_path);
-    let verified = verify_stored_root(&path, &plan.row.library_identity).map_err(|_| stale())?;
+fn open_source_library(row: &RevisionRow) -> Result<Dir, AppError> {
+    let path = PathBuf::from(&row.canonical_path);
+    let verified = verify_stored_root(&path, &row.library_identity).map_err(|_| stale())?;
     if verified != path {
         return Err(stale());
     }
-    open_verified_root(&verified, &plan.row.library_identity).map_err(|_| stale())
+    open_verified_root(&verified, &row.library_identity).map_err(|_| stale())
 }
 
 struct Artifact {
@@ -533,3 +542,6 @@ fn invalid() -> AppError {
 fn io() -> AppError {
     AppError::skill_hub("SNAPSHOT_IO", "无法安全保存 Skill 快照")
 }
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod restore_preview;
