@@ -31,14 +31,14 @@ use super::{
     },
     repositories::SkillHubRepository,
     security::{
-        is_cap_link_like, open_verified_root, same_cap_identity, validate_relative_path,
-        verify_stored_root,
+        cap_identity, is_cap_link_like, open_verified_root, same_cap_identity,
+        valid_handle_identity, validate_relative_path, verify_stored_root,
     },
     services::SkillHubService,
 };
 
 const STAGED_SCHEMA_VERSION: u32 = 1;
-const STAGED_CHECKPOINT_VERSION: u32 = 1;
+const STAGED_CHECKPOINT_VERSION: u32 = 2;
 const STAGED_FILE_NAME: &str = "staged.json";
 const MAX_STAGED_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -172,7 +172,7 @@ pub(crate) struct StagedRecoveryMetadata {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagedCheckpoint {
     schema_version: u32,
-    checkpoint_version: u32,
+    pub(super) checkpoint_version: u32,
     operation_id: String,
     kind: ImportOperationKind,
     previous: PreviousCheckpoint,
@@ -191,6 +191,8 @@ struct PreviousCheckpoint {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StagedCandidate {
     pub(crate) relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) directory_identity: Option<String>,
     manifest_hash: String,
     file_count: usize,
     total_bytes: u64,
@@ -201,6 +203,9 @@ pub(crate) struct StagedCandidate {
 struct OwnedCandidate {
     id: String,
     relative_path: String,
+    directory_identity: Option<String>,
+    #[cfg(not(windows))]
+    root_identity: String,
     #[cfg(windows)]
     identities: BTreeMap<std::path::PathBuf, String>,
 }
@@ -453,6 +458,7 @@ async fn checkpoint_import_staged_inner(
                 operation_id,
                 &binding.source,
                 &candidate.relative_path,
+                candidate.directory_identity.as_deref(),
             )
             .await
             {
@@ -473,8 +479,8 @@ async fn checkpoint_import_staged_inner(
                 &binding.source,
                 &journal.relative_path,
                 &journal.sha256,
-                candidate.relative_path.clone(),
-            );
+                &candidate,
+            )?;
             let proposed_bytes = serde_json::to_vec(&proposed).map_err(|_| staging_invalid())?;
             match publish_staged_checkpoint(
                 control_root,
@@ -580,9 +586,13 @@ fn build_checkpoint(
     source: &FrozenSourceManifest,
     journal_path: &str,
     journal_sha256: &str,
-    candidate_path: String,
-) -> StagedCheckpoint {
-    StagedCheckpoint {
+    candidate: &OwnedCandidate,
+) -> Result<StagedCheckpoint, AppError> {
+    let directory_identity = candidate
+        .directory_identity
+        .clone()
+        .ok_or_else(staging_invalid)?;
+    Ok(StagedCheckpoint {
         schema_version: STAGED_SCHEMA_VERSION,
         checkpoint_version: STAGED_CHECKPOINT_VERSION,
         operation_id: operation.id.clone(),
@@ -593,13 +603,14 @@ fn build_checkpoint(
         },
         last_completed_state: CompletedState::Staged,
         candidate: StagedCandidate {
-            relative_path: candidate_path,
+            relative_path: candidate.relative_path.clone(),
+            directory_identity: Some(directory_identity),
             manifest_hash: source.manifest_hash.clone(),
             file_count: source.file_count,
             total_bytes: source.total_bytes,
             files: source.files.clone(),
         },
-    }
+    })
 }
 
 pub(crate) fn staged_recovery_metadata(
@@ -616,7 +627,7 @@ pub(crate) fn staged_recovery_metadata(
         journal_version: 1,
         journal_path: journal_path.to_string(),
         journal_sha256: journal_sha256.to_string(),
-        staged_checkpoint_version: STAGED_CHECKPOINT_VERSION,
+        staged_checkpoint_version: checkpoint.checkpoint_version,
         staged_checkpoint_path: format!("skill_hub/journals/{operation_id}/{STAGED_FILE_NAME}"),
         staged_checkpoint_sha256: sha256_hex(checkpoint_bytes),
         staging_path: checkpoint.candidate.relative_path.clone(),
@@ -780,6 +791,7 @@ pub(crate) async fn validate_checkpoint_and_candidate(
         &operation.id,
         &binding.source,
         &checkpoint.candidate.relative_path,
+        checkpoint.candidate.directory_identity.as_deref(),
     )
     .await?;
     Ok(checkpoint)
@@ -794,9 +806,17 @@ pub(crate) fn validate_staged_checkpoint(
 ) -> Result<StagedCheckpoint, AppError> {
     let checkpoint: StagedCheckpoint =
         serde_json::from_slice(bytes).map_err(|_| staging_invalid())?;
+    let supported_identity = match (
+        checkpoint.checkpoint_version,
+        checkpoint.candidate.directory_identity.as_deref(),
+    ) {
+        (1, None) => !cfg!(windows),
+        (STAGED_CHECKPOINT_VERSION, Some(identity)) => valid_handle_identity(identity),
+        _ => false,
+    };
     if serde_json::to_vec(&checkpoint).map_err(|_| staging_invalid())? != bytes
         || checkpoint.schema_version != STAGED_SCHEMA_VERSION
-        || checkpoint.checkpoint_version != STAGED_CHECKPOINT_VERSION
+        || !supported_identity
         || checkpoint.operation_id != operation.id
         || checkpoint.kind != ImportOperationKind::Import
         || checkpoint.previous.path != journal_path
@@ -894,17 +914,19 @@ fn copy_candidate_blocking(
     let candidates =
         open_or_create_dir(&operation, "candidates", true).map_err(map_persistence_error)?;
     let candidate = create_owned_candidate_dir(&candidates, candidate_id)?;
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut owned = OwnedCandidate {
         id: candidate_id.to_owned(),
         relative_path: format!(
             "skill_hub/staging/{operation_id}/candidates/{candidate_id}/{}",
             source.folder
         ),
+        directory_identity: None,
+        #[cfg(not(windows))]
+        root_identity: cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?),
         #[cfg(windows)]
         identities: BTreeMap::from([(
             std::path::PathBuf::new(),
-            super::security::cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?),
+            cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?),
         )]),
     };
 
@@ -914,8 +936,7 @@ fn copy_candidate_blocking(
             return Err(staging_io());
         }
         #[cfg(not(windows))]
-        let destination =
-            open_or_create_dir(&candidate, &source.folder, true).map_err(map_persistence_error)?;
+        let destination = create_candidate_payload(&candidate, &source.folder)?;
         #[cfg(windows)]
         let destination = open_owned_windows_child(
             &candidate,
@@ -923,6 +944,9 @@ fn copy_candidate_blocking(
             Path::new(&source.folder),
             &mut owned.identities,
         )?;
+        owned.directory_identity = Some(cap_identity(
+            &destination.dir_metadata().map_err(|_| staging_io())?,
+        ));
         for (index, frozen) in source.files.iter().enumerate() {
             copy_frozen_file(
                 &source_root,
@@ -958,6 +982,12 @@ fn copy_candidate_blocking(
         return Err(error);
     }
     Ok(owned)
+}
+
+#[cfg(not(windows))]
+fn create_candidate_payload(parent: &Dir, folder: &str) -> Result<Dir, AppError> {
+    parent.create_dir(folder).map_err(|_| staging_io())?;
+    open_or_create_dir(parent, folder, false).map_err(map_persistence_error)
 }
 
 fn create_owned_candidate_dir(parent: &Dir, candidate_id: &str) -> Result<Dir, AppError> {
@@ -1135,14 +1165,21 @@ async fn verify_candidate(
     operation_id: &str,
     source: &FrozenSourceManifest,
     relative_path: &str,
+    expected_identity: Option<&str>,
 ) -> Result<(), AppError> {
     let candidate_id = validate_candidate_path(relative_path, operation_id, &source.folder)?;
     let control_root = control_root.to_path_buf();
     let operation_id = operation_id.to_string();
     let source = source.clone();
+    let expected_identity = expected_identity.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let root = open_control_root(&control_root).map_err(map_persistence_error)?;
         let candidate = open_candidate_dir(&root, &operation_id, &candidate_id, &source.folder)?;
+        if let Some(expected) = expected_identity
+            && cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?) != expected
+        {
+            return Err(staging_invalid());
+        }
         verify_candidate_tree(&candidate, &source)
     })
     .await
@@ -1354,7 +1391,28 @@ fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<()
     if is_cap_link_like(&opened) || !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
         return Err(cleanup_failed());
     }
-    remove_tree_contents(&directory)?;
+    if cap_identity(&opened) != candidate.root_identity {
+        return Err(cleanup_failed());
+    }
+    if let Some(expected) = &candidate.directory_identity {
+        let folder = Path::new(&candidate.relative_path)
+            .file_name()
+            .ok_or_else(cleanup_failed)?;
+        let payload = directory
+            .symlink_metadata(folder)
+            .map_err(|_| cleanup_failed())?;
+        if is_cap_link_like(&payload) || !payload.is_dir() || cap_identity(&payload) != *expected {
+            return Err(cleanup_failed());
+        }
+        let payload = directory
+            .open_dir_nofollow(folder)
+            .map_err(|_| cleanup_failed())?;
+        if cap_identity(&payload.dir_metadata().map_err(|_| cleanup_failed())?) != *expected {
+            return Err(cleanup_failed());
+        }
+        remove_tree_contents(&payload)?;
+        directory.remove_dir(folder).map_err(|_| cleanup_failed())?;
+    }
     parent
         .remove_dir(candidate_id)
         .map_err(|_| cleanup_failed())?;
@@ -1609,6 +1667,32 @@ fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<()
     }
 }
 
+#[cfg(all(test, not(windows)))]
+#[test]
+fn candidate_payload_creation_and_cleanup_preserve_an_occupied_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let candidate = create_owned_candidate_dir(&parent, &id).unwrap();
+    let owned = OwnedCandidate {
+        relative_path: format!("{id}/payload"),
+        directory_identity: None,
+        root_identity: cap_identity(&candidate.dir_metadata().unwrap()),
+        id,
+    };
+    candidate.create_dir("payload").unwrap();
+    candidate.write("payload/SKILL.md", b"existing").unwrap();
+    let before = cap_identity(&candidate.symlink_metadata("payload").unwrap());
+
+    assert!(create_candidate_payload(&candidate, "payload").is_err());
+    assert!(remove_owned_candidate(&parent, &owned).is_err());
+    assert_eq!(candidate.read("payload/SKILL.md").unwrap(), b"existing");
+    assert_eq!(
+        cap_identity(&candidate.symlink_metadata("payload").unwrap()),
+        before,
+    );
+}
+
 #[cfg(all(test, windows))]
 mod windows_cleanup_tests {
     use super::*;
@@ -1637,6 +1721,7 @@ mod windows_cleanup_tests {
         OwnedCandidate {
             id,
             relative_path: String::new(),
+            directory_identity: None,
             identities,
         }
     }

@@ -828,3 +828,31 @@ async fn frozen_source_or_central_baseline_changes_are_stale_before_and_after_du
         }
     }
 }
+
+#[tokio::test]
+async fn identical_candidate_replacement_cannot_be_adopted_for_switch() {
+    let temp = tempdir().unwrap();
+    let fixture = backed_up_fixture(temp.path()).await;
+    let candidate = candidate_path(&fixture, &fixture.operation);
+    let original = temp.path().join("original-payload");
+    fs::rename(&candidate, &original).unwrap();
+    let folder = candidate.file_name().unwrap().to_str().unwrap();
+    write_skill_named(candidate.parent().unwrap(), folder);
+    assert_ne!(identity(&original), identity(&candidate));
+    let content = |path: &Path| {
+        tree_manifest(path)
+            .into_iter()
+            .map(|(name, bytes, _, mode)| (name, bytes, mode))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(content(&original), content(&candidate));
+
+    assert_eq!(
+        switch(&fixture).await.unwrap_err().code(),
+        "IMPORT_SWITCHING_INVALID"
+    );
+    assert_state(&fixture, ImportOperationState::Staged, 3).await;
+    assert!(!switching_path(&fixture).exists());
+    assert!(candidate.is_dir());
+    assert!(original.is_dir());
+}

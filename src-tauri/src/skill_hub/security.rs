@@ -125,6 +125,18 @@ pub(super) fn directory_path_identity(
     Ok(cap_identity(&metadata))
 }
 
+pub(super) fn valid_handle_identity(identity: &str) -> bool {
+    let mut parts = identity.split(':');
+    parts.next() == Some("handle")
+        && (0..2).all(|_| {
+            parts.next().is_some_and(|part| {
+                part.parse::<u64>()
+                    .is_ok_and(|number| number.to_string() == part)
+            })
+        })
+        && parts.next().is_none()
+}
+
 pub fn cap_identity(metadata: &cap_std::fs::Metadata) -> String {
     format!("handle:{}:{}", metadata.dev(), metadata.ino())
 }

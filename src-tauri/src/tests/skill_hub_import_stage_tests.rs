@@ -243,7 +243,7 @@ async fn backed_up_new_import_copies_verified_candidate_and_transitions_to_stage
     assert_eq!(checkpoint["lastCompletedState"], "staged");
     assert_eq!(checkpoint["operationId"], fixture.operation.id);
     assert_eq!(checkpoint["schemaVersion"], 1);
-    assert_eq!(checkpoint["checkpointVersion"], 1);
+    assert_eq!(checkpoint["checkpointVersion"], 2);
     assert_eq!(checkpoint["kind"], "import");
     assert_eq!(
         checkpoint["previous"]["path"],
@@ -279,7 +279,7 @@ async fn backed_up_new_import_copies_verified_candidate_and_transitions_to_stage
             "journalVersion": 1,
             "journalPath": journal_relative,
             "journalSha256": sha256(&journal_before),
-            "stagedCheckpointVersion": 1,
+            "stagedCheckpointVersion": 2,
             "stagedCheckpointPath": staged_relative,
             "stagedCheckpointSha256": sha256(&staged_bytes),
             "stagingPath": candidate,

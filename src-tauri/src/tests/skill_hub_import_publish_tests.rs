@@ -2099,3 +2099,156 @@ async fn confirm_new_import_requires_live_preview_and_is_idempotent() {
         .unwrap();
     assert_eq!(rows, ["confirmed-skill"]);
 }
+
+#[tokio::test]
+async fn identical_candidate_replacement_cannot_be_adopted_for_publish() {
+    let temp = tempdir().unwrap();
+    let fixture = backed_up_fixture(temp.path()).await;
+    let candidate = candidate_path(&fixture, &fixture.operation);
+    let original = temp.path().join("original-payload");
+    fs::rename(&candidate, &original).unwrap();
+    let folder = candidate.file_name().unwrap().to_str().unwrap();
+    write_skill_named(candidate.parent().unwrap(), folder);
+    assert_ne!(identity(&original), identity(&candidate));
+
+    assert_eq!(
+        publish(&fixture).await.unwrap_err().code(),
+        "IMPORT_TARGET_CONFLICT"
+    );
+    assert_state(&fixture, ImportOperationState::Switching, 4).await;
+    assert!(!artifact(&fixture, "publish-intent.json").exists());
+    assert!(!fixture.library.join(folder).exists());
+    assert!(candidate.is_dir());
+    assert!(original.is_dir());
+}
+
+#[tokio::test]
+async fn legacy_v1_checkpoints_resume_a_genuine_move_after_database_reopen() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let original_stage = fs::read_to_string(staged_path(&f)).unwrap();
+    let old_stage_hash = format!("{:x}", Sha256::digest(original_stage.as_bytes()));
+    let parsed: Value = serde_json::from_str(&original_stage).unwrap();
+    let identity_field = format!(
+        "\"directoryIdentity\":{},",
+        parsed["candidate"]["directoryIdentity"]
+    );
+    let legacy = |contents: String| {
+        contents
+            .replace("\"checkpointVersion\":2", "\"checkpointVersion\":1")
+            .replace(&identity_field, "")
+    };
+    let staged = legacy(original_stage);
+    let staged_hash = format!("{:x}", Sha256::digest(staged.as_bytes()));
+    fs::write(staged_path(&f), staged.as_bytes()).unwrap();
+    let switching_path = artifact(&f, "switching.json");
+    let switching =
+        legacy(fs::read_to_string(&switching_path).unwrap()).replace(&old_stage_hash, &staged_hash);
+    fs::write(switching_path, switching.as_bytes()).unwrap();
+    let mut metadata = f.operation.recovery_metadata.clone();
+    metadata["stagedCheckpointVersion"] = 1.into();
+    metadata["switchingCheckpointVersion"] = 1.into();
+    metadata["stagedCheckpointSha256"] = staged_hash.into();
+    metadata["switchingCheckpointSha256"] =
+        format!("{:x}", Sha256::digest(switching.as_bytes())).into();
+    sqlx::query("UPDATE sh_import_operations SET recovery_metadata_json = ? WHERE id = ?")
+        .bind(metadata.to_string())
+        .bind(&f.operation.id)
+        .execute(f.database.pool())
+        .await
+        .unwrap();
+
+    let staged_identity = identity(&candidate_path(&f, &f.operation));
+    let interrupted = with_options(
+        &f,
+        PublishOptions {
+            fault: Some(PublishFault::AfterRename),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(interrupted.code(), "IMPORT_PUBLISH_IO");
+    assert_state(&f, ImportOperationState::Switching, 4).await;
+    f.database.pool().close().await;
+
+    let reopened = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(reopened.pool().clone());
+    let repo = SkillHubRepository::new(reopened.pool().clone());
+    let report = recover_interrupted_imports(&service, &repo, &f.control_root)
+        .await
+        .unwrap();
+    assert_eq!(report[0].outcome, RecoveryOutcome::Completed);
+    let settled = repo
+        .get_import_operation(&f.operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ImportOperationState::CleanupDone);
+    assert_eq!(settled.recovery_metadata["stagedCheckpointVersion"], 1);
+    assert_eq!(identity(&f.library.join("new-skill")), staged_identity);
+    assert_eq!(
+        repo.list_import_operation_events(&f.operation.id)
+            .await
+            .unwrap()
+            .len(),
+        7
+    );
+}
+
+#[tokio::test]
+async fn recovery_rejects_a_same_content_target_replacing_the_moved_candidate() {
+    let temp = tempdir().unwrap();
+    let f = backed_up_fixture(temp.path()).await;
+    let candidate = candidate_path(&f, &f.operation);
+    let expected = identity(&candidate);
+    let interrupted = with_options(
+        &f,
+        PublishOptions {
+            fault: Some(PublishFault::AfterRename),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(interrupted.code(), "IMPORT_PUBLISH_IO");
+    let target = f.library.join("new-skill");
+    let detached = temp.path().join("moved-directory");
+    assert_eq!(identity(&target), expected);
+    fs::rename(&target, &detached).unwrap();
+    write_skill_named(&f.library, "new-skill");
+    let unrelated = identity(&target);
+    assert_ne!(unrelated, expected);
+
+    f.database.pool().close().await;
+    let reopened = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(reopened.pool().clone());
+    let repo = SkillHubRepository::new(reopened.pool().clone());
+    let report = recover_interrupted_imports(&service, &repo, &f.control_root)
+        .await
+        .unwrap();
+    assert_eq!(report[0].outcome, RecoveryOutcome::NeedsReview);
+    assert_eq!(report[0].reason, Some("IMPORT_TARGET_CONFLICT"));
+    let settled = repo
+        .get_import_operation(&f.operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ImportOperationState::RecoveryRequired);
+    assert_eq!(
+        settled.recovery_from_state,
+        Some(ImportOperationState::Switching)
+    );
+    let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sh_skills")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(indexed, 0);
+    assert!(!artifact(&f, "fs-verified.json").exists());
+    assert_eq!(identity(&detached), expected);
+    assert_eq!(identity(&target), unrelated);
+}

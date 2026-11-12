@@ -31,7 +31,10 @@ use super::{
     import_stage::{StagedCandidate, validate_candidate_path, verify_candidate_tree},
     import_switch::read_switching_evidence,
     repositories::{SkillHubRepository, read_import_operation},
-    security::{cap_identity, is_cap_link_like, open_verified_root, verify_stored_root},
+    security::{
+        cap_identity, is_cap_link_like, open_verified_root, valid_handle_identity,
+        verify_stored_root,
+    },
     services::SkillHubService,
 };
 use crate::domain::errors::AppError;
@@ -433,6 +436,14 @@ pub(super) async fn unpublished_migration_guard(
         let handles = context.handles()?;
         let folder = &context.binding.source.folder;
         let candidate = entry_identity(&handles.parent, folder)?.ok_or_else(target_conflict)?;
+        if context
+            .candidate
+            .directory_identity
+            .as_ref()
+            .is_some_and(|expected| expected != &candidate)
+        {
+            return Err(target_conflict());
+        }
         let intent = context.intent(&handles)?;
         let target = entry_identity(&handles.library, folder)?;
         if let Some((intent, _)) = intent {
@@ -791,7 +802,11 @@ impl Context {
                 sha256: hash(&self.switching_bytes),
             },
             candidate_path: self.candidate.relative_path.clone(),
-            candidate_identity: identity,
+            candidate_identity: self
+                .candidate
+                .directory_identity
+                .clone()
+                .unwrap_or(identity),
             library: Library {
                 id: self.operation.binding.library_id.clone(),
                 identity: self.operation.binding.library_identity.clone(),
@@ -806,7 +821,7 @@ impl Context {
             return Ok(None);
         };
         let parsed: PublishIntent = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if !valid_identity(&parsed.candidate_identity)
+        if !valid_handle_identity(&parsed.candidate_identity)
             || parsed != self.expected_intent(parsed.candidate_identity.clone())
             || encode(&parsed)? != bytes
         {
@@ -827,6 +842,11 @@ impl Context {
         match (candidate, target, intent) {
             (Some(c), None, i) => {
                 if self.operation.state == ImportOperationState::FsVerified
+                    || self
+                        .candidate
+                        .directory_identity
+                        .as_ref()
+                        .is_some_and(|expected| expected != &c)
                     || i.is_some_and(|v| v.candidate_identity != c)
                 {
                     return Err(target_conflict());
@@ -1315,15 +1335,6 @@ fn relative(id: &str, name: &str) -> String {
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn valid_identity(identity: &str) -> bool {
-    let p = identity.split(':').collect::<Vec<_>>();
-    p.len() == 3
-        && p[0] == "handle"
-        && p[1..]
-            .iter()
-            .all(|n| n.parse::<u64>().is_ok_and(|v| v.to_string() == *n))
-}
-
 #[derive(Clone, Copy)]
 enum RenameFault {
     None,

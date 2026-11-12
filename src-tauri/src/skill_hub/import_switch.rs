@@ -375,7 +375,7 @@ fn build_switching_evidence(
     let staged_path = format!("skill_hub/journals/{operation_id}/staged.json");
     let checkpoint = SwitchingCheckpoint {
         schema_version: 1,
-        checkpoint_version: 1,
+        checkpoint_version: staged.checkpoint_version,
         operation_id: operation_id.to_string(),
         kind: ImportOperationKind::Import,
         previous: CheckpointRef {
@@ -403,7 +403,7 @@ fn build_switching_evidence(
         return Err(invalid());
     }
     let mut metadata = serde_json::to_value(&staged_recovery).map_err(|_| invalid())?;
-    metadata["switchingCheckpointVersion"] = 1.into();
+    metadata["switchingCheckpointVersion"] = staged.checkpoint_version.into();
     metadata["switchingCheckpointPath"] =
         format!("skill_hub/journals/{operation_id}/{FILE}").into();
     metadata["switchingCheckpointSha256"] = hash(&bytes).into();
