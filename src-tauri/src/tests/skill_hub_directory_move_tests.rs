@@ -275,3 +275,141 @@ fn windows_handle_enumeration_reads_all_batches_and_restarts_after_limit_error()
     found.sort();
     assert_eq!(found, expected);
 }
+
+#[test]
+fn immutable_checkpoint_rejects_oversized_bytes_before_publication() {
+    use crate::skill_hub::import_persistence::{
+        ImmutablePublishFault, PersistenceError, publish_immutable_file,
+    };
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let result = publish_immutable_file(
+        &root,
+        "intent.json",
+        ".intent-",
+        b"oversized",
+        4,
+        ImmutablePublishFault::None,
+        || panic!("oversized payload reached publication"),
+    );
+    assert_eq!(result.unwrap_err(), PersistenceError::Invalid);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn immutable_checkpoint_preserves_competing_winner_and_reopens_after_readback_failure() {
+    use crate::skill_hub::import_persistence::{
+        ImmutablePublishFault, PersistenceError, publish_immutable_file,
+    };
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let winner = publish_immutable_file(
+        &root,
+        "intent.json",
+        ".intent-",
+        b"ours",
+        64,
+        ImmutablePublishFault::None,
+        || {
+            fs::write(temp.path().join("intent.json"), b"winner").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!winner.created);
+    assert_eq!(winner.bytes, b"winner");
+
+    let interrupted = publish_immutable_file(
+        &root,
+        "verified.json",
+        ".verified-",
+        b"verified",
+        64,
+        ImmutablePublishFault::ReadBack,
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(interrupted, PersistenceError::Io);
+    let identity = cap_identity(&root.symlink_metadata("verified.json").unwrap());
+    drop(root);
+    let reopened = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let recovered = publish_immutable_file(
+        &reopened,
+        "verified.json",
+        ".verified-",
+        b"verified",
+        64,
+        ImmutablePublishFault::None,
+        || panic!("already published marker was recreated"),
+    )
+    .unwrap();
+    assert!(!recovered.created);
+    assert_eq!(recovered.bytes, b"verified");
+    assert_eq!(
+        cap_identity(&reopened.symlink_metadata("verified.json").unwrap()),
+        identity
+    );
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn immutable_checkpoint_retries_after_process_exits_before_rename() {
+    use std::process::Command;
+
+    use crate::skill_hub::import_persistence::{ImmutablePublishFault, publish_immutable_file};
+
+    const FIXTURE: &str = "PROMPTDOCK_TEST_INTERRUPTED_CHECKPOINT_DIR";
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        let root = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
+        publish_immutable_file(
+            &root,
+            "intent.json",
+            ".intent-",
+            b"intent",
+            64,
+            ImmutablePublishFault::None,
+            || std::process::exit(77),
+        )
+        .unwrap();
+        panic!("child failed to reach the publication boundary");
+    }
+
+    let temp = tempdir().unwrap();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::immutable_checkpoint_retries_after_process_exits_before_rename"),
+        ])
+        .env(FIXTURE, temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        status.status.code(),
+        Some(77),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(!temp.path().join("intent.json").exists());
+    let mut entries = fs::read_dir(temp.path()).unwrap();
+    let old_temporary = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert_eq!(fs::read(&old_temporary).unwrap(), b"intent");
+
+    let reopened = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let result = publish_immutable_file(
+        &reopened,
+        "intent.json",
+        ".intent-",
+        b"intent",
+        64,
+        ImmutablePublishFault::None,
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(result.created);
+    assert_eq!(result.bytes, b"intent");
+    assert_eq!(fs::read(old_temporary).unwrap(), b"intent");
+}

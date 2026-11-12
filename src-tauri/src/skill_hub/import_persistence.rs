@@ -140,8 +140,17 @@ pub(crate) fn publish_immutable_file<F>(
 where
     F: FnOnce() -> Result<(), PersistenceError>,
 {
-    #[cfg(not(test))]
-    let _ = fault;
+    if expected_bytes.len() as u64 > max_bytes {
+        return Err(PersistenceError::Invalid);
+    }
+    #[cfg(windows)]
+    {
+        super::directory_move::windows_component(std::ffi::OsStr::new(target_name))
+            .map_err(|_| PersistenceError::Invalid)?;
+        if is_cap_link_like(&directory.dir_metadata().map_err(|_| PersistenceError::Io)?) {
+            return Err(PersistenceError::Invalid);
+        }
+    }
     if let Some(bytes) = read_immutable_file(directory, target_name, max_bytes)? {
         return Ok(ImmutablePublication {
             bytes,
@@ -150,6 +159,41 @@ where
     }
 
     let temporary_name = format!("{temporary_prefix}{}.tmp", Uuid::new_v4());
+    #[cfg(windows)]
+    return publish_windows_checkpoint(
+        directory,
+        target_name,
+        &temporary_name,
+        expected_bytes,
+        max_bytes,
+        fault,
+        before_publish,
+    );
+
+    #[cfg(not(windows))]
+    publish_linked_checkpoint(
+        directory,
+        target_name,
+        &temporary_name,
+        expected_bytes,
+        max_bytes,
+        fault,
+        before_publish,
+    )
+}
+
+#[cfg(not(windows))]
+fn publish_linked_checkpoint(
+    directory: &Dir,
+    target_name: &str,
+    temporary_name: &str,
+    expected_bytes: &[u8],
+    max_bytes: u64,
+    fault: ImmutablePublishFault,
+    before_publish: impl FnOnce() -> Result<(), PersistenceError>,
+) -> Result<ImmutablePublication, PersistenceError> {
+    #[cfg(not(test))]
+    let _ = fault;
     let write_result = (|| {
         #[cfg(test)]
         if fault == ImmutablePublishFault::Write {
@@ -161,7 +205,7 @@ where
             .create_new(true)
             .follow(FollowSymlinks::No);
         let mut temporary = directory
-            .open_with(&temporary_name, &options)
+            .open_with(temporary_name, &options)
             .map_err(|_| PersistenceError::Io)?;
         temporary
             .write_all(expected_bytes)
@@ -180,7 +224,7 @@ where
             return Err(PersistenceError::Io);
         }
         if directory
-            .hard_link(&temporary_name, directory, target_name)
+            .hard_link(temporary_name, directory, target_name)
             .is_err()
         {
             sync_dir(directory)?;
@@ -203,7 +247,7 @@ where
             created: true,
         })
     })();
-    let cleanup_result = match directory.remove_file(&temporary_name) {
+    let cleanup_result = match directory.remove_file(temporary_name) {
         Ok(()) => sync_dir(directory),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(PersistenceError::Io),
@@ -212,6 +256,125 @@ where
         Err(error) => Err(error),
         Ok(publication) => cleanup_result.map(|()| publication),
     }
+}
+
+#[cfg(windows)]
+fn publish_windows_checkpoint(
+    directory: &Dir,
+    target_name: &str,
+    temporary_name: &str,
+    expected_bytes: &[u8],
+    max_bytes: u64,
+    fault: ImmutablePublishFault,
+    before_publish: impl FnOnce() -> Result<(), PersistenceError>,
+) -> Result<ImmutablePublication, PersistenceError> {
+    use cap_std::fs::OpenOptionsExt;
+    use std::{ffi::OsStr, os::windows::io::AsHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+
+    #[cfg(not(test))]
+    let _ = fault;
+    #[cfg(test)]
+    if fault == ImmutablePublishFault::Write {
+        return Err(PersistenceError::Io);
+    }
+    super::directory_move::windows_component(OsStr::new(temporary_name))
+        .map_err(|_| PersistenceError::Invalid)?;
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .access_mode(DELETE | FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+        .follow(FollowSymlinks::No);
+    let mut temporary = directory
+        .open_with(temporary_name, &options)
+        .map_err(|_| PersistenceError::Io)?;
+    let attempt = (|| {
+        let metadata = temporary.metadata().map_err(|_| PersistenceError::Io)?;
+        if !metadata.is_file() || is_cap_link_like(&metadata) {
+            return Err(PersistenceError::Invalid);
+        }
+        temporary
+            .write_all(expected_bytes)
+            .map_err(|_| PersistenceError::Io)?;
+        temporary.sync_all().map_err(|_| PersistenceError::Io)?;
+        if read_immutable_file(directory, target_name, max_bytes)?.is_some() {
+            return Ok(false);
+        }
+        before_publish()?;
+        #[cfg(test)]
+        if fault == ImmutablePublishFault::Publish {
+            return Err(PersistenceError::Io);
+        }
+        if is_cap_link_like(&directory.dir_metadata().map_err(|_| PersistenceError::Io)?) {
+            return Err(PersistenceError::Invalid);
+        }
+        match super::directory_move::rename_windows_handle_noreplace(
+            temporary.as_handle(),
+            directory,
+            OsStr::new(target_name),
+        ) {
+            Ok(()) => Ok(true),
+            Err(_) if read_immutable_file(directory, target_name, max_bytes)?.is_some() => {
+                Ok(false)
+            }
+            Err(_) => Err(PersistenceError::Io),
+        }
+    })();
+
+    if attempt != Ok(true) {
+        let cleanup = delete_windows_temporary(&temporary);
+        // Preserve the primary failure while releasing only our temporary file.
+        attempt?;
+        cleanup?;
+    }
+    let created = attempt?;
+    #[cfg(test)]
+    if created && fault == ImmutablePublishFault::ReadBack {
+        return Err(PersistenceError::Io);
+    }
+    // A successful rename leaves the source handle open through read-back.
+    // It denies concurrent write/delete access to the published object.
+    if created {
+        let source = temporary.metadata().map_err(|_| PersistenceError::Io)?;
+        let destination = directory
+            .symlink_metadata(target_name)
+            .map_err(|_| PersistenceError::Io)?;
+        if !same_cap_identity(&source, &destination) {
+            return Err(PersistenceError::Invalid);
+        }
+    }
+    let bytes =
+        read_immutable_file(directory, target_name, max_bytes)?.ok_or(PersistenceError::Io)?;
+    Ok(ImmutablePublication { bytes, created })
+}
+
+#[cfg(windows)]
+fn delete_windows_temporary(file: &cap_std::fs::File) -> Result<(), PersistenceError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: This live handle has DELETE access and the buffer matches the information class.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(PersistenceError::Io);
+    }
+    Ok(())
 }
 
 pub(crate) fn directory_entry_names(

@@ -118,18 +118,9 @@ pub(crate) fn rename_open_directory_noreplace(
     target_parent: &Dir,
     target_name: &OsStr,
 ) -> io::Result<()> {
-    use std::{
-        mem::{offset_of, size_of},
-        os::windows::io::AsRawHandle,
-        ptr,
-    };
-
     use cap_fs_ext::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
-    };
+    use std::os::windows::io::AsHandle;
 
-    let mut wide = windows_component(target_name)?;
     let source_metadata = source.dir_metadata()?;
     let target_metadata = target_parent.dir_metadata()?;
     if super::security::is_cap_link_like(&source_metadata)
@@ -141,6 +132,25 @@ pub(crate) fn rename_open_directory_noreplace(
         return Err(io::ErrorKind::CrossesDevices.into());
     }
 
+    rename_windows_handle_noreplace(source.as_handle(), target_parent, target_name)
+}
+
+#[cfg(windows)]
+pub(super) fn rename_windows_handle_noreplace(
+    source: std::os::windows::io::BorrowedHandle<'_>,
+    target_parent: &Dir,
+    target_name: &OsStr,
+) -> io::Result<()> {
+    use std::{
+        mem::{offset_of, size_of},
+        os::windows::io::AsRawHandle,
+        ptr,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+    };
+
+    let mut wide = windows_component(target_name)?;
     let byte_len = u32::try_from(wide.len().saturating_mul(size_of::<u16>()))
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     wide.push(0);
@@ -179,7 +189,7 @@ pub(crate) fn rename_open_directory_noreplace(
 }
 
 #[cfg(windows)]
-fn windows_component(name: &OsStr) -> io::Result<Vec<u16>> {
+pub(super) fn windows_component(name: &OsStr) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
     require_component(name)?;
