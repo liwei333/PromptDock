@@ -572,9 +572,14 @@ onBeforeUnmount(() => {
       @confirm="store.confirmRestore"
     />
     <SkillImportPreviewDialog
+      :mode="store.importPreviewMode"
       :open="store.importPreviewOpen"
       :source-path="store.importPreviewSourcePath"
-      :plan="store.importPreview"
+      :plan="
+        store.importPreviewMode === 'migration'
+          ? store.migrationPreview
+          : store.importPreview
+      "
       :loading="store.importPreviewLoading"
       :error="store.importPreviewError"
       :expired="store.importPreviewExpired"
@@ -582,6 +587,7 @@ onBeforeUnmount(() => {
       :confirmed="store.importConfirmed"
       :confirm-error="store.importConfirmError"
       @dismiss="dismissImportPreview"
+      @change-mode="store.changeImportPreviewMode"
       @expired="store.expireImportPreview"
       @confirm="store.confirmImport"
     />

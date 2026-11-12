@@ -16,6 +16,7 @@ const { skillHubApi } = vi.hoisted(() => ({
     getSkill: vi.fn(),
     previewFile: vi.fn(),
     previewLocalImport: vi.fn(),
+    previewLocalMigration: vi.fn(),
     confirmImport: vi.fn(),
     cancelImportPreview: vi.fn(),
   },
@@ -100,7 +101,7 @@ describe("Skill Hub store", () => {
     const first = store.confirmImport();
     await store.confirmImport();
     await store.closeImportPreview();
-    await store.expireImportPreview();
+    await store.expireImportPreview(store.importPreview!.planToken);
     expect(store.importPreviewOpen).toBe(true);
     expect(skillHubApi.confirmImport).toHaveBeenCalledTimes(1);
     attempt.reject({ code: "DATABASE_ERROR", message: "写入暂时失败" });
@@ -113,6 +114,28 @@ describe("Skill Hub store", () => {
     );
     expect(store.importConfirmed).toBe(true);
     expect(skillHubApi.listSkills).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores an expired copy token while a migration preview is in flight", async () => {
+    const store = useSkillHubStore();
+    const migration = deferred<{ migrationHash: string }>();
+    skillHubApi.previewLocalImport.mockResolvedValueOnce({
+      planToken: "copy-token",
+    });
+    skillHubApi.previewLocalMigration.mockImplementationOnce(
+      () => migration.promise,
+    );
+    skillHubApi.cancelImportPreview.mockResolvedValue({ cancelled: true });
+    await store.previewLocalImport("/tmp/incoming");
+    const request = store.changeImportPreviewMode("migration");
+    await store.expireImportPreview("copy-token");
+    migration.resolve({ migrationHash: "current-migration" });
+    await request;
+    expect(store.migrationPreview?.migrationHash).toBe("current-migration");
+    expect(store.importPreviewExpired).toBe(false);
+    expect(skillHubApi.cancelImportPreview).toHaveBeenCalledExactlyOnceWith(
+      "copy-token",
+    );
   });
 
   it("loads a real snapshot and keeps a stable selection", async () => {
@@ -468,7 +491,7 @@ describe("Skill Hub store", () => {
       warnings: [],
     });
     await store.previewLocalImport("/tmp/active");
-    await store.expireImportPreview();
+    await store.expireImportPreview(store.importPreview!.planToken);
     expect(store.importPreviewExpired).toBe(true);
     expect(skillHubApi.cancelImportPreview).toHaveBeenLastCalledWith(
       "active-token",

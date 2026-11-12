@@ -228,6 +228,7 @@ pub fn run() {
             skill_hub_commands::skill_hub_settle_restore,
             skill_hub_commands::skill_hub_preview_file,
             skill_hub_commands::skill_hub_preview_local_import,
+            skill_hub_commands::skill_hub_preview_local_migration,
             skill_hub_commands::skill_hub_cancel_import_preview,
             skill_hub_commands::skill_hub_confirm_import,
         ])

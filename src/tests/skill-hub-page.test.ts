@@ -37,6 +37,7 @@ const {
       getSkill: vi.fn(),
       previewFile: vi.fn(),
       previewLocalImport: vi.fn(),
+      previewLocalMigration: vi.fn(),
       cancelImportPreview: vi.fn(),
       saveSnapshot: vi.fn(),
       previewRestore: vi.fn(),
@@ -310,6 +311,43 @@ describe("Skill Hub A1 page", () => {
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(document.activeElement).toBe(importButton.element);
+    wrapper.unmount();
+  });
+
+  it("switches from copy to a read-only migration preview and invalidates the copy token", async () => {
+    const source = importPlan.source.displayPath;
+    chooseLocalSkillDirectory.mockResolvedValueOnce(source);
+    skillHubApi.previewLocalImport.mockResolvedValue({
+      ...importPlan,
+      canConfirm: true,
+    });
+    skillHubApi.previewLocalMigration.mockResolvedValue({
+      ...importPlan,
+      classification: "duplicate_content",
+      action: "reuse_existing",
+      migrationHash: "move-hash",
+      blockReason: null,
+      requiresOwnershipConfirmation: true,
+      target: { ...importPlan.target, existingFolder: "central-skill" },
+    });
+    const wrapper = await mountPage();
+    await wrapper.get('[data-test="skill-import-local"]').trigger("click");
+    await flushPromises();
+    const button = (id: string) =>
+      document.body.querySelector<HTMLButtonElement>(`[data-test="${id}"]`);
+    expect(button("confirm-skill-import")).not.toBeNull();
+    button("skill-preview-mode-migration")!.click();
+    await flushPromises();
+    expect(skillHubApi.previewLocalMigration).toHaveBeenCalledExactlyOnceWith(
+      source,
+    );
+    expect(skillHubApi.cancelImportPreview).toHaveBeenCalledWith(
+      importPlan.planToken,
+    );
+    expect(button("confirm-skill-import")).toBeNull();
+    expect(document.body.textContent).toContain("复用已有中央 Skill");
+    expect(document.body.textContent).toContain("central-skill");
+    expect(document.body.textContent).toContain("管理权交接");
     wrapper.unmount();
   });
 

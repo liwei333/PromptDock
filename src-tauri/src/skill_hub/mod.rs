@@ -13,6 +13,7 @@ pub(crate) mod import_prepare;
 pub(crate) mod import_stage;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_switch;
+pub(crate) mod migration_preview;
 pub mod repositories;
 pub mod security;
 pub mod services;

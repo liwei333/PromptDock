@@ -225,6 +225,31 @@ impl SkillHubService {
         &self,
         source_path: String,
     ) -> Result<ImportPreviewPlanCore, AppError> {
+        let (baseline, inspection) = self.inspect_local_import(source_path).await?;
+        build_import_plan(&baseline, &inspection)
+    }
+
+    pub(crate) async fn preview_local_migration(
+        &self,
+        source_path: String,
+        control: &Path,
+    ) -> Result<super::migration_preview::MigrationPreview, AppError> {
+        let (baseline, inspection) = self.inspect_local_import(source_path).await?;
+        let import = build_import_plan(&baseline, &inspection)?;
+        super::migration_preview::build_migration_preview(
+            &self.repository,
+            control,
+            &baseline.library,
+            inspection.central_skills.as_deref().unwrap_or_default(),
+            import,
+        )
+        .await
+    }
+
+    async fn inspect_local_import(
+        &self,
+        source_path: String,
+    ) -> Result<(ImportBaseline, ImportSourceInspection), AppError> {
         let baseline = self.repository.import_baseline().await?;
         let inspection_baseline = baseline.clone();
         let config = self.config;
@@ -241,7 +266,7 @@ impl SkillHubService {
         })
         .await
         .map_err(|_| AppError::skill_hub("ROOT_UNVERIFIED", "本地 Skill 验证任务异常终止"))??;
-        build_import_plan(baseline, inspection)
+        Ok((baseline, inspection))
     }
 
     pub async fn preview_file(
@@ -550,8 +575,8 @@ fn inspect_import_source(
 }
 
 fn build_import_plan(
-    baseline: ImportBaseline,
-    inspection: ImportSourceInspection,
+    baseline: &ImportBaseline,
+    inspection: &ImportSourceInspection,
 ) -> Result<ImportPreviewPlanCore, AppError> {
     let fallback_occupied_folders = baseline
         .skills
@@ -578,7 +603,7 @@ fn build_import_plan(
         .and_then(|folder| central_skills.iter().find(|skill| skill.folder == folder));
     let (source, classification, existing, ownership, warnings) =
         if inspection.managed_folder.is_some() {
-            let source = source_summary_from_snapshot(&inspection, &inspection.snapshot);
+            let source = source_summary_from_snapshot(inspection, &inspection.snapshot);
             (
                 source,
                 ImportClassification::AlreadyManaged,
@@ -592,7 +617,7 @@ fn build_import_plan(
             )
         } else {
             let snapshot = &inspection.snapshot;
-            let source = source_summary_from_snapshot(&inspection, snapshot);
+            let source = source_summary_from_snapshot(inspection, snapshot);
             let duplicate = central_skills.iter().find(|skill| {
                 skill.manifest_hash.as_deref() == Some(snapshot.manifest_hash.as_str())
             });
@@ -665,7 +690,7 @@ fn build_import_plan(
         diff_manifests(source_files, target_files)
     };
     let target = ImportTargetSummary {
-        proposed_folder: inspection.folder,
+        proposed_folder: inspection.folder.clone(),
         existing_skill_id: existing
             .filter(|skill| !skill.id.is_empty())
             .map(|skill| skill.id.clone()),
@@ -691,8 +716,8 @@ fn build_import_plan(
         ownership,
         diff,
         warnings,
-        library_id: baseline.library.id,
-        library_identity: baseline.library.identity,
+        library_id: baseline.library.id.clone(),
+        library_identity: baseline.library.identity.clone(),
         baseline_hash,
     })
 }

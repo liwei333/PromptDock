@@ -99,7 +99,7 @@ pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppE
     })
 }
 
-fn file_identity(metadata: &fs::Metadata) -> String {
+pub(super) fn file_identity(metadata: &fs::Metadata) -> String {
     format!("handle:{}:{}", metadata.dev(), metadata.ino())
 }
 

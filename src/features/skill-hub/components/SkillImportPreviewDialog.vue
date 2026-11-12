@@ -13,17 +13,20 @@ import PdBadge from "@/components/ui/PdBadge.vue";
 import PdButton from "@/components/ui/PdButton.vue";
 import PdDialog from "@/components/ui/PdDialog.vue";
 import type {
+  LocalSkillPreviewMode,
   SkillHubError,
   SkillImportClassification,
   SkillImportDiffEntry,
   SkillImportPreviewPlan,
+  SkillMigrationPreview,
 } from "../types";
 
 const props = withDefaults(
   defineProps<{
     open: boolean;
     sourcePath?: string;
-    plan?: SkillImportPreviewPlan | null;
+    plan?: SkillImportPreviewPlan | SkillMigrationPreview | null;
+    mode?: LocalSkillPreviewMode;
     loading?: boolean;
     error?: SkillHubError | null;
     expired?: boolean;
@@ -34,6 +37,7 @@ const props = withDefaults(
   {
     sourcePath: "",
     plan: null,
+    mode: "copy",
     loading: false,
     error: null,
     expired: false,
@@ -45,14 +49,45 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   dismiss: [];
-  expired: [];
+  changeMode: [mode: LocalSkillPreviewMode];
+  expired: [planToken: string];
   confirm: [];
 }>();
 
+const copyPlan = computed(() =>
+  props.plan && "planToken" in props.plan ? props.plan : null,
+);
+const migration = computed(() =>
+  props.plan && "migrationHash" in props.plan ? props.plan : null,
+);
+
+const blockedMessages: Record<string, string> = {
+  ALREADY_MANAGED: "所选目录已经由中央库管理。",
+  NAME_CONFLICT: "中央库已有同名异内容的 Skill，请先处理名称冲突。",
+  FOLDER_CONFLICT: "目标目录已被占用，请先处理目录冲突。",
+  DUPLICATE_AMBIGUOUS: "中央库有多个内容相同的目录，请先处理重复项。",
+  DUPLICATE_UNVERIFIED: "相同内容的目标尚未通过索引和文件复核。",
+  SOURCE_UNVERIFIED: "无法验证来源目录及其完整文件清单。",
+  OVERLAPPING_ROOTS: "来源目录和中央库或应用数据目录的范围重叠。",
+};
+const migrationStatus = computed(() => {
+  const plan = migration.value;
+  if (!plan) return "";
+  if (plan.action === "publish_new") return "将发布新的中央 Skill";
+  if (plan.action === "reuse_existing") return "复用已有中央 Skill";
+  return blockedMessages[plan.blockReason ?? ""] ?? "迁移条件未满足。";
+});
+const targetFolder = computed(() =>
+  migration.value?.action === "reuse_existing"
+    ? migration.value.target.existingFolder
+    : props.plan?.target.proposedFolder,
+);
+
 const canConfirm = computed(
   () =>
-    props.plan?.canConfirm === true &&
-    props.plan.classification === "new" &&
+    props.mode === "copy" &&
+    copyPlan.value?.canConfirm === true &&
+    copyPlan.value.classification === "new" &&
     !props.loading &&
     !props.error &&
     !props.expired &&
@@ -127,15 +162,16 @@ function clearExpiryTimer(): void {
 
 function scheduleExpiry(): void {
   clearExpiryTimer();
-  if (!props.open || !props.plan || props.expired) return;
-  const remaining = props.plan.expiresAt - Date.now();
+  if (!props.open || !copyPlan.value || props.expired) return;
+  const { planToken, expiresAt } = copyPlan.value;
+  const remaining = expiresAt - Date.now();
   if (remaining <= 0) {
-    queueMicrotask(() => emit("expired"));
+    queueMicrotask(() => emit("expired", planToken));
     return;
   }
   expiryTimer = window.setTimeout(() => {
     expiryTimer = null;
-    emit("expired");
+    emit("expired", planToken);
   }, remaining);
 }
 
@@ -152,7 +188,13 @@ function focusCloseAction(): void {
 }
 
 watch(
-  () => [props.open, props.plan?.expiresAt, props.expired] as const,
+  () =>
+    [
+      props.open,
+      copyPlan.value?.planToken,
+      copyPlan.value?.expiresAt,
+      props.expired,
+    ] as const,
   () => scheduleExpiry(),
   { immediate: true },
 );
@@ -175,7 +217,9 @@ onBeforeUnmount(() => {
 <template>
   <PdDialog
     :open="open"
-    title="导入本地 Skill 预览"
+    :title="
+      mode === 'migration' ? '迁移本地 Skill 预览' : '导入本地 Skill 预览'
+    "
     description="核对本地文件与中央库的检查结果。"
     close-label="关闭导入本地 Skill 预览"
     :dismissible="!confirming"
@@ -183,6 +227,28 @@ onBeforeUnmount(() => {
     class="skill-import-dialog"
     @dismiss="$emit('dismiss')"
   >
+    <div
+      class="skill-import-footer-actions"
+      role="group"
+      aria-label="本地 Skill 处理方式"
+    >
+      <PdButton
+        size="sm"
+        data-test="skill-preview-mode-copy"
+        :aria-pressed="mode === 'copy'"
+        :disabled="confirming || confirmed || !!confirmError"
+        @click="$emit('changeMode', 'copy')"
+        >复制到中央库</PdButton
+      >
+      <PdButton
+        size="sm"
+        data-test="skill-preview-mode-migration"
+        :aria-pressed="mode === 'migration'"
+        :disabled="confirming || confirmed || !!confirmError"
+        @click="$emit('changeMode', 'migration')"
+        >预览迁移</PdButton
+      >
+    </div>
     <div ref="content" class="skill-import-preview" aria-live="polite">
       <section v-if="loading" class="skill-import-state" aria-busy="true">
         <LoaderCircle class="spin-icon" aria-hidden="true" />
@@ -223,14 +289,26 @@ onBeforeUnmount(() => {
         </div>
         <div class="skill-import-safety" role="status">
           <ShieldCheck aria-hidden="true" />
-          <strong v-if="confirmed">导入完成</strong>
+          <div v-if="migration">
+            <strong>{{ migrationStatus }}</strong>
+            <template v-if="migration.requiresOwnershipConfirmation">
+              <p>
+                中央副本通过校验并入库后，来源目录才可移入可恢复的备份位置。
+              </p>
+              <p>
+                执行前需确认来源管理权。其他工具正在管理此目录时，需先完成管理权交接。
+              </p>
+            </template>
+            <p>当前提供只读迁移预览。</p>
+          </div>
+          <strong v-else-if="confirmed">导入完成</strong>
           <strong v-else-if="confirming">正在导入 Skill</strong>
           <strong v-else-if="canConfirm"
             >确认后将完整复制到中央库，保留来源文件</strong
           >
           <strong
             v-else-if="
-              plan.canConfirm === false && plan.classification === 'new'
+              copyPlan?.canConfirm === false && plan.classification === 'new'
             "
           >
             当前平台仅支持导入预览
@@ -241,11 +319,19 @@ onBeforeUnmount(() => {
         <section class="skill-import-summary">
           <header>
             <div>
-              <span class="eyebrow">确定性导入计划</span>
+              <span class="eyebrow">{{
+                migration ? "迁移计划" : "确定性导入计划"
+              }}</span>
               <h3>{{ plan.source.name || plan.source.folder }}</h3>
               <p>{{ plan.source.description || "未提供描述" }}</p>
             </div>
-            <PdBadge :tone="classification?.tone ?? 'neutral'">
+            <PdBadge
+              v-if="migration"
+              :tone="migration.action === 'blocked' ? 'warning' : 'neutral'"
+            >
+              {{ migration.action === "blocked" ? "迁移受阻" : "迁移预览" }}
+            </PdBadge>
+            <PdBadge v-else :tone="classification?.tone ?? 'neutral'">
               {{ classification?.label }}
             </PdBadge>
           </header>
@@ -274,15 +360,15 @@ onBeforeUnmount(() => {
             <div>
               <dt>计划 hash</dt>
               <dd>
-                <code :title="plan.planHash">{{
-                  shortHash(plan.planHash)
+                <code :title="migration?.migrationHash ?? plan.planHash">{{
+                  shortHash(migration?.migrationHash ?? plan.planHash)
                 }}</code>
               </dd>
             </div>
             <div>
               <dt>建议目标</dt>
               <dd>
-                <code>{{ plan.target.proposedFolder }}</code>
+                <code>{{ targetFolder }}</code>
               </dd>
             </div>
             <div>

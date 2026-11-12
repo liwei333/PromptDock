@@ -3,12 +3,14 @@ import { computed, ref, watch } from "vue";
 
 import { skillHubApi, toSkillHubError } from "./api";
 import type {
+  LocalSkillPreviewMode,
   SkillDetail,
   SkillFilePreview,
   SkillHubError,
   SkillImportPreviewPlan,
   SkillLibrary,
   SkillListQuery,
+  SkillMigrationPreview,
   SkillScanReport,
   SkillRestorePreview,
   SkillSummary,
@@ -35,6 +37,8 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const previewError = ref<SkillHubError | null>(null);
   const lastScanReport = ref<SkillScanReport | null>(null);
   const importPreview = ref<SkillImportPreviewPlan | null>(null);
+  const migrationPreview = ref<SkillMigrationPreview | null>(null);
+  const importPreviewMode = ref<LocalSkillPreviewMode>("copy");
   const importPreviewOpen = ref(false);
   const importPreviewLoading = ref(false);
   const importPreviewExpired = ref(false);
@@ -268,7 +272,10 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     operationError.value = null;
   }
 
-  async function previewLocalImport(path: string): Promise<void> {
+  async function previewLocalImport(
+    path: string,
+    mode: LocalSkillPreviewMode = "copy",
+  ): Promise<void> {
     if (importConfirming.value) return;
     const request = ++latestImportPreviewRequest;
     const previousToken = importPreview.value?.planToken;
@@ -277,7 +284,9 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importPreviewExpired.value = false;
     importPreviewError.value = null;
     importPreviewSourcePath.value = path;
+    importPreviewMode.value = mode;
     importPreview.value = null;
+    migrationPreview.value = null;
     importConfirmed.value = false;
     importConfirmError.value = null;
     confirmationKey = null;
@@ -287,6 +296,12 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
         .catch(() => undefined);
     }
     try {
+      if (mode === "migration") {
+        const plan = await skillHubApi.previewLocalMigration(path);
+        if (request === latestImportPreviewRequest && importPreviewOpen.value)
+          migrationPreview.value = plan;
+        return;
+      }
       const plan = await skillHubApi.previewLocalImport(path);
       if (request !== latestImportPreviewRequest || !importPreviewOpen.value) {
         await skillHubApi
@@ -306,6 +321,18 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     }
   }
 
+  async function changeImportPreviewMode(
+    mode: LocalSkillPreviewMode,
+  ): Promise<void> {
+    if (
+      !importPreviewOpen.value ||
+      mode === importPreviewMode.value ||
+      confirmationKey
+    )
+      return;
+    await previewLocalImport(importPreviewSourcePath.value, mode);
+  }
+
   async function closeImportPreview(): Promise<void> {
     if (importConfirming.value) return;
     latestImportPreviewRequest += 1;
@@ -316,6 +343,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     importPreviewError.value = null;
     importPreviewSourcePath.value = "";
     importPreview.value = null;
+    migrationPreview.value = null;
     importConfirmed.value = false;
     importConfirmError.value = null;
     confirmationKey = null;
@@ -324,23 +352,26 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     }
   }
 
-  async function expireImportPreview(): Promise<void> {
+  async function expireImportPreview(token: string): Promise<void> {
     // A confirmed request may already have consumed the preview. Keep the
     // same request key available for a retry of that operation.
-    if (confirmationKey) return;
+    if (
+      confirmationKey ||
+      importPreviewMode.value !== "copy" ||
+      importPreview.value?.planToken !== token
+    )
+      return;
     latestImportPreviewRequest += 1;
-    const token = importPreview.value?.planToken;
     importPreviewLoading.value = false;
     importPreviewExpired.value = true;
-    if (token) {
-      await skillHubApi.cancelImportPreview(token).catch(() => undefined);
-    }
+    await skillHubApi.cancelImportPreview(token).catch(() => undefined);
   }
 
   async function confirmImport(): Promise<void> {
     const plan = importPreview.value;
     if (
       !importPreviewOpen.value ||
+      importPreviewMode.value !== "copy" ||
       !plan?.canConfirm ||
       plan.classification !== "new" ||
       importPreviewExpired.value ||
@@ -550,6 +581,8 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     previewError,
     lastScanReport,
     importPreview,
+    migrationPreview,
+    importPreviewMode,
     importPreviewOpen,
     importPreviewLoading,
     importPreviewExpired,
@@ -574,6 +607,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     scan,
     previewFile,
     previewLocalImport,
+    changeImportPreviewMode,
     closeImportPreview,
     expireImportPreview,
     confirmImport,

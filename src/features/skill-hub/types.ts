@@ -197,10 +197,7 @@ export type SkillImportDiff = {
   removed: SkillImportDiffEntry[];
 };
 
-export type SkillImportPreviewPlan = {
-  planToken: string;
-  canConfirm?: boolean;
-  expiresAt: number;
+type SkillLocalPreview = {
   planHash: string;
   source: SkillImportSource;
   classification: SkillImportClassification;
@@ -212,6 +209,24 @@ export type SkillImportPreviewPlan = {
   libraryIdentity: string;
   baselineHash: string;
 };
+
+export type SkillImportPreviewPlan = SkillLocalPreview & {
+  planToken: string;
+  canConfirm?: boolean;
+  expiresAt: number;
+};
+
+export type SkillMigrationPreview = SkillLocalPreview & {
+  migrationHash: string;
+  action: "publish_new" | "reuse_existing" | "blocked";
+  blockReason: string | null;
+  sourceParentPath: string | null;
+  sourceParentIdentity: string | null;
+  targetIdentity: string | null;
+  requiresOwnershipConfirmation: boolean;
+};
+
+export type LocalSkillPreviewMode = "copy" | "migration";
 
 export type ConfirmSkillImportResult = {
   operationId: string;

@@ -358,6 +358,26 @@ pub async fn skill_hub_preview_local_import(
 }
 
 #[tauri::command]
+pub(crate) async fn skill_hub_preview_local_migration(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: String,
+) -> CommandResult<super::migration_preview::MigrationPreview> {
+    if window.label() != "main" {
+        return Err(AppError::skill_hub("IMPORT_NOT_ALLOWED", "请在主窗口预览 Skill 迁移").into());
+    }
+    let _gate = state.skill_hub_mutation.lock().await;
+    let control = state
+        .database_path
+        .parent()
+        .ok_or_else(|| AppError::skill_hub("IMPORT_PUBLISH_IO", "无法访问应用数据目录"))?;
+    service(&state)
+        .preview_local_migration(path, control)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn skill_hub_confirm_import(
     app: AppHandle,
     window: WebviewWindow,

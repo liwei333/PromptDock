@@ -10,6 +10,7 @@ import type {
   SkillImportPreviewPlan,
   SkillLibrary,
   SkillListQuery,
+  SkillMigrationPreview,
   SkillScanReport,
   SkillRestorePreview,
   SkillSummary,
@@ -55,6 +56,10 @@ export const skillHubApi = {
     }),
   previewLocalImport: (path: string) =>
     invoke<SkillImportPreviewPlan>("skill_hub_preview_local_import", { path }),
+  previewLocalMigration: (path: string) =>
+    invoke<SkillMigrationPreview>("skill_hub_preview_local_migration", {
+      path,
+    }),
   confirmImport: (token: string, idempotencyKey: string) =>
     invoke<ConfirmSkillImportResult>("skill_hub_confirm_import", {
       token,

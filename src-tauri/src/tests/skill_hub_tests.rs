@@ -2318,6 +2318,7 @@ fn command_boundary_types_and_registered_command_names_are_stable() {
         "skill_hub_confirm_restore",
         "skill_hub_settle_restore",
         "skill_hub_preview_local_import",
+        "skill_hub_preview_local_migration",
         "skill_hub_cancel_import_preview",
     ] {
         assert_eq!(
@@ -2599,4 +2600,145 @@ async fn intermediate_swap_after_metadata_never_opens_external_directory() {
         "PATH_ESCAPE" | "SYMLINK_UNSUPPORTED"
     ));
     assert!(!error.to_string().contains("EXTERNAL_SECRET_BYTES"));
+}
+
+#[tokio::test]
+async fn migration_preview_binds_a_new_source_and_changes_when_the_parent_is_replaced() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let parent = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&control).unwrap();
+    write_skill(
+        &parent,
+        "local",
+        "name: Local\ndescription: Migrate safely",
+        "body",
+    );
+    let path = parent.join("local").display().to_string();
+    let database = Database::connect_path(control.join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    let before = sqlite_fact_counts(database.pool()).await;
+    let first = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.action,
+        crate::skill_hub::migration_preview::MigrationAction::PublishNew
+    );
+    assert_eq!(
+        first,
+        service
+            .preview_local_migration(path.clone(), &control)
+            .await
+            .unwrap()
+    );
+    assert_eq!(first.import.classification, ImportClassification::New);
+    assert!(first.source_parent_identity.is_some());
+
+    let moved_parent = root.join("old-external");
+    fs::rename(&parent, &moved_parent).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::rename(moved_parent.join("local"), parent.join("local")).unwrap();
+    let reparented = service
+        .preview_local_migration(path, &control)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.import.source.identity,
+        reparented.import.source.identity
+    );
+    assert_eq!(first.import.plan_hash, reparented.import.plan_hash);
+    assert_ne!(
+        first.source_parent_identity,
+        reparented.source_parent_identity
+    );
+    assert_ne!(first.migration_hash, reparented.migration_hash);
+    assert_eq!(before, sqlite_fact_counts(database.pool()).await);
+    assert!(!control.join("skill_hub").exists());
+    assert!(!library.join("local").exists());
+    write_skill(
+        &control,
+        "app-owned",
+        "name: App owned
+description: Outside migration scope",
+        "private",
+    );
+    let overlap = service
+        .preview_local_migration(control.join("app-owned").display().to_string(), &control)
+        .await
+        .unwrap();
+    assert_eq!(overlap.block_reason, Some("OVERLAPPING_ROOTS"));
+    let private_library = control.join("skill_hub/private-library");
+    fs::create_dir_all(&private_library).unwrap();
+    service
+        .configure_library(private_library.display().to_string())
+        .await
+        .unwrap();
+    let overlap = service
+        .preview_local_migration(parent.join("local").display().to_string(), &control)
+        .await
+        .unwrap();
+    assert_eq!(overlap.block_reason, Some("OVERLAPPING_ROOTS"));
+}
+
+#[tokio::test]
+async fn migration_preview_reuses_only_one_verified_index_and_blocks_conflicts_and_extra_entries() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let source = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&control).unwrap();
+    let contents = "name: Same\ndescription: Verified duplicate";
+    write_skill(&library, "managed", contents, "body");
+    write_skill(&source, "local", contents, "body");
+    let path = source.join("local").display().to_string();
+    let database = Database::connect_path(control.join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(database.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    let preview = || service.preview_local_migration(path.clone(), &control);
+    let unindexed = preview().await.unwrap();
+    assert_eq!(unindexed.block_reason, Some("DUPLICATE_UNVERIFIED"));
+    service.scan_library().await.unwrap();
+    let reuse = preview().await.unwrap();
+    assert_eq!(
+        reuse.action,
+        crate::skill_hub::migration_preview::MigrationAction::ReuseExisting
+    );
+    assert!(reuse.target_identity.is_some());
+    assert!(reuse.import.target.existing_skill_id.is_some());
+    assert!(reuse.requires_ownership_confirmation);
+
+    write_skill(&library, "second", contents, "body");
+    assert_eq!(
+        preview().await.unwrap().block_reason,
+        Some("DUPLICATE_AMBIGUOUS")
+    );
+    fs::remove_file(library.join("second/SKILL.md")).unwrap();
+    fs::remove_dir(library.join("second")).unwrap();
+    write_skill(&library, "second", contents, "other content");
+    assert_eq!(preview().await.unwrap().block_reason, Some("NAME_CONFLICT"));
+    fs::remove_file(library.join("second/SKILL.md")).unwrap();
+    fs::remove_dir(library.join("second")).unwrap();
+
+    fs::create_dir(source.join("local/empty-untracked")).unwrap();
+    let untracked = preview().await.unwrap();
+    assert_eq!(untracked.block_reason, Some("SOURCE_UNVERIFIED"));
+    assert!(source.join("local/empty-untracked").is_dir());
+    assert!(!control.join("skill_hub").exists());
 }
