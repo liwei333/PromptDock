@@ -72,6 +72,8 @@ struct StageOptions {
     fault: StageFault,
     #[cfg(test)]
     after_copy: Option<AfterCopyHook>,
+    #[cfg(all(test, target_os = "macos"))]
+    write_error_observer: Option<mpsc::Sender<i32>>,
     #[cfg(test)]
     before_publish: Option<BeforePublishHook>,
     #[cfg(test)]
@@ -90,6 +92,8 @@ impl StageOptions {
             fault: StageFault::None,
             #[cfg(test)]
             after_copy: None,
+            #[cfg(all(test, target_os = "macos"))]
+            write_error_observer: None,
             #[cfg(test)]
             before_publish: None,
             #[cfg(test)]
@@ -249,12 +253,7 @@ pub(crate) async fn checkpoint_import_staged_with_fault(
         operation_id,
         StageOptions {
             fault,
-            after_copy: None,
-            before_publish: None,
-            publish_barrier: None,
-            wait_for_publication: None,
-            signal_publication: None,
-            wait_after_publication: None,
+            ..StageOptions::normal()
         },
     )
     .await
@@ -277,13 +276,29 @@ where
         control_root,
         operation_id,
         StageOptions {
-            fault: StageFault::None,
             after_copy: Some(Arc::new(Mutex::new(Some(Box::new(hook))))),
-            before_publish: None,
-            publish_barrier: None,
-            wait_for_publication: None,
-            signal_publication: None,
-            wait_after_publication: None,
+            ..StageOptions::normal()
+        },
+    )
+    .await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn checkpoint_import_staged_observing_write_error(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control_root: &Path,
+    operation_id: &str,
+    observer: mpsc::Sender<i32>,
+) -> Result<ImportOperation, AppError> {
+    checkpoint_import_staged_inner(
+        service,
+        repository,
+        control_root,
+        operation_id,
+        StageOptions {
+            write_error_observer: Some(observer),
+            ..StageOptions::normal()
         },
     )
     .await
@@ -303,13 +318,8 @@ pub(crate) async fn checkpoint_import_staged_with_publish_barrier(
         control_root,
         operation_id,
         StageOptions {
-            fault: StageFault::None,
-            after_copy: None,
-            before_publish: None,
             publish_barrier: Some(barrier),
-            wait_for_publication: None,
-            signal_publication: None,
-            wait_after_publication: None,
+            ..StageOptions::normal()
         },
     )
     .await
@@ -329,22 +339,16 @@ pub(crate) async fn checkpoint_import_staged_with_race_role(
             published,
             release,
         } => StageOptions {
-            fault: StageFault::None,
-            after_copy: None,
-            before_publish: None,
             publish_barrier: Some(barrier),
-            wait_for_publication: None,
             signal_publication: Some(published),
             wait_after_publication: Some(release),
+            ..StageOptions::normal()
         },
         StageTestRaceRole::Loser { barrier, published } => StageOptions {
             fault: StageFault::Cleanup,
-            after_copy: None,
-            before_publish: None,
             publish_barrier: Some(barrier),
             wait_for_publication: Some(published),
-            signal_publication: None,
-            wait_after_publication: None,
+            ..StageOptions::normal()
         },
     };
     checkpoint_import_staged_inner(service, repository, control_root, operation_id, options).await
@@ -367,13 +371,8 @@ where
         control_root,
         operation_id,
         StageOptions {
-            fault: StageFault::None,
-            after_copy: None,
             before_publish: Some(Arc::new(Mutex::new(Some(Box::new(hook))))),
-            publish_barrier: None,
-            wait_for_publication: None,
-            signal_publication: None,
-            wait_after_publication: None,
+            ..StageOptions::normal()
         },
     )
     .await
@@ -953,6 +952,8 @@ fn copy_candidate_blocking(
                 &destination,
                 frozen,
                 options.fault,
+                #[cfg(all(test, target_os = "macos"))]
+                options.write_error_observer.as_ref(),
                 #[cfg(windows)]
                 Some((Path::new(&source.folder), &mut owned.identities)),
             )?;
@@ -1027,6 +1028,7 @@ fn copy_frozen_file(
     destination_root: &Dir,
     frozen: &FrozenSkillFile,
     fault: StageFault,
+    #[cfg(all(test, target_os = "macos"))] write_error_observer: Option<&mpsc::Sender<i32>>,
     #[cfg(windows)] mut ownership: Option<(&Path, &mut BTreeMap<std::path::PathBuf, String>)>,
 ) -> Result<(), AppError> {
     #[cfg(not(test))]
@@ -1092,7 +1094,15 @@ fn copy_frozen_file(
     if fault == StageFault::CopyWrite {
         return Err(staging_io());
     }
-    target.write_all(&bytes).map_err(|_| staging_io())?;
+    target.write_all(&bytes).map_err(|_error| {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(observer) = write_error_observer
+            && let Some(code) = _error.raw_os_error()
+        {
+            let _ = observer.send(code);
+        }
+        staging_io()
+    })?;
     target
         .set_permissions(permissions)
         .map_err(|_| staging_io())?;
@@ -1222,6 +1232,8 @@ pub(crate) fn copy_frozen_tree(
             destination,
             file,
             StageFault::None,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
             #[cfg(windows)]
             None,
         )?;

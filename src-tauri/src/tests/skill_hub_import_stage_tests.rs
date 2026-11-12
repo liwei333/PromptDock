@@ -60,6 +60,15 @@ async fn backed_up_fixture_with_folder(
     folder: &str,
     idempotency_key: &str,
 ) -> BackedUpFixture {
+    backed_up_fixture_with_source(root, folder, idempotency_key, |_| {}).await
+}
+
+async fn backed_up_fixture_with_source(
+    root: &Path,
+    folder: &str,
+    idempotency_key: &str,
+    setup_source: impl FnOnce(&Path),
+) -> BackedUpFixture {
     let library = root.join("library");
     let incoming = root.join("incoming");
     let control_root = root.join("control");
@@ -68,6 +77,7 @@ async fn backed_up_fixture_with_folder(
     fs::create_dir(&control_root).expect("control root");
     write_skill_named(&incoming, folder);
     let source = incoming.join(folder);
+    setup_source(&source);
 
     let database = Database::connect_path(root.join("promptdock.sqlite3"))
         .await
@@ -989,6 +999,263 @@ async fn copy_sync_and_checkpoint_faults_never_advance_database_and_retry_safely
         assert_eq!(events.len(), 3);
         assert_eq!(events[2].code, "IMPORT_STAGED");
     }
+}
+
+#[cfg(target_os = "macos")]
+struct MountedStagingImage {
+    backing: Option<tempfile::TempDir>,
+    mount: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl MountedStagingImage {
+    fn create() -> Self {
+        use std::process::Command;
+
+        let backing = tempdir().unwrap();
+        let image = backing.path().join("staging.dmg");
+        let mount = backing.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let created = Command::new("/usr/bin/hdiutil")
+            .args([
+                "create",
+                "-size",
+                "32m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "PromptDockStagingTest",
+            ])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let attached = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .arg(&mount)
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            attached.status.success(),
+            "{}",
+            String::from_utf8_lossy(&attached.stderr)
+        );
+        Self {
+            backing: Some(backing),
+            mount,
+        }
+    }
+
+    fn detach(&mut self) -> bool {
+        if self.backing.is_none() {
+            return true;
+        }
+        let detached = std::process::Command::new("/usr/bin/hdiutil")
+            .arg("detach")
+            .arg(&self.mount)
+            .status();
+        if detached.is_ok_and(|status| status.success()) {
+            self.backing.take();
+            return true;
+        }
+        let retained = self.backing.take().unwrap().keep();
+        eprintln!("test image still mounted at {}", retained.display());
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MountedStagingImage {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "creates and mounts an isolated test image using hdiutil"]
+async fn real_enospc_during_staging_recovers_after_freeing_disk_space() {
+    use std::io::Write;
+
+    use crate::skill_hub::{
+        import_publish::{commit_published_import, finalize_published_import, publish_import},
+        import_stage::checkpoint_import_staged_observing_write_error,
+        import_switch::checkpoint_import_switching,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    const FILE_BYTES: u64 = 2 * MIB;
+    const METADATA_HEADROOM: u64 = 256 * 1024;
+    let mut image = MountedStagingImage::create();
+    let mount = image.mount.canonicalize().unwrap();
+    assert_ne!(
+        file_identity(&mount).0,
+        file_identity(mount.parent().unwrap()).0
+    );
+    let volume = rustix::fs::statvfs(&mount).unwrap();
+    assert!(volume.f_blocks.saturating_mul(volume.f_frsize) <= 64 * MIB);
+    assert!(fs::read_dir(&mount).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with('.')
+    }));
+    let directory = tempfile::tempdir_in(&mount).unwrap();
+    let fixture = backed_up_fixture_with_source(
+        directory.path(),
+        "new-skill",
+        "real-enospc-staging",
+        |source| {
+            fs::write(
+                source.join("references/payload.bin"),
+                vec![0x5a; FILE_BYTES as usize],
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let id = &fixture.operation.id;
+    let source_before = tree_manifest(&fixture.source);
+    let journal = staged_path(&fixture).with_file_name("journal.json");
+    let history = (file_identity(&journal), fs::read(&journal).unwrap());
+    let events = fixture
+        .repository
+        .list_import_operation_events(id)
+        .await
+        .unwrap();
+    let filler_path = directory.path().join("disk-reservation");
+    let mut filler = fs::File::create(&filler_path).unwrap();
+    let block = [0x7b; 64 * 1024];
+    let fill_error = (0..=1024)
+        .find_map(|_| filler.write_all(&block).err())
+        .expect("dedicated volume reaches disk-full limit");
+    assert_eq!(
+        fill_error.raw_os_error(),
+        Some(rustix::io::Errno::NOSPC.raw_os_error())
+    );
+    let allocated = filler.metadata().unwrap().len();
+    filler
+        .set_len(allocated.checked_sub(METADATA_HEADROOM).unwrap())
+        .unwrap();
+    filler.sync_all().unwrap();
+    drop(filler);
+    let volume = rustix::fs::statvfs(&mount).unwrap();
+    let available = volume.f_bavail.saturating_mul(volume.f_frsize);
+    assert!(available < FILE_BYTES, "available={available}");
+    eprintln!(
+        "{fill_error}; staging in {} with {available} bytes free and a {FILE_BYTES}-byte source file",
+        directory.path().display()
+    );
+
+    let (observe, observed) = mpsc::channel();
+    let error = checkpoint_import_staged_observing_write_error(
+        &fixture.service,
+        &fixture.repository,
+        &fixture.control_root,
+        id,
+        observe,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "IMPORT_STAGING_IO");
+    let write_error = observed
+        .try_recv()
+        .expect("staging payload write returned a raw error");
+    assert_eq!(write_error, rustix::io::Errno::NOSPC.raw_os_error());
+    eprintln!("staging payload write returned ENOSPC ({write_error})");
+    assert_backed_up_with_two_events(&fixture).await;
+    assert_eq!(candidate_count(&fixture), 0);
+    assert!(!staged_path(&fixture).exists());
+    assert!(!fixture.library.join("new-skill").exists());
+    assert_eq!(tree_manifest(&fixture.source), source_before);
+    assert_eq!(
+        (file_identity(&journal), fs::read(&journal).unwrap()),
+        history
+    );
+    fixture.database.pool().close().await;
+
+    fs::remove_file(filler_path).unwrap();
+    let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(database.pool().clone());
+    let repo = SkillHubRepository::new(database.pool().clone());
+    let control = &fixture.control_root;
+    assert_eq!(
+        repo.get_import_operation(id).await.unwrap(),
+        Some(fixture.operation.clone())
+    );
+    assert_eq!(repo.list_import_operation_events(id).await.unwrap(), events);
+    checkpoint_import_staged(&service, &repo, control, id)
+        .await
+        .unwrap();
+    checkpoint_import_switching(&service, &repo, control, id)
+        .await
+        .unwrap();
+    publish_import(&service, &repo, control, id).await.unwrap();
+    commit_published_import(&service, &repo, control, id)
+        .await
+        .unwrap();
+    let settled = finalize_published_import(&service, &repo, control, id)
+        .await
+        .unwrap();
+    assert_eq!(settled.state, ImportOperationState::CleanupDone);
+    assert_eq!(
+        tree_manifest(&fixture.library.join("new-skill")),
+        source_before
+    );
+    assert_eq!(tree_manifest(&fixture.source), source_before);
+    assert_eq!(
+        (file_identity(&journal), fs::read(&journal).unwrap()),
+        history
+    );
+    let completed = repo.list_import_operation_events(id).await.unwrap();
+    assert_eq!(
+        completed
+            .iter()
+            .map(|event| event.code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "IMPORT_PREPARED",
+            "IMPORT_BACKED_UP",
+            "IMPORT_STAGED",
+            "IMPORT_SWITCHING",
+            "IMPORT_FS_VERIFIED",
+            "IMPORT_DB_COMMITTED",
+            "IMPORT_CLEANUP_DONE"
+        ]
+    );
+    assert_eq!(&completed[..events.len()], &events);
+    let indexed: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sh_skills), \
+                (SELECT count(*) FROM sh_skill_revisions), \
+                (SELECT count(*) FROM sh_skill_files)",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexed, (1, 1, 3));
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(database.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    database.pool().close().await;
+    drop(directory);
+    assert!(image.detach());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
