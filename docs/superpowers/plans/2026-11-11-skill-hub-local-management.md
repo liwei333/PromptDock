@@ -165,3 +165,10 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - macOS 26.4.1 arm64 全套 Rust 295/295、格式、Clippy 和差异检查通过。独立复审指出应在子进程启动前保存原事件与历史文件，补齐证据后复审通过。
 - Windows 增加显式运行的诊断 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline windows_ntfs_directory_flush_diagnostics -- --ignored --nocapture`。用标准用户在本地 NTFS `TEMP` 执行，比较后端现用句柄和以 `GENERIC_WRITE` 打开的同一目录，记录打开或刷新阶段的原始 Win32 错误码。诊断只验证调用和结果，进程退出、操作系统重启与断电持久性需要各自的证据。 [Microsoft FlushFileBuffers 访问要求](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
 - Windows 测试机 SSH 探测超时，诊断源码通过 Windows x64 后端交叉检查和 Clippy，原生标记为 `UNVERIFIED_WINDOWS_RUNTIME`。下一步用实际 Win32 结果决定目录持久化实现，再将进程中断矩阵应用于 Windows 后端。Windows 写入入口继续关闭。
+
+### 6h：Windows 后端进程中断验收入口
+
+- macOS 和 Windows 复用同一套进程中断用例，直接调用实际的备份、暂存、切换、发布、入库及启动恢复协调器。Windows 用例通过卷 GUID 路径及 NTFS 标识确认 `TEMP` 位于本地 NTFS，在测试编译中启用后端入口。正式 Windows 构建和用户确认入口继续关闭。 [Microsoft 卷 GUID 路径合同](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
+- 每个退出点使用独立的临时中央库、控制目录和文件型 SQLite。父进程核对退出前的事件、历史文件身份和字节、候选及目标树、来源文件与索引。未移动的操作等待确认，已移动的操作恢复到 `CLEANUP_DONE` 且只产生一条索引。用例记录每个退出点的实际目录并保留失败阶段的错误。
+- macOS Rust 全套 295 项通过，另外一个磁盘映像专项按原约定单独运行。格式、Clippy 和差异检查通过。Windows x64 后端测试与普通构建通过交叉检查，测试构建 Clippy 通过。Windows 测试机 SSH 仍超时，实际状态为 `UNVERIFIED_WINDOWS_RUNTIME`。
+- Windows 测试机可用后，在本地 NTFS `TEMP` 下运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline process_exit_preserves_publish_evidence_for_restart -- --ignored --nocapture`。暂存依赖的目录刷新是首个待验证的持久化门槛，需结合 6g 的原始错误码诊断处理。此用例覆盖后端协调器，Tauri 启动接线与确认界面仍需原生 App 验收。

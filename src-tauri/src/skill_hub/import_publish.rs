@@ -39,6 +39,11 @@ use super::{
 };
 use crate::domain::errors::AppError;
 
+// The Windows integration test drives the backend with isolated files. The
+// user-facing confirmation gate stays closed until native acceptance passes.
+pub(super) const FILESYSTEM_IMPORT_AVAILABLE: bool =
+    cfg!(any(target_os = "macos", all(windows, test)));
+
 const LIMIT: u64 = 2 * 1024 * 1024;
 const INTENT: &str = "publish-intent.json";
 const VERIFIED: &str = "fs-verified.json";
@@ -223,7 +228,7 @@ pub(crate) async fn publish_import_with_options(
         return Err(invalid());
     }
     // No other platform is allowed to silently substitute weaker rename semantics.
-    if !cfg!(target_os = "macos") {
+    if !FILESYSTEM_IMPORT_AVAILABLE {
         return Err(unsupported());
     }
     let operation = repository
@@ -356,7 +361,7 @@ pub(crate) async fn commit_published_import_after_read(
     if Uuid::parse_str(id).map_err(|_| invalid())?.to_string() != id {
         return Err(invalid());
     }
-    if !cfg!(target_os = "macos") {
+    if !FILESYSTEM_IMPORT_AVAILABLE {
         return Err(unsupported());
     }
     let operation = repository
@@ -392,7 +397,7 @@ pub(crate) async fn finalize_published_import(
     if Uuid::parse_str(id).map_err(|_| invalid())?.to_string() != id {
         return Err(invalid());
     }
-    if !cfg!(target_os = "macos") {
+    if !FILESYSTEM_IMPORT_AVAILABLE {
         return Err(unsupported());
     }
     let operation = repository

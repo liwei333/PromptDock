@@ -6,29 +6,32 @@ use tempfile::tempdir;
 use crate::skill_hub::{directory_move::rename_directory_noreplace, security::cap_identity};
 
 #[cfg(windows)]
-#[test]
-#[ignore = "NTFS runtime diagnostic; run explicitly on the Windows acceptance machine"]
-fn windows_ntfs_directory_flush_diagnostics() {
-    use std::{
-        io,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-        ptr::null_mut,
-    };
+pub(super) fn assert_local_ntfs_volume(volume_file: &fs::File) {
+    use std::{io, os::windows::io::AsRawHandle, ptr::null_mut};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW,
+        FILE_NAME_OPENED, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+        VOLUME_NAME_GUID,
     };
 
-    use crate::skill_hub::{
-        directory_move::create_windows_directory_noreplace, import_persistence::sync_dir,
-    };
+    let mut volume_path = vec![0_u16; 32_768];
+    // SAFETY: The file handle and writable UTF-16 buffer remain live for the call.
+    let path_len = unsafe {
+        GetFinalPathNameByHandleW(
+            volume_file.as_raw_handle(),
+            volume_path.as_mut_ptr(),
+            volume_path.len() as u32,
+            FILE_NAME_OPENED | VOLUME_NAME_GUID,
+        )
+    } as usize;
+    assert_ne!(
+        path_len,
+        0,
+        "TEMP must be on a local volume: {}",
+        io::Error::last_os_error()
+    );
+    assert!(path_len < volume_path.len());
+    assert!(String::from_utf16_lossy(&volume_path[..path_len]).starts_with(r"\\?\Volume{"));
 
-    let temp = tempdir().unwrap();
-    let parent = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
-    let candidate = create_windows_directory_noreplace(&parent, OsStr::new("candidate")).unwrap();
-    let payload = temp.path().join("candidate/SKILL.md");
-    fs::write(&payload, b"directory flush fixture").unwrap();
-    let volume_file = fs::File::open(&payload).unwrap();
     let mut filesystem = [0_u16; 32];
     // SAFETY: The file handle and writable UTF-16 buffer remain live for
     // the call. The unused optional outputs are null.
@@ -47,8 +50,29 @@ fn windows_ntfs_directory_flush_diagnostics() {
     assert_ne!(read_volume, 0, "{}", io::Error::last_os_error());
     let len = filesystem.iter().position(|&unit| unit == 0).unwrap();
     let filesystem = String::from_utf16(&filesystem[..len]).unwrap();
-    assert_eq!(filesystem, "NTFS", "TEMP must be on NTFS for this probe");
-    drop(volume_file);
+    assert_eq!(filesystem, "NTFS", "TEMP must be on NTFS for this test");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "NTFS runtime diagnostic; run explicitly on the Windows acceptance machine"]
+fn windows_ntfs_directory_flush_diagnostics() {
+    use std::{io, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    use crate::skill_hub::{
+        directory_move::create_windows_directory_noreplace, import_persistence::sync_dir,
+    };
+
+    let temp = tempdir().unwrap();
+    let parent = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let candidate = create_windows_directory_noreplace(&parent, OsStr::new("candidate")).unwrap();
+    let payload = temp.path().join("candidate/SKILL.md");
+    fs::write(&payload, b"directory flush fixture").unwrap();
+    assert_local_ntfs_volume(&fs::File::open(&payload).unwrap());
 
     let expected = cap_identity(&candidate.dir_metadata().unwrap());
     let report = |operation, result: io::Result<()>| match result {

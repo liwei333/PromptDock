@@ -5,8 +5,8 @@ use crate::domain::errors::AppError;
 use super::{
     domain::{ImportOperationFailure, ImportOperationState},
     import_publish::{
-        PublishOptions, commit_published_import, finalize_published_import,
-        publish_import_with_options,
+        FILESYSTEM_IMPORT_AVAILABLE, PublishOptions, commit_published_import,
+        finalize_published_import, publish_import_with_options,
     },
     repositories::SkillHubRepository,
     services::SkillHubService,
@@ -33,7 +33,7 @@ pub(crate) async fn recover_interrupted_imports(
     repository: &SkillHubRepository,
     control: &Path,
 ) -> Result<Vec<RecoveryResult>, AppError> {
-    if !cfg!(target_os = "macos") {
+    if !FILESYSTEM_IMPORT_AVAILABLE {
         return Ok(Vec::new());
     }
     let ids = repository.interrupted_import_ids().await?;
