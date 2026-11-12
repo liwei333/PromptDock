@@ -124,6 +124,12 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - **回归与独立复验**。Rust 283/283（含本节点 7 项）、前端 306/306（排除其他工作树），Clippy、格式、类型、打包及差异检查通过。独立复审发现未结束迁移路径重叠和已移动后的双边结算限制，修订后复审无剩余 P0/P1。
 - **覆盖边界**。原生验证覆盖正常移动、重扫、快照连续性和启动正向结算。反向回滚及反向结算由 Rust 文件和 SQLite 回归覆盖。当前实现支持 macOS 同卷移动，跨卷移动和 Windows 写入/原生端到端待完成，Windows 标记为 `UNVERIFIED_WINDOWS_RUNTIME`。受管理 Link 重建、Sync 来源更新及逐目标对账属于 A4。
 
+## macOS 本机先行交付
+
+- 从 `a303ba4` 构建 Apple Silicon release `.app`，以独立标识 `com.promptdock.skillhub.local` 安装到 `/Applications/PromptDock Skill Hub.app`。安装后签名检查通过，实际打开 Skill Hub 到「选择中央库」，由用户选定自己的目录。新库的 SQLite 已迁移到 13，完整性为 `ok`，外键违规为 0，初次启动无示例 Prompt 或 Skill。
+- 原 `/Applications/PromptDock.app` 为 1.1.5，原 SQLite 的迁移 7 为 `unlimited sticky pins`，当前 Skill Hub 源码中的迁移 7 为 `skill snapshots`，实际校验和不同。本机采用并行安装及独立数据目录。原 App 二进制和原 SQLite 的 SHA-256 安装前后一致，原库保留 13 条 Prompt。
+- 当前 macOS 版包含已实测的中央库浏览、Skill 导入、来源迁移、快照、恢复与回滚。整库位置移动当前支持同卷，整库跨卷搬迁仍待完成。按用户指定的顺序先交付 macOS，Windows 原生开发与验收后续推进。
+
 ## 节点 6：Windows 安全写入与原生验收
 
 ### 6a：排他目录改名与稳定版 Rust 身份读取
