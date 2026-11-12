@@ -114,3 +114,12 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - **macOS 原生证据**。在 macOS 26.4.1 arm64 的隔离 App 中，用系统选择器配置库和选择新父目录。确认前 SQLite 迁移表为零行，确认后显示新路径。重扫保留原修订、清单与快照。原路径清空，文件字节、库 inode、库 ID、Skill ID 和修订 ID 均经直接比对。最终构建另从隔离 SQLite 的待结算记录启动，核实旧路径存在无关目录时仍成功进入 `committed`，新路径持有原库 inode，旧路径的无关文件保留。两次 SQLite 完整性检查为 `ok`，外键违规为 0。使用独立应用标识 `com.promptdock.acceptance.relocation20261112` 与 `com.promptdock.acceptance.relocationfinal20261112`，中央库位于临时验收目录。
 - **回归与独立复验**。Rust 283/283（含本节点 7 项）、前端 306/306（排除其他工作树），Clippy、格式、类型、打包及差异检查通过。独立复审发现未结束迁移路径重叠和已移动后的双边结算限制，修订后复审无剩余 P0/P1。
 - **覆盖边界**。原生验证覆盖正常移动、重扫、快照连续性和启动正向结算。反向回滚及反向结算由 Rust 文件和 SQLite 回归覆盖。当前实现支持 macOS 同卷移动，跨卷移动和 Windows 写入/原生端到端待完成，Windows 标记为 `UNVERIFIED_WINDOWS_RUNTIME`。受管理 Link 重建、Sync 来源更新及逐目标对账属于 A4。
+
+## 节点 6：Windows 安全写入与原生验收
+
+### 6a：排他目录改名与稳定版 Rust 身份读取
+
+- **静态复验通过，Windows 原生未验收。** Windows 改名从已验证的父目录句柄打开来源并取得 `DELETE` 权限，拒绝共享删除并复核来源目录身份及重解析点。目标通过父目录句柄和单段 UTF-16 名称传入 `FileRenameInfo`，禁止覆盖和跨卷。macOS 继续通过 `NOREPLACE` 改名。稳定版 Windows Rust 的库根身份从无跟随的目录句柄读取。独立复审发现来源句柄共享删除问题，修正后通过静态核对。 [Microsoft FileRenameInfo 合同](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
+- **执行证据**。在 macOS 运行完整 Rust 套件，285/285 通过。发布专项 34/34，目录改名专项 2/2。格式、Clippy 和差异检查通过。在临时 crate 引用仓库实际的 `security.rs`、`directory_move.rs`、`import_persistence.rs` 和改名测试，`cargo check --target x86_64-pc-windows-msvc --tests --offline` 和同目标 Clippy 通过。旧安全模块在同一 Rust 1.92.0 目标编译时复现了 `std::fs::Metadata` 缺少 `dev` 和 `ino` 的错误。完整 Tauri crate 的 Windows 交叉检查停在 bundled SQLite C 编译，Mac 上的交叉环境缺少 Windows C 运行库头文件 `stdlib.h`。
+- **运行边界**。已配置的 Windows 测试机 SSH 探测超时。Windows 专项的共享占用、Junction、同卷排他改名和原生 App 均待实测，状态为 `UNVERIFIED_WINDOWS_RUNTIME`。Windows 写入开关保持关闭。
+- **下一验收点**。让 Windows 发布链路以可改名的来源句柄完成最终校验，处理候选目录只读句柄与 `DELETE` 权限的互斥。验证控制记录、暂存目录和最终目录的持久化顺序及重启对账，再联通确认、发布和收尾。在同一原生隔离库检查目标抢占、重解析点、共享占用、故障重开和旧 SQLite 记录保留。

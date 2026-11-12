@@ -7,14 +7,13 @@ use std::{
 #[cfg(target_os = "macos")]
 use std::{collections::BTreeSet, path::PathBuf};
 
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 use uuid::Uuid;
 
-use super::security::{cap_identity, is_link_like, same_cap_identity};
+use super::security::{
+    cap_identity, directory_path_identity, is_link_like, open_root_directory, same_cap_identity,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistenceError {
@@ -44,13 +43,17 @@ pub(crate) fn open_control_root(control_root: &Path) -> Result<Dir, PersistenceE
     if is_link_like(&root_metadata) || !root_metadata.is_dir() {
         return Err(PersistenceError::Invalid);
     }
-    let root = Dir::open_ambient_dir(control_root, ambient_authority())
-        .map_err(|_| PersistenceError::Io)?;
-    let opened_root_metadata = root.dir_metadata().map_err(|_| PersistenceError::Io)?;
-    if !opened_root_metadata.is_dir()
-        || format!("handle:{}:{}", root_metadata.dev(), root_metadata.ino())
-            != cap_identity(&opened_root_metadata)
-    {
+    let identity = directory_path_identity(control_root, &root_metadata)
+        .map_err(|_| PersistenceError::Invalid)?;
+    let root = open_root_directory(control_root).map_err(|error| {
+        if error.code() == "SYMLINK_UNSUPPORTED" {
+            PersistenceError::Invalid
+        } else {
+            PersistenceError::Io
+        }
+    })?;
+    let opened = root.dir_metadata().map_err(|_| PersistenceError::Io)?;
+    if !opened.is_dir() || cap_identity(&opened) != identity {
         return Err(PersistenceError::Invalid);
     }
     Ok(root)

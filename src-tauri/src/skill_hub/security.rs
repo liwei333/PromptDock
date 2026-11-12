@@ -4,7 +4,9 @@ use std::{
 };
 
 use cap_fs_ext::MetadataExt;
-use cap_std::{ambient_authority, fs::Dir};
+#[cfg(not(windows))]
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 
 use crate::domain::errors::AppError;
 
@@ -27,8 +29,8 @@ pub fn is_link_like(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     false
@@ -71,27 +73,17 @@ pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppE
     if !metadata.is_dir() {
         return Err(AppError::skill_hub("ROOT_UNVERIFIED", "所选路径不是目录"));
     }
+    let identity = directory_path_identity(&path, &metadata)?;
     let canonical_path = path
         .canonicalize()
         .map_err(|error| safe_io_error(&error, "中央库目录"))?;
-    let directory = Dir::open_ambient_dir(&canonical_path, ambient_authority())
-        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
-    let opened_metadata = directory
-        .dir_metadata()
-        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
-    if !opened_metadata.is_dir() || cap_identity(&opened_metadata) != file_identity(&metadata) {
-        return Err(AppError::skill_hub(
-            "ROOT_UNVERIFIED",
-            "中央库目录身份在验证期间发生变化",
-        ));
-    }
+    let directory = open_verified_root(&canonical_path, &identity)?;
     let mut entries = directory
         .entries()
         .map_err(|error| safe_io_error(&error, "中央库目录"))?;
     if let Some(entry) = entries.next() {
         entry.map_err(|error| safe_io_error(&error, "中央库目录"))?;
     }
-    let identity = cap_identity(&opened_metadata);
     Ok(ValidatedRoot {
         display_path,
         canonical_path,
@@ -99,8 +91,24 @@ pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppE
     })
 }
 
-pub(super) fn file_identity(metadata: &fs::Metadata) -> String {
-    format!("handle:{}:{}", metadata.dev(), metadata.ino())
+#[cfg(not(windows))]
+pub(super) fn directory_path_identity(
+    _path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<String, AppError> {
+    Ok(format!("handle:{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(super) fn directory_path_identity(
+    path: &Path,
+    _metadata: &fs::Metadata,
+) -> Result<String, AppError> {
+    let directory = open_root_directory(path)?;
+    let metadata = directory
+        .dir_metadata()
+        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+    Ok(cap_identity(&metadata))
 }
 
 pub fn cap_identity(metadata: &cap_std::fs::Metadata) -> String {
@@ -122,7 +130,7 @@ pub fn verify_stored_root(path: &Path, expected_identity: &str) -> Result<PathBu
     let canonical = path
         .canonicalize()
         .map_err(|error| safe_io_error(&error, "中央库目录"))?;
-    if file_identity(&metadata) != expected_identity {
+    if directory_path_identity(path, &metadata)? != expected_identity {
         return Err(AppError::skill_hub(
             "ROOT_UNVERIFIED",
             "中央库目录身份已变化，请重新选择",
@@ -132,8 +140,7 @@ pub fn verify_stored_root(path: &Path, expected_identity: &str) -> Result<PathBu
 }
 
 pub fn open_verified_root(path: &Path, expected_identity: &str) -> Result<Dir, AppError> {
-    let directory = Dir::open_ambient_dir(path, ambient_authority())
-        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+    let directory = open_root_directory(path)?;
     let metadata = directory
         .dir_metadata()
         .map_err(|error| safe_io_error(&error, "中央库目录"))?;
@@ -144,6 +151,41 @@ pub fn open_verified_root(path: &Path, expected_identity: &str) -> Result<Dir, A
         ));
     }
     Ok(directory)
+}
+
+#[cfg(not(windows))]
+pub(super) fn open_root_directory(path: &Path) -> Result<Dir, AppError> {
+    Dir::open_ambient_dir(path, ambient_authority())
+        .map_err(|error| safe_io_error(&error, "中央库目录"))
+}
+
+#[cfg(windows)]
+pub(super) fn open_root_directory(path: &Path) -> Result<Dir, AppError> {
+    use std::os::windows::fs::{MetadataExt as WindowsMetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(AppError::skill_hub(
+            "SYMLINK_UNSUPPORTED",
+            "中央库根目录不能是重解析点",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(AppError::skill_hub("ROOT_UNVERIFIED", "所选路径不是目录"));
+    }
+    Ok(Dir::from_std_file(file))
 }
 
 pub fn same_cap_identity(before: &cap_std::fs::Metadata, after: &cap_std::fs::Metadata) -> bool {

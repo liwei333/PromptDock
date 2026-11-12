@@ -1,4 +1,6 @@
 pub mod commands;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod directory_move;
 pub mod domain;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_backup;

@@ -17,3 +17,6 @@ mod skill_hub_tests;
 mod window_mode_tests;
 
 mod skill_hub_import_publish_tests;
+
+#[cfg(any(target_os = "macos", windows))]
+mod skill_hub_directory_move_tests;

@@ -17,7 +17,7 @@ use super::{
     import_persistence::open_or_create_dir,
     import_stage::verify_frozen_tree,
     repositories::SkillHubRepository,
-    security::{cap_identity, file_identity, open_verified_root, verify_stored_root},
+    security::{cap_identity, directory_path_identity, open_verified_root, verify_stored_root},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,16 +283,19 @@ fn has_ancestor_identity(path: &Path, identity: &str) -> Result<bool, &'static s
 
 fn is_in_control_tree(path: &Path, control_tree: &Path) -> Result<bool, &'static str> {
     match fs::metadata(control_tree) {
-        Ok(metadata) => has_ancestor_identity(path, &file_identity(&metadata)),
+        Ok(metadata) => {
+            let identity = directory_path_identity(control_tree, &metadata)
+                .map_err(|_| "SOURCE_UNVERIFIED")?;
+            has_ancestor_identity(path, &identity)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err("SOURCE_UNVERIFIED"),
     }
 }
 
 fn path_identity(path: &Path) -> Result<String, &'static str> {
-    fs::metadata(path)
-        .map(|metadata| file_identity(&metadata))
-        .map_err(|_| "SOURCE_UNVERIFIED")
+    let metadata = fs::metadata(path).map_err(|_| "SOURCE_UNVERIFIED")?;
+    directory_path_identity(path, &metadata).map_err(|_| "SOURCE_UNVERIFIED")
 }
 
 pub(super) fn open_child(path: &Path, identity: &str, folder: &str) -> Result<Dir, &'static str> {

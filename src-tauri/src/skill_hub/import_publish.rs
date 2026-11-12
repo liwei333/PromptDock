@@ -1,6 +1,9 @@
 //! New-only central publication. The write-ahead directory identity proves ownership after rename.
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", windows))]
+use super::directory_move::rename_directory_noreplace;
+
 #[cfg(target_os = "macos")]
 use super::import_persistence::{FileStamp, TreeStamps};
 
@@ -1097,8 +1100,13 @@ impl Context {
                 }
                 // The baseline read and rename are separate filesystem operations.
                 // RENAME_EXCL protects the target name from concurrent creation.
-                let result =
-                    exclusive_rename(&h.parent, folder, &h.library, options_fault(&options));
+                let result = exclusive_rename(
+                    &h.parent,
+                    folder,
+                    &intent.candidate_identity,
+                    &h.library,
+                    options_fault(&options),
+                );
                 match result {
                     Ok(()) => {}
                     Err(RenameError::Contended) => return Err(target_conflict()),
@@ -1342,52 +1350,39 @@ enum RenameError {
     Unsupported,
     Io,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn exclusive_rename(
     parent: &Dir,
     folder: &str,
+    identity: &str,
     library: &Dir,
     fault: RenameFault,
 ) -> Result<(), RenameError> {
-    let from = parent
-        .try_clone()
-        .map_err(|_| RenameError::Io)?
-        .into_std_file();
-    let to = library
-        .try_clone()
-        .map_err(|_| RenameError::Io)?
-        .into_std_file();
-    let rename = || {
-        rustix::fs::renameat_with(
-            &from,
-            folder,
-            &to,
-            folder,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )
-    };
+    use std::{ffi::OsStr, io::ErrorKind};
+
     #[cfg(test)]
-    let result = match fault {
-        RenameFault::Exdev => Err(rustix::io::Errno::XDEV),
-        RenameFault::Unsupported => Err(rustix::io::Errno::NOTSUP),
-        RenameFault::None => rename(),
-    };
+    match fault {
+        RenameFault::Exdev | RenameFault::Unsupported => return Err(RenameError::Unsupported),
+        RenameFault::None => {}
+    }
     #[cfg(not(test))]
-    let result = {
-        let _ = fault;
-        rename()
-    };
-    result.map_err(|error| match error {
-        rustix::io::Errno::EXIST | rustix::io::Errno::NOENT => RenameError::Contended,
-        rustix::io::Errno::XDEV
-        | rustix::io::Errno::NOTSUP
-        | rustix::io::Errno::NOSYS
-        | rustix::io::Errno::INVAL => RenameError::Unsupported,
-        _ => RenameError::Io,
+    let _ = fault;
+
+    let name = OsStr::new(folder);
+    rename_directory_noreplace(parent, name, identity, library, name).map_err(|error| {
+        match error.kind() {
+            ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::InvalidData => {
+                RenameError::Contended
+            }
+            ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
+                RenameError::Unsupported
+            }
+            _ => RenameError::Io,
+        }
     })
 }
-#[cfg(not(target_os = "macos"))]
-fn exclusive_rename(_: &Dir, _: &str, _: &Dir, _: RenameFault) -> Result<(), RenameError> {
+#[cfg(not(any(target_os = "macos", windows)))]
+fn exclusive_rename(_: &Dir, _: &str, _: &str, _: &Dir, _: RenameFault) -> Result<(), RenameError> {
     Err(RenameError::Unsupported)
 }
 fn invalid() -> AppError {
