@@ -22,7 +22,7 @@ use super::{
     },
     import_stage::{StagedCandidate, validate_candidate_path, verify_candidate_tree},
     import_switch::read_switching_evidence,
-    repositories::SkillHubRepository,
+    repositories::{SkillHubRepository, read_import_operation},
     security::{cap_identity, open_verified_root, verify_stored_root},
     services::SkillHubService,
 };
@@ -263,7 +263,10 @@ pub(crate) async fn publish_import_with_options(
         .await
         .map_err(|_| io())??;
     current_library(service, &operation).await?;
-    let evidence = context.clone().publish(service, options).await?;
+    let evidence = context
+        .clone()
+        .publish(service, repository, options)
+        .await?;
     // Re-open all historical evidence after filesystem durability and before the short DB transaction.
     let after = read_switching_evidence(control, &operation, &context.binding)
         .await
@@ -414,6 +417,75 @@ pub(crate) async fn finalize_published_import(
             evidence.recheck(&context)
         })
         .await
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn unpublished_migration_guard(
+    service: &SkillHubService,
+    control: &Path,
+    operation: ImportOperation,
+) -> Result<impl Fn() -> Result<(), AppError> + Send, AppError> {
+    let context = Context::load(service, control, operation).await?;
+    Ok(move || {
+        let handles = context.handles()?;
+        let folder = &context.binding.source.folder;
+        let candidate = entry_identity(&handles.parent, folder)?.ok_or_else(target_conflict)?;
+        let intent = context.intent(&handles)?;
+        let target = entry_identity(&handles.library, folder)?;
+        if let Some((intent, _)) = intent {
+            if candidate != intent.candidate_identity {
+                return Err(target_conflict());
+            }
+        } else {
+            if target.is_some() {
+                return Err(target_conflict());
+            }
+            let tree = open_or_create_dir(&handles.parent, folder, false).map_err(map_io)?;
+            if directory_identity(&tree)? != candidate {
+                return Err(invalid());
+            }
+            verify_candidate_tree(&tree, &context.binding.source).map_err(|_| invalid())?;
+        }
+        if target.as_ref() == Some(&candidate)
+            || entry_identity(&handles.library, folder)? != target
+            || entry_identity(&handles.parent, folder)?.as_ref() != Some(&candidate)
+        {
+            return Err(target_conflict());
+        }
+        // A persisted completion marker conflicts with any claim that the
+        // operation is still safe to stop before publication.
+        match handles.journal.symlink_metadata(VERIFIED) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(invalid()),
+        }
+        context.check_handles(&handles)
+    })
+}
+
+async fn lock_migration_publication(
+    repository: &SkillHubRepository,
+    operation: &ImportOperation,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Sqlite>>, AppError> {
+    let migration: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sh_skill_migrations WHERE id = ?)")
+            .bind(&operation.id)
+            .fetch_one(repository.pool())
+            .await?;
+    if !migration {
+        return Ok(None);
+    }
+    let mut tx = repository.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sh_skill_migrations WHERE id = ? AND ended_at IS NULL)",
+    )
+    .bind(&operation.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let current = read_import_operation(&mut *tx, &operation.id).await?;
+    if !active || current.as_ref() != Some(operation) {
+        return Err(conflict());
+    }
+    Ok(Some(tx))
 }
 
 async fn current_library(
@@ -886,6 +958,7 @@ impl Context {
     async fn publish(
         self,
         service: &SkillHubService,
+        repository: &SkillHubRepository,
         options: PublishOptions,
     ) -> Result<Evidence, AppError> {
         let preflight = self.clone();
@@ -897,7 +970,7 @@ impl Context {
         let options = {
             let mut options = options;
             if let Some(hook) = options.after_staged_check.take() {
-                hook();
+                tokio::task::spawn_blocking(hook).await.map_err(|_| io())?;
             }
             options
         };
@@ -908,7 +981,11 @@ impl Context {
         } else {
             Ok(())
         };
+        let publication_lock = lock_migration_publication(repository, &self.operation).await?;
         tokio::task::spawn_blocking(move || {
+            // A cancelled caller cannot release the writer lock while this
+            // worker still has permission to move a migration directory.
+            let _publication_lock = publication_lock;
             self.finish_publish(h, intent, candidate, options, baseline)
         })
         .await

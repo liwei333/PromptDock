@@ -41,13 +41,14 @@ struct MigrationRow {
     state: String,
     ownership_confirmed: bool,
     approved_at: i64,
+    ended_at: Option<i64>,
     central_skill_id: Option<String>,
     central_revision_id: Option<String>,
     central_identity: Option<String>,
 }
 
 const MIGRATION_ROW: &str =
-    "SELECT plan_hash, source_identity, library_id, plan_json, state, ownership_confirmed, approved_at,
+    "SELECT plan_hash, source_identity, library_id, plan_json, state, ownership_confirmed, approved_at, ended_at,
             central_skill_id, central_revision_id, central_identity
      FROM sh_skill_migrations WHERE id = ?";
 
@@ -116,6 +117,7 @@ pub(crate) async fn confirm_central_migration(
             persisted
         }
     };
+    require_active(&row)?;
     let plan = decode(&row)?;
     if plan.migration_hash != approved_hash || plan.import.source.display_path != source_path {
         return Err(conflict());
@@ -131,7 +133,7 @@ pub(crate) async fn confirm_central_migration(
                 None if row.state == "approved" => {
                     revalidate_preview(service, control, &plan).await?;
                     let created = repository
-                        .create_import_operation(request.clone())
+                        .create_migration_import_operation(request.clone(), &plan.migration_hash)
                         .await?
                         .operation;
                     check_child(&request, &created)?;
@@ -449,6 +451,7 @@ async fn record_verified_target(
         .bind(id)
         .fetch_one(&mut *transaction)
         .await?;
+    require_active(&current)?;
     if current.plan_json != approved.plan_json || decode(&current)? != proof.plan {
         return Err(conflict());
     }
@@ -555,3 +558,15 @@ fn stale() -> AppError {
 }
 
 pub(crate) mod archive;
+
+fn require_active(row: &MigrationRow) -> Result<(), AppError> {
+    if row.ended_at.is_some() {
+        return Err(AppError::skill_hub(
+            "MIGRATION_ENDED",
+            "原迁移已结束，请重新预览",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) mod end;

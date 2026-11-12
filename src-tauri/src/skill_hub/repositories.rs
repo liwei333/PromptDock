@@ -33,12 +33,50 @@ impl SkillHubRepository {
         &self,
         request: NewImportOperation,
     ) -> Result<ImportOperationCreateOutcome, AppError> {
+        self.create_import_operation_bound(request, None).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn create_migration_import_operation(
+        &self,
+        request: NewImportOperation,
+        migration_hash: &str,
+    ) -> Result<ImportOperationCreateOutcome, AppError> {
+        self.create_import_operation_bound(request, Some(migration_hash))
+            .await
+    }
+
+    async fn create_import_operation_bound(
+        &self,
+        request: NewImportOperation,
+        migration_hash: Option<&str>,
+    ) -> Result<ImportOperationCreateOutcome, AppError> {
         request.validate()?;
         let now = Utc::now().timestamp_millis();
         let source_manifest_json = serde_json::to_string(&request.binding.source_manifest)?;
         let baseline_manifest_json = serde_json::to_string(&request.binding.baseline_manifest)?;
         let recovery_metadata_json = serde_json::to_string(&request.recovery_metadata)?;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = if migration_hash.is_some() {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            self.pool.begin().await?
+        };
+        if let Some(hash) = migration_hash {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sh_skill_migrations
+                 WHERE id = ? AND plan_hash = ? AND state = 'approved' AND ended_at IS NULL)",
+            )
+            .bind(&request.id)
+            .bind(hash)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !active {
+                return Err(AppError::skill_hub(
+                    "MIGRATION_CONFLICT",
+                    "迁移批准已变化，请重新预览",
+                ));
+            }
+        }
         let insert = sqlx::query(
             "INSERT INTO sh_import_operations (id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, created_at, updated_at) VALUES (?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?) ON CONFLICT DO NOTHING",
         )
@@ -1141,7 +1179,7 @@ fn import_index_conflict() -> AppError {
     AppError::skill_hub("IMPORT_INDEX_CONFLICT", "导入操作或 Skill 索引已发生变化")
 }
 
-async fn transition_import_operation_in(
+pub(super) async fn transition_import_operation_in(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     operation_id: &str,
     request: ImportOperationTransition,

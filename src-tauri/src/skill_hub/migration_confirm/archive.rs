@@ -12,10 +12,10 @@ use crate::skill_hub::{
 };
 
 #[derive(sqlx::FromRow)]
-struct ArchiveRow {
+pub(super) struct ArchiveRow {
     plan_hash: String,
     archive_name: String,
-    state: String,
+    pub(super) state: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,8 +58,10 @@ pub(crate) async fn recover_migration_archives(
 ) -> Result<Vec<RecoveryResult>, AppError> {
     use sqlx::Row;
     let rows = sqlx::query(
-        "SELECT migration_id, state FROM sh_skill_migration_archives
-         WHERE state IN ('prepared', 'restoring') ORDER BY prepared_at, migration_id",
+        "SELECT a.migration_id, a.state FROM sh_skill_migration_archives a
+         JOIN sh_skill_migrations m ON m.id = a.migration_id
+         WHERE m.ended_at IS NULL AND a.state IN ('prepared', 'restoring')
+         ORDER BY a.prepared_at, a.migration_id",
     )
     .fetch_all(repo.pool())
     .await?;
@@ -117,6 +119,7 @@ async fn move_source(
         .bind(id)
         .fetch_one(&mut *transaction)
         .await?;
+    super::require_active(&row)?;
     let plan = decode(&row)?;
     let archive = load_archive(&mut transaction, id)
         .await?
@@ -278,6 +281,7 @@ async fn persist_direction(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(conflict)?;
+    super::require_active(&row)?;
     decode(&row)?;
     if row.state != "central_verified" {
         return Err(conflict());
@@ -330,7 +334,7 @@ async fn persist_direction(
     Ok(())
 }
 
-async fn load_archive(
+pub(super) async fn load_archive(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
 ) -> Result<Option<ArchiveRow>, AppError> {
@@ -338,7 +342,11 @@ async fn load_archive(
         .bind(id).fetch_optional(conn).await?)
 }
 
-fn check_archive(archive: &ArchiveRow, row: &MigrationRow, name: &str) -> Result<(), AppError> {
+pub(super) fn check_archive(
+    archive: &ArchiveRow,
+    row: &MigrationRow,
+    name: &str,
+) -> Result<(), AppError> {
     if row.state != "central_verified"
         || archive.plan_hash != row.plan_hash
         || archive.archive_name != name

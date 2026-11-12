@@ -237,6 +237,11 @@ async fn migration_archive_schema_upgrade_preserves_a_real_v10_restore_preparati
     assert_restore_preparation_upgrade(10).await;
 }
 
+#[tokio::test]
+async fn migration_termination_schema_upgrade_preserves_a_real_v11_restore_preparation() {
+    assert_restore_preparation_upgrade(11).await;
+}
+
 async fn assert_restore_preparation_upgrade(version: u32) {
     use crate::skill_hub::snapshots::restore_apply::execution::execute_skill_restore;
     let temp = tempdir().unwrap();
@@ -406,7 +411,7 @@ async fn assert_snapshot_upgrade(version: u32) {
     assert_eq!(&migrated[..version as usize], version_checksums);
     assert_eq!(
         migrated.iter().map(|row| row.0).collect::<Vec<_>>(),
-        (1..=11).collect::<Vec<_>>()
+        (1..=12).collect::<Vec<_>>()
     );
     let body: String = sqlx::query_scalar("SELECT body FROM prompts WHERE id = 'legacy-prompt'")
         .fetch_one(pool)

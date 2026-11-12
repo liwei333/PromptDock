@@ -1254,7 +1254,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     );
     assert_eq!(&v7_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        11
+        12
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
@@ -3003,6 +3003,7 @@ async fn migration_archive_recovers_both_directions_and_preserves_occupied_names
                 recover_migration_archives, restore_migration_source,
             },
             confirm_central_migration,
+            end::end_migration,
         },
         repositories::SkillHubRepository,
     };
@@ -3101,6 +3102,14 @@ async fn migration_archive_recovers_both_directions_and_preserves_occupied_names
     );
     assert!(!original.exists());
     assert_eq!(fs::metadata(&archive).unwrap().ino(), inode);
+    assert_eq!(
+        end_migration(&service, &repo, &control, &id)
+            .await
+            .unwrap_err()
+            .code(),
+        "MIGRATION_RECOVERY_REQUIRED"
+    );
+
     drop(repo);
     drop(service);
     db.close().await;
@@ -3159,6 +3168,15 @@ async fn migration_archive_recovers_both_directions_and_preserves_occupied_names
         .unwrap(),
         "restored"
     );
+    let service = SkillHubService::new(db.pool().clone());
+    end_migration(&service, &repo, &control, &id).await.unwrap();
+    assert_eq!(
+        archive_migration_source(&repo, &id)
+            .await
+            .unwrap_err()
+            .code(),
+        "MIGRATION_ENDED"
+    );
     assert!(
         sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(db.pool())
@@ -3166,4 +3184,291 @@ async fn migration_archive_recovers_both_directions_and_preserves_occupied_names
             .unwrap()
             .is_empty()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn migration_end_preserves_external_edits_and_releases_source_atomically() {
+    use crate::skill_hub::{
+        migration_confirm::{confirm_central_migration, end::end_migration},
+        repositories::SkillHubRepository,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let parent = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&control).unwrap();
+    write_skill(
+        &parent,
+        "local",
+        "name: Local\ndescription: Migration",
+        "body",
+    );
+    let source = parent.join("local");
+    let inode = fs::metadata(&source).unwrap().ino();
+    let path = source.display().to_string();
+    let db = Database::connect_path(control.join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(db.pool().clone());
+    let repo = SkillHubRepository::new(db.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    let preview = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "CREATE TRIGGER stop_child BEFORE INSERT ON sh_import_operation_events
+        WHEN NEW.code = 'IMPORT_BACKED_UP' BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        confirm_central_migration(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &preview.migration_hash,
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        repo.get_import_operation(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .as_str(),
+        "prepared"
+    );
+    sqlx::query("DROP TRIGGER stop_child")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    write_skill(
+        &parent,
+        "local",
+        "name: Local\ndescription: Migration",
+        "external edit",
+    );
+    let edited = fs::read(source.join("SKILL.md")).unwrap();
+    sqlx::query(
+        "CREATE TRIGGER stop_end BEFORE UPDATE OF ended_at ON sh_skill_migrations
+        BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        end_migration(&service, &repo, &control, &id)
+            .await
+            .unwrap_err()
+            .code(),
+        "DATABASE_ERROR"
+    );
+    assert_eq!(
+        repo.get_import_operation(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .as_str(),
+        "prepared"
+    );
+    sqlx::query("DROP TRIGGER stop_end")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    end_migration(&service, &repo, &control, &id).await.unwrap();
+    end_migration(&service, &repo, &control, &id).await.unwrap();
+    assert_eq!(
+        repo.get_import_operation(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .as_str(),
+        "cancelled"
+    );
+    assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), edited);
+    assert_eq!(fs::metadata(&source).unwrap().ino(), inode);
+    assert!(!library.join("local").exists());
+    let new_plan = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    let new_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        confirm_central_migration(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &preview.migration_hash,
+            true
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "MIGRATION_ENDED"
+    );
+    confirm_central_migration(
+        &service,
+        &repo,
+        &control,
+        &new_id,
+        &path,
+        &new_plan.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(library.join("local/SKILL.md")).unwrap(), edited);
+    assert_eq!(fs::metadata(&source).unwrap().ino(), inode);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn migration_end_distinguishes_staged_from_published_switching() {
+    use crate::skill_hub::{
+        import_publish::{PublishFault, PublishOptions, publish_import_with_options},
+        import_switch::checkpoint_import_switching,
+        migration_confirm::{confirm_central_migration, end::end_migration},
+        repositories::SkillHubRepository,
+    };
+    for moved in [false, true] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let library = root.join("library");
+        let parent = root.join("external");
+        let control = root.join("control");
+        fs::create_dir(&library).unwrap();
+        fs::create_dir(&control).unwrap();
+        write_skill(
+            &parent,
+            "local",
+            "name: Local\ndescription: Migration",
+            "body",
+        );
+        let path = parent.join("local").display().to_string();
+        let db = Database::connect_path(control.join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let service = SkillHubService::new(db.pool().clone());
+        let repo = SkillHubRepository::new(db.pool().clone());
+        service
+            .configure_library(library.display().to_string())
+            .await
+            .unwrap();
+        let preview = service
+            .preview_local_migration(path.clone(), &control)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "CREATE TRIGGER stop_switch BEFORE INSERT ON sh_import_operation_events
+            WHEN NEW.code = 'IMPORT_SWITCHING' BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            confirm_central_migration(
+                &service,
+                &repo,
+                &control,
+                &id,
+                &path,
+                &preview.migration_hash,
+                true
+            )
+            .await
+            .is_err()
+        );
+        sqlx::query("DROP TRIGGER stop_switch")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        checkpoint_import_switching(&service, &repo, &control, &id)
+            .await
+            .unwrap();
+        if moved {
+            assert!(
+                publish_import_with_options(
+                    &service,
+                    &repo,
+                    &control,
+                    &id,
+                    PublishOptions {
+                        fault: Some(PublishFault::AfterRename),
+                        ..PublishOptions::default()
+                    },
+                )
+                .await
+                .is_err()
+            );
+            assert!(end_migration(&service, &repo, &control, &id).await.is_err());
+            assert_eq!(
+                repo.get_import_operation(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .as_str(),
+                "switching"
+            );
+            assert!(library.join("local/SKILL.md").is_file());
+        } else {
+            let (reached, reached_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let publish = publish_import_with_options(
+                &service,
+                &repo,
+                &control,
+                &id,
+                PublishOptions {
+                    after_staged_check: Some(Box::new(move || {
+                        reached.send(()).unwrap();
+                        release_rx
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                    })),
+                    ..PublishOptions::default()
+                },
+            );
+            let cancel = async {
+                reached_rx.await.unwrap();
+                let result = end_migration(&service, &repo, &control, &id).await;
+                release.send(()).unwrap();
+                result
+            };
+            let (published, ended) = tokio::join!(publish, cancel);
+            ended.unwrap();
+            assert!(published.is_err());
+            assert_eq!(
+                repo.get_import_operation(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .as_str(),
+                "cancelled"
+            );
+            assert!(!library.join("local").exists());
+        }
+        assert!(parent.join("local/SKILL.md").is_file());
+    }
 }
