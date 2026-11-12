@@ -14,6 +14,8 @@ pub(crate) mod import_stage;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod import_switch;
 #[cfg(target_os = "macos")]
+pub(crate) mod library_relocation;
+#[cfg(target_os = "macos")]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod migration_confirm;
 pub(crate) mod migration_preview;

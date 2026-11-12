@@ -3318,6 +3318,7 @@ button.sticky-row:disabled {
 
 .skill-migration-toolbar {
   display: flex;
+  gap: 8px;
   justify-content: flex-end;
 }
 

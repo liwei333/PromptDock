@@ -32,6 +32,10 @@ const {
     skillHubApi: {
       getLibrary: vi.fn(),
       configureLibrary: vi.fn(),
+      relocationStatus: vi.fn(),
+      previewRelocation: vi.fn(),
+      confirmRelocation: vi.fn(),
+      settleRelocation: vi.fn(),
       scanLibrary: vi.fn(),
       listSkills: vi.fn(),
       getSkill: vi.fn(),
@@ -234,6 +238,10 @@ describe("Skill Hub A1 page", () => {
     skillHubApi.listSkills.mockResolvedValue(skills);
     skillHubApi.getSkill.mockResolvedValue(detail);
     skillHubApi.configureLibrary.mockResolvedValue(library);
+    skillHubApi.relocationStatus.mockResolvedValue({
+      supported: false,
+      pending: null,
+    });
     skillHubApi.scanLibrary.mockResolvedValue({
       jobId: "job-1",
       validCount: 1,
@@ -878,6 +886,97 @@ describe("Skill Hub A1 page", () => {
     expect(wrapper.find('[data-test="skill-file-SKILL.md"]').exists()).toBe(
       true,
     );
+    wrapper.unmount();
+  });
+
+  it("previews the old and new central paths before moving the library", async () => {
+    const plan = {
+      libraryId: library.id,
+      originalPath: library.canonicalPath,
+      destinationParent: "/private/tmp/new",
+      destinationPath: "/private/tmp/new/中央技能库",
+      planHash: "a".repeat(64),
+    };
+    skillHubApi.getLibrary.mockResolvedValue(library);
+    skillHubApi.relocationStatus.mockResolvedValue({
+      supported: true,
+      pending: null,
+    });
+    chooseSkillLibraryDirectory.mockResolvedValue(plan.destinationParent);
+    skillHubApi.previewRelocation.mockResolvedValue(plan);
+    skillHubApi.confirmRelocation.mockResolvedValue(undefined);
+    const wrapper = await mountPage();
+    await wrapper
+      .get('[data-test="skill-library-relocation"]')
+      .trigger("click");
+    await flushPromises();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      plan.originalPath,
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      plan.destinationPath,
+    );
+    expect(skillHubApi.configureLibrary).not.toHaveBeenCalled();
+    expect(skillHubApi.confirmRelocation).not.toHaveBeenCalled();
+    skillHubApi.getLibrary.mockResolvedValue({
+      ...library,
+      displayPath: plan.destinationPath,
+      canonicalPath: plan.destinationPath,
+    });
+    (
+      document.querySelector(
+        '[data-test="skill-relocation-confirm"]',
+      ) as HTMLButtonElement
+    ).click();
+    await flushPromises();
+    expect(skillHubApi.confirmRelocation).toHaveBeenCalledWith(
+      plan.destinationParent,
+      plan.planHash,
+    );
+    expect(
+      wrapper.get<HTMLInputElement>('[data-test="skill-library-path"]').element
+        .value,
+    ).toBe(plan.destinationPath);
+    wrapper.unmount();
+  });
+
+  it("loads a persisted central library move and explicitly resumes it", async () => {
+    const pending = {
+      id: "move-1",
+      rollbackRequested: false,
+      libraryId: library.id,
+      originalPath: library.canonicalPath,
+      destinationParent: "/private/tmp/new",
+      destinationPath: "/private/tmp/new/中央技能库",
+      planHash: "b".repeat(64),
+    };
+    skillHubApi.relocationStatus.mockResolvedValue({
+      supported: true,
+      pending,
+    });
+    skillHubApi.settleRelocation.mockResolvedValue(undefined);
+    const wrapper = await mountPage();
+    const trigger = wrapper.get('[data-test="skill-library-relocation"]');
+    expect(trigger.text()).toContain("处理中央库迁移");
+    await trigger.trigger("click");
+    await flushPromises();
+    expect(chooseSkillLibraryDirectory).not.toHaveBeenCalled();
+    expect(skillHubApi.settleRelocation).not.toHaveBeenCalled();
+    skillHubApi.relocationStatus.mockResolvedValue({
+      supported: true,
+      pending: null,
+    });
+    (
+      document.querySelector(
+        '[data-test="skill-relocation-confirm"]',
+      ) as HTMLButtonElement
+    ).click();
+    await flushPromises();
+    expect(skillHubApi.settleRelocation).toHaveBeenCalledWith(
+      pending.id,
+      "resume",
+    );
+    expect(trigger.text()).toContain("移动中央库");
     wrapper.unmount();
   });
 });

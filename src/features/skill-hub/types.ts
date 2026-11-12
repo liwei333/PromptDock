@@ -252,3 +252,17 @@ export type SkillMigrationSummary = {
     | "restored";
   currentLibrary: boolean;
 };
+
+export interface SkillRelocationPlan {
+  libraryId: string;
+  originalPath: string;
+  destinationParent: string;
+  destinationPath: string;
+  planHash: string;
+}
+
+export interface SkillRelocationStatus {
+  supported: boolean;
+  pending:
+    (SkillRelocationPlan & { id: string; rollbackRequested: boolean }) | null;
+}

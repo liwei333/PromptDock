@@ -602,3 +602,39 @@ pub(crate) struct CandidateScan {
     pub error_code: Option<&'static str>,
     pub error_message: Option<String>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelocationPlan {
+    pub library_id: String,
+    pub original_path: String,
+    pub destination_parent: String,
+    pub destination_path: String,
+    pub plan_hash: String,
+    pub(super) identity: String,
+    pub(super) original_parent_identity: String,
+    pub(super) destination_parent_identity: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingRelocation {
+    pub id: String,
+    pub rollback_requested: bool,
+    #[serde(flatten)]
+    pub plan: RelocationPlan,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Settlement {
+    Resume,
+    Cancel,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelocationStatus {
+    pub supported: bool,
+    pub pending: Option<PendingRelocation>,
+}

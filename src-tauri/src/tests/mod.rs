@@ -10,6 +10,8 @@ mod skill_hub_import_recovery_tests;
 mod skill_hub_import_stage_tests;
 mod skill_hub_import_switch_tests;
 #[cfg(target_os = "macos")]
+mod skill_hub_library_relocation_tests;
+#[cfg(target_os = "macos")]
 mod skill_hub_snapshot_tests;
 mod skill_hub_tests;
 mod window_mode_tests;

@@ -13,6 +13,8 @@ import type {
   SkillMigrationPreview,
   SkillMigrationAction,
   SkillMigrationSummary,
+  SkillRelocationPlan,
+  SkillRelocationStatus,
   SkillScanReport,
   SkillRestorePreview,
   SkillSummary,
@@ -22,6 +24,19 @@ export const skillHubApi = {
   getLibrary: () => invoke<SkillLibrary | null>("skill_hub_get_library"),
   configureLibrary: (path: string) =>
     invoke<SkillLibrary>("skill_hub_configure_library", { path }),
+  relocationStatus: () =>
+    invoke<SkillRelocationStatus>("skill_hub_library_relocation_status"),
+  previewRelocation: (destination: string) =>
+    invoke<SkillRelocationPlan>("skill_hub_preview_library_relocation", {
+      destination,
+    }),
+  confirmRelocation: (destination: string, planHash: string) =>
+    invoke<void>("skill_hub_confirm_library_relocation", {
+      destination,
+      planHash,
+    }),
+  settleRelocation: (id: string, action: "resume" | "cancel") =>
+    invoke<void>("skill_hub_settle_library_relocation", { id, action }),
   scanLibrary: () => invoke<SkillScanReport>("skill_hub_scan_library"),
   listSkills: (query: SkillListQuery = {}) =>
     invoke<SkillSummary[]>("skill_hub_list_skills", { query }),
@@ -89,9 +104,11 @@ export const skillHubApi = {
     }),
 };
 
-export async function chooseSkillLibraryDirectory(): Promise<string | null> {
+export async function chooseSkillLibraryDirectory(
+  title = "选择中央 Skill 库",
+): Promise<string | null> {
   const selected = await open({
-    title: "选择中央 Skill 库",
+    title,
     multiple: false,
     directory: true,
   });

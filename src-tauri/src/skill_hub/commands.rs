@@ -11,8 +11,8 @@ use crate::{
 
 use super::{
     domain::{
-        ImportClassification, ImportPreviewPlanCore, SkillDetail, SkillFilePreview, SkillLibrary,
-        SkillListQuery, SkillScanReport, SkillSummary,
+        ImportClassification, ImportPreviewPlanCore, RelocationPlan, RelocationStatus, Settlement,
+        SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery, SkillScanReport, SkillSummary,
     },
     import_confirm::{NEW_IMPORT_SUPPORTED, confirm_new_import},
     import_recovery::{RecoveryOutcome, recover_interrupted_imports},
@@ -91,6 +91,16 @@ pub(crate) fn start_skill_hub_recovery(
     let repository = SkillHubRepository::new(state.database.pool().clone());
     tauri::async_runtime::spawn(async move {
         let _gate = gate;
+        #[cfg(target_os = "macos")]
+        let relocated = match super::library_relocation::recover(&repository, &control).await {
+            Ok(relocated) => relocated,
+            Err(error) => {
+                eprintln!("skill_hub_startup_relocation: {}", error.code());
+                false
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let relocated = false;
         let imported = report_startup_recovery(
             recover_interrupted_imports(&service, &repository, &control).await,
         );
@@ -110,7 +120,7 @@ pub(crate) fn start_skill_hub_recovery(
         );
         #[cfg(not(target_os = "macos"))]
         let migrated = false;
-        if (imported || restored || migrated)
+        if (relocated || imported || restored || migrated)
             && let Ok(Some(library)) = service.get_library().await
         {
             emit_change(&app, "recovered", library.id, None);
@@ -154,6 +164,8 @@ pub async fn skill_hub_configure_library(
     path: String,
 ) -> CommandResult<SkillLibrary> {
     let _gate = state.skill_hub_mutation.lock().await;
+    #[cfg(target_os = "macos")]
+    super::library_relocation::require_idle(state.database.pool()).await?;
     let library = service(&state).configure_library(path).await?;
     emit_change(&app, "configured", library.id.clone(), None);
     Ok(library)
@@ -165,6 +177,8 @@ pub async fn skill_hub_scan_library(
     state: State<'_, AppState>,
 ) -> CommandResult<SkillScanReport> {
     let _gate = state.skill_hub_mutation.lock().await;
+    #[cfg(target_os = "macos")]
+    super::library_relocation::require_idle(state.database.pool()).await?;
     let skill_hub = service(&state);
     let report = skill_hub.scan_library().await?;
     if let Some(library) = skill_hub.get_library().await? {
@@ -427,9 +441,10 @@ fn require_migration_window(window: &WebviewWindow) -> Result<(), AppError> {
 }
 
 #[cfg(target_os = "macos")]
-async fn run_migration_action<F, Fut>(
+async fn run_skill_mutation<F, Fut>(
     app: AppHandle,
     state: &AppState,
+    event: &'static str,
     action: F,
 ) -> CommandResult<()>
 where
@@ -450,7 +465,7 @@ where
         let _gate = gate.lock_owned().await;
         let result = action(service.clone(), repository, control).await;
         if let Ok(Some(library)) = service.get_library().await {
-            emit_change(&app, "migration-updated", library.id, None);
+            emit_change(&app, event, library.id, None);
         }
         result
     })
@@ -471,18 +486,23 @@ pub(crate) async fn skill_hub_confirm_migration(
 ) -> CommandResult<()> {
     require_migration_window(&window)?;
     #[cfg(target_os = "macos")]
-    return run_migration_action(app, &state, move |service, repo, control| async move {
-        super::migration_confirm::confirm_and_archive(
-            &service,
-            &repo,
-            &control,
-            &id,
-            &path,
-            &plan_hash,
-            ownership_confirmed,
-        )
-        .await
-    })
+    return run_skill_mutation(
+        app,
+        &state,
+        "migration-updated",
+        move |service, repo, control| async move {
+            super::migration_confirm::confirm_and_archive(
+                &service,
+                &repo,
+                &control,
+                &id,
+                &path,
+                &plan_hash,
+                ownership_confirmed,
+            )
+            .await
+        },
+    )
     .await;
     #[cfg(not(target_os = "macos"))]
     {
@@ -501,16 +521,23 @@ pub(crate) async fn skill_hub_manage_migration(
 ) -> CommandResult<()> {
     require_migration_window(&window)?;
     #[cfg(target_os = "macos")]
-    return run_migration_action(app, &state, move |service, repo, control| async move {
-        use super::migration_confirm::{
-            archive::restore_migration_source, end::end_migration, resume_migration,
-        };
-        match action {
-            SkillMigrationAction::Resume => resume_migration(&service, &repo, &control, &id).await,
-            SkillMigrationAction::Restore => restore_migration_source(&repo, &id).await,
-            SkillMigrationAction::End => end_migration(&service, &repo, &control, &id).await,
-        }
-    })
+    return run_skill_mutation(
+        app,
+        &state,
+        "migration-updated",
+        move |service, repo, control| async move {
+            use super::migration_confirm::{
+                archive::restore_migration_source, end::end_migration, resume_migration,
+            };
+            match action {
+                SkillMigrationAction::Resume => {
+                    resume_migration(&service, &repo, &control, &id).await
+                }
+                SkillMigrationAction::Restore => restore_migration_source(&repo, &id).await,
+                SkillMigrationAction::End => end_migration(&service, &repo, &control, &id).await,
+            }
+        },
+    )
     .await;
     #[cfg(not(target_os = "macos"))]
     {
@@ -539,6 +566,116 @@ pub(crate) async fn skill_hub_preview_local_migration(
             && preview.action != super::migration_preview::MigrationAction::Blocked,
         preview,
     })
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_library_relocation_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> CommandResult<RelocationStatus> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _gate = state.skill_hub_mutation.lock().await;
+        let repo = SkillHubRepository::new(state.database.pool().clone());
+        Ok(RelocationStatus {
+            supported: true,
+            pending: super::library_relocation::pending(&repo).await?,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Ok(RelocationStatus {
+            supported: false,
+            pending: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_preview_library_relocation(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    destination: String,
+) -> CommandResult<RelocationPlan> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _gate = state.skill_hub_mutation.lock().await;
+        let control = state
+            .database_path
+            .parent()
+            .ok_or_else(|| AppError::skill_hub("LIBRARY_RELOCATION_IO", "无法访问应用数据目录"))?;
+        let repo = SkillHubRepository::new(state.database.pool().clone());
+        Ok(super::library_relocation::preview(&repo, control, &destination).await?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, destination);
+        Err(relocation_unsupported())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_confirm_library_relocation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    destination: String,
+    plan_hash: String,
+) -> CommandResult<()> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    return run_skill_mutation(
+        app,
+        &state,
+        "library-relocated",
+        move |_, repo, control| async move {
+            super::library_relocation::confirm(&repo, &control, &destination, &plan_hash).await
+        },
+    )
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, destination, plan_hash);
+        Err(relocation_unsupported())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_settle_library_relocation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    action: Settlement,
+) -> CommandResult<()> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    return run_skill_mutation(
+        app,
+        &state,
+        "library-relocated",
+        move |_, repo, control| async move {
+            super::library_relocation::settle(&repo, &control, &id, action).await
+        },
+    )
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, id, action);
+        Err(relocation_unsupported())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn relocation_unsupported() -> ErrorPayload {
+    AppError::skill_hub(
+        "LIBRARY_RELOCATION_UNSUPPORTED",
+        "当前平台尚不支持移动中央库",
+    )
+    .into()
 }
 
 #[tauri::command]

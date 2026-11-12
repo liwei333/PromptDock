@@ -21,6 +21,7 @@ import {
   copySkillLibraryPath,
 } from "./api";
 import SkillImportPreviewDialog from "./components/SkillImportPreviewDialog.vue";
+import SkillLibraryRelocation from "./components/SkillLibraryRelocation.vue";
 import SkillMigrationDialog from "./components/SkillMigrationDialog.vue";
 import SkillHubDetailPane from "./components/SkillHubDetailPane.vue";
 import SkillRestoreDialog from "./components/SkillRestoreDialog.vue";
@@ -339,6 +340,7 @@ onBeforeUnmount(() => {
         @scan="store.scan()"
       />
       <div class="skill-migration-toolbar">
+        <SkillLibraryRelocation :busy="store.busy" @changed="store.load()" />
         <PdButton
           size="sm"
           data-test="skill-migration-operations"
