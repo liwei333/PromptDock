@@ -21,6 +21,7 @@ import {
   copySkillLibraryPath,
 } from "./api";
 import SkillImportPreviewDialog from "./components/SkillImportPreviewDialog.vue";
+import SkillMigrationDialog from "./components/SkillMigrationDialog.vue";
 import SkillHubDetailPane from "./components/SkillHubDetailPane.vue";
 import SkillRestoreDialog from "./components/SkillRestoreDialog.vue";
 import SkillHubPathBar from "./components/SkillHubPathBar.vue";
@@ -213,7 +214,10 @@ async function startListener(): Promise<void> {
     const unlisten = await listen<SkillHubChangeEvent>(
       "skill-hub:changed",
       () => {
-        if (!disposed) void store.load();
+        if (disposed) return;
+        void store.load();
+        if (store.migrationListOpen && !store.migrationManaging)
+          void store.loadMigrations();
       },
     );
     if (disposed) unlisten();
@@ -238,6 +242,7 @@ onBeforeUnmount(() => {
   if (copyTimer) window.clearTimeout(copyTimer);
   importFocusTarget.value = null;
   if (store.importPreviewOpen) void store.closeImportPreview();
+  store.closeMigrationList();
 });
 </script>
 
@@ -333,6 +338,15 @@ onBeforeUnmount(() => {
         @import="chooseLocalSkill"
         @scan="store.scan()"
       />
+      <div class="skill-migration-toolbar">
+        <PdButton
+          size="sm"
+          data-test="skill-migration-operations"
+          :disabled="store.busy"
+          @click="store.openMigrationList"
+          >迁移记录</PdButton
+        >
+      </div>
 
       <div
         v-if="store.configuring && pendingPath"
@@ -590,6 +604,17 @@ onBeforeUnmount(() => {
       @change-mode="store.changeImportPreviewMode"
       @expired="store.expireImportPreview"
       @confirm="store.confirmImport"
+      @confirm-migration="store.confirmMigration"
+    />
+    <SkillMigrationDialog
+      :open="store.migrationListOpen"
+      :items="store.migrations"
+      :loading="store.migrationListLoading"
+      :working="store.migrationManaging"
+      :error="store.migrationListError"
+      @dismiss="store.closeMigrationList"
+      @reload="store.loadMigrations"
+      @confirm="store.manageMigration"
     />
   </main>
 </template>

@@ -3315,3 +3315,33 @@ button.sticky-row:disabled {
     gap: 11px;
   }
 }
+
+.skill-migration-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.skill-migration-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+}
+
+.skill-migration-list li {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--pd-border);
+  border-radius: var(--pd-radius-sm);
+}
+
+.skill-migration-list code {
+  overflow-wrap: anywhere;
+}
+
+.skill-migration-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

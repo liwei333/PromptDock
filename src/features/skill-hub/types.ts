@@ -217,6 +217,7 @@ export type SkillImportPreviewPlan = SkillLocalPreview & {
 };
 
 export type SkillMigrationPreview = SkillLocalPreview & {
+  canConfirmMigration?: boolean;
   migrationHash: string;
   action: "publish_new" | "reuse_existing" | "blocked";
   blockReason: string | null;
@@ -234,4 +235,20 @@ export type ConfirmSkillImportResult = {
 
 export type CancelSkillImportPreviewResult = {
   cancelled: boolean;
+};
+
+export type SkillMigrationAction = "resume" | "restore" | "end";
+
+export type SkillMigrationSummary = {
+  id: string;
+  sourcePath: string | null;
+  archivePath?: string | null;
+  state:
+    | "approved"
+    | "central_verified"
+    | "prepared"
+    | "archived"
+    | "restoring"
+    | "restored";
+  currentLibrary: boolean;
 };

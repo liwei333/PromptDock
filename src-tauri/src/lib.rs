@@ -229,6 +229,9 @@ pub fn run() {
             skill_hub_commands::skill_hub_preview_file,
             skill_hub_commands::skill_hub_preview_local_import,
             skill_hub_commands::skill_hub_preview_local_migration,
+            skill_hub_commands::skill_hub_list_migrations,
+            skill_hub_commands::skill_hub_confirm_migration,
+            skill_hub_commands::skill_hub_manage_migration,
             skill_hub_commands::skill_hub_cancel_import_preview,
             skill_hub_commands::skill_hub_confirm_import,
         ])

@@ -52,6 +52,7 @@ const emit = defineEmits<{
   changeMode: [mode: LocalSkillPreviewMode];
   expired: [planToken: string];
   confirm: [];
+  confirmMigration: [ownershipConfirmed: boolean];
 }>();
 
 const copyPlan = computed(() =>
@@ -81,6 +82,23 @@ const targetFolder = computed(() =>
   migration.value?.action === "reuse_existing"
     ? migration.value.target.existingFolder
     : props.plan?.target.proposedFolder,
+);
+
+const ownershipConfirmed = ref(false);
+watch(
+  () => [props.open, props.mode, migration.value?.migrationHash] as const,
+  () => {
+    ownershipConfirmed.value = false;
+  },
+);
+const showMigrationConfirm = computed(
+  () =>
+    props.mode === "migration" &&
+    migration.value?.canConfirmMigration === true &&
+    migration.value.action !== "blocked" &&
+    !props.loading &&
+    !props.expired &&
+    !props.confirmed,
 );
 
 const canConfirm = computed(
@@ -283,15 +301,21 @@ onBeforeUnmount(() => {
         <div v-if="confirmError" class="skill-import-state danger" role="alert">
           <AlertCircle aria-hidden="true" />
           <div>
-            <strong>导入未完成</strong>
+            <strong>{{
+              mode === "migration" ? "迁移未完成" : "导入未完成"
+            }}</strong>
             <p>{{ confirmError.message }}</p>
           </div>
         </div>
         <div class="skill-import-safety" role="status">
           <ShieldCheck aria-hidden="true" />
           <div v-if="migration">
-            <strong>{{ migrationStatus }}</strong>
-            <template v-if="migration.requiresOwnershipConfirmation">
+            <strong>{{
+              confirmed ? "迁移完成，原目录已归档" : migrationStatus
+            }}</strong>
+            <template
+              v-if="migration.requiresOwnershipConfirmation && !confirmed"
+            >
               <p>
                 中央副本通过校验并入库后，来源目录才可移入可恢复的备份位置。
               </p>
@@ -299,7 +323,22 @@ onBeforeUnmount(() => {
                 执行前需确认来源管理权。其他工具正在管理此目录时，需先完成管理权交接。
               </p>
             </template>
-            <p>当前提供只读迁移预览。</p>
+            <label v-if="showMigrationConfirm">
+              <input
+                v-model="ownershipConfirmed"
+                type="checkbox"
+                :disabled="confirming"
+                data-test="confirm-migration-ownership"
+              />
+              我有权迁移此目录，其他工具的管理权交接已完成或不适用
+            </label>
+            <p
+              v-if="
+                !migration.canConfirmMigration && migration.action !== 'blocked'
+              "
+            >
+              当前平台仅支持迁移预览。
+            </p>
           </div>
           <strong v-else-if="confirmed">导入完成</strong>
           <strong v-else-if="confirming">正在导入 Skill</strong>
@@ -495,6 +534,17 @@ onBeforeUnmount(() => {
         >
           {{ confirming ? "正在导入" : confirmError ? "重试导入" : "确认导入" }}
         </PdButton>
+        <PdButton
+          v-if="showMigrationConfirm"
+          data-test="confirm-skill-migration"
+          variant="primary"
+          :disabled="!ownershipConfirmed"
+          :loading="confirming"
+          @click="$emit('confirmMigration', ownershipConfirmed)"
+          >{{
+            confirming ? "正在迁移" : confirmError ? "重试迁移" : "确认迁移"
+          }}</PdButton
+        >
       </div>
     </template>
   </PdDialog>

@@ -570,3 +570,63 @@ fn require_active(row: &MigrationRow) -> Result<(), AppError> {
 }
 
 pub(crate) mod end;
+
+pub(crate) async fn confirm_and_archive(
+    service: &SkillHubService,
+    repo: &SkillHubRepository,
+    control: &Path,
+    id: &str,
+    source_path: &str,
+    hash: &str,
+    ownership_confirmed: bool,
+) -> Result<(), AppError> {
+    if !ownership_confirmed {
+        return Err(AppError::skill_hub(
+            "APPROVAL_REQUIRED",
+            "请先确认来源目录的管理权",
+        ));
+    }
+    if let Some(row) = sqlx::query_as::<_, MigrationRow>(MIGRATION_ROW)
+        .bind(id)
+        .fetch_optional(repo.pool())
+        .await?
+    {
+        require_active(&row)?;
+        let plan = decode(&row)?;
+        if plan.migration_hash != hash || plan.import.source.display_path != source_path {
+            return Err(conflict());
+        }
+        if row.state == "central_verified" {
+            // The first attempt may have moved the source before its final
+            // SQLite update. Resume using the archived inode as evidence.
+            return archive::archive_migration_source(repo, id).await;
+        }
+    }
+    confirm_central_migration(service, repo, control, id, source_path, hash, true).await?;
+    archive::archive_migration_source(repo, id).await
+}
+
+pub(crate) async fn resume_migration(
+    service: &SkillHubService,
+    repo: &SkillHubRepository,
+    control: &Path,
+    id: &str,
+) -> Result<(), AppError> {
+    let row: MigrationRow = sqlx::query_as(MIGRATION_ROW)
+        .bind(id)
+        .fetch_optional(repo.pool())
+        .await?
+        .ok_or_else(conflict)?;
+    let plan = decode(&row)?;
+    // This resumes an existing ownership approval. It cannot create a new one.
+    confirm_and_archive(
+        service,
+        repo,
+        control,
+        id,
+        &plan.import.source.display_path,
+        &plan.migration_hash,
+        true,
+    )
+    .await
+}

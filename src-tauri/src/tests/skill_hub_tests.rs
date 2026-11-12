@@ -2319,6 +2319,9 @@ fn command_boundary_types_and_registered_command_names_are_stable() {
         "skill_hub_settle_restore",
         "skill_hub_preview_local_import",
         "skill_hub_preview_local_migration",
+        "skill_hub_list_migrations",
+        "skill_hub_confirm_migration",
+        "skill_hub_manage_migration",
         "skill_hub_cancel_import_preview",
     ] {
         assert_eq!(
@@ -2920,6 +2923,21 @@ async fn migration_confirmation_reopens_after_central_checkpoint_failure() {
         .await
         .unwrap();
     assert!(!source.exists());
+    crate::skill_hub::migration_confirm::confirm_and_archive(
+        &service,
+        &repo,
+        &control,
+        &id,
+        &path,
+        &preview.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    crate::skill_hub::migration_confirm::resume_migration(&service, &repo, &control, &id)
+        .await
+        .unwrap();
+
     assert_eq!(
         fs::read(parent.join(format!(".promptdock-migrated-{id}/SKILL.md"))).unwrap(),
         original

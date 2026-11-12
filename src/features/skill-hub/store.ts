@@ -11,6 +11,8 @@ import type {
   SkillLibrary,
   SkillListQuery,
   SkillMigrationPreview,
+  SkillMigrationAction,
+  SkillMigrationSummary,
   SkillScanReport,
   SkillRestorePreview,
   SkillSummary,
@@ -39,6 +41,11 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
   const importPreview = ref<SkillImportPreviewPlan | null>(null);
   const migrationPreview = ref<SkillMigrationPreview | null>(null);
   const importPreviewMode = ref<LocalSkillPreviewMode>("copy");
+  const migrations = ref<SkillMigrationSummary[]>([]);
+  const migrationListOpen = ref(false);
+  const migrationListLoading = ref(false);
+  const migrationListError = ref<SkillHubError | null>(null);
+  const migrationManaging = ref(false);
   const importPreviewOpen = ref(false);
   const importPreviewLoading = ref(false);
   const importPreviewExpired = ref(false);
@@ -71,6 +78,7 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
       scanning.value ||
       importPreviewLoading.value ||
       importConfirming.value ||
+      migrationManaging.value ||
       restoreRunning.value,
   );
   let latestLoadRequest = 0;
@@ -401,6 +409,90 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     }
   }
 
+  async function confirmMigration(ownershipConfirmed: boolean): Promise<void> {
+    const plan = migrationPreview.value;
+    if (
+      !ownershipConfirmed ||
+      !importPreviewOpen.value ||
+      importPreviewMode.value !== "migration" ||
+      !plan?.canConfirmMigration ||
+      plan.action === "blocked" ||
+      importConfirming.value ||
+      importConfirmed.value ||
+      importPreviewExpired.value
+    )
+      return;
+    importConfirming.value = true;
+    importConfirmError.value = null;
+    try {
+      confirmationKey ??= crypto.randomUUID();
+      await skillHubApi.confirmMigration(
+        confirmationKey,
+        importPreviewSourcePath.value,
+        plan.migrationHash,
+        true,
+      );
+      importConfirmed.value = true;
+      await load();
+    } catch (reason) {
+      const error = toSkillHubError(reason);
+      importConfirmError.value = error;
+      if (error.code === "BASE_STALE" || error.code === "MIGRATION_ENDED")
+        importPreviewExpired.value = true;
+    } finally {
+      importConfirming.value = false;
+    }
+  }
+
+  async function loadMigrations(): Promise<void> {
+    if (migrationListLoading.value) return;
+    migrationListLoading.value = true;
+    migrationListError.value = null;
+    try {
+      migrations.value = await skillHubApi.listMigrations();
+    } catch (reason) {
+      migrations.value = [];
+      migrationListError.value = toSkillHubError(reason);
+    } finally {
+      migrationListLoading.value = false;
+    }
+  }
+
+  async function openMigrationList(): Promise<void> {
+    if (busy.value) return;
+    migrationListOpen.value = true;
+    await loadMigrations();
+  }
+
+  function closeMigrationList(): void {
+    if (!migrationManaging.value) migrationListOpen.value = false;
+  }
+
+  async function manageMigration(
+    id: string,
+    action: SkillMigrationAction,
+  ): Promise<void> {
+    if (
+      !migrationListOpen.value ||
+      migrationManaging.value ||
+      migrationListLoading.value ||
+      !migrations.value.some((entry) => entry.id === id)
+    )
+      return;
+    migrationManaging.value = true;
+    let failure: SkillHubError | null = null;
+    try {
+      await skillHubApi.manageMigration(id, action);
+    } catch (reason) {
+      failure = toSkillHubError(reason);
+    } finally {
+      await loadMigrations();
+      if (failure) migrationListError.value = failure;
+      await load();
+      migrationManaging.value = false;
+    }
+  }
+
   async function saveSnapshot(
     skillId: string,
     revisionId: string,
@@ -582,6 +674,11 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     lastScanReport,
     importPreview,
     migrationPreview,
+    migrations,
+    migrationListOpen,
+    migrationListLoading,
+    migrationListError,
+    migrationManaging,
     importPreviewMode,
     importPreviewOpen,
     importPreviewLoading,
@@ -611,6 +708,11 @@ export const useSkillHubStore = defineStore("skill-hub", () => {
     closeImportPreview,
     expireImportPreview,
     confirmImport,
+    confirmMigration,
+    openMigrationList,
+    closeMigrationList,
+    loadMigrations,
+    manageMigration,
     saveSnapshot,
     previewRestore,
     reviewPendingRestore,

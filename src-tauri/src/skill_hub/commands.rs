@@ -363,24 +363,182 @@ pub async fn skill_hub_preview_local_import(
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MigrationPreviewResult {
+    can_confirm_migration: bool,
+    #[serde(flatten)]
+    preview: super::migration_preview::MigrationPreview,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillMigrationSummary {
+    id: String,
+    source_path: Option<String>,
+    archive_path: Option<String>,
+    state: String,
+    current_library: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkillMigrationAction {
+    Resume,
+    Restore,
+    End,
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_list_migrations(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<SkillMigrationSummary>> {
+    require_migration_window(&window)?;
+    if !NEW_IMPORT_SUPPORTED {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT m.id, json_extract(m.plan_json, '$.source.displayPath') AS source_path,
+                CASE WHEN a.state IN ('archived', 'restoring')
+                     THEN json_extract(m.plan_json, '$.sourceParentPath') || '/' || a.archive_name
+                END AS archive_path,
+                COALESCE(a.state, m.state) AS state, l.active AS current_library
+         FROM sh_skill_migrations m
+         JOIN sh_libraries l ON l.id = m.library_id
+         LEFT JOIN sh_skill_migration_archives a ON a.migration_id = m.id
+         WHERE m.ended_at IS NULL ORDER BY m.approved_at DESC, m.id",
+    )
+    .fetch_all(state.database.pool())
+    .await
+    .map_err(AppError::from)
+    .map_err(Into::into)
+}
+
+fn require_migration_window(window: &WebviewWindow) -> Result<(), AppError> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err(AppError::skill_hub(
+            "IMPORT_NOT_ALLOWED",
+            "请在主窗口管理 Skill 迁移",
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_migration_action<F, Fut>(
+    app: AppHandle,
+    state: &AppState,
+    action: F,
+) -> CommandResult<()>
+where
+    F: FnOnce(SkillHubService, SkillHubRepository, PathBuf) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), AppError>> + Send + 'static,
+{
+    let control = state
+        .database_path
+        .parent()
+        .ok_or_else(|| AppError::skill_hub("MIGRATION_IO", "无法访问应用数据目录"))?
+        .to_owned();
+    let gate = state.skill_hub_mutation.clone();
+    let service = service(state);
+    let repository = SkillHubRepository::new(state.database.pool().clone());
+    // The task owns the mutation gate through filesystem and SQLite writes,
+    // including when the invoking webview stops waiting for the receipt.
+    tauri::async_runtime::spawn(async move {
+        let _gate = gate.lock_owned().await;
+        let result = action(service.clone(), repository, control).await;
+        if let Ok(Some(library)) = service.get_library().await {
+            emit_change(&app, "migration-updated", library.id, None);
+        }
+        result
+    })
+    .await
+    .map_err(|_| AppError::skill_hub("MIGRATION_IO", "迁移任务中断"))?
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_confirm_migration(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    plan_hash: String,
+    ownership_confirmed: bool,
+) -> CommandResult<()> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    return run_migration_action(app, &state, move |service, repo, control| async move {
+        super::migration_confirm::confirm_and_archive(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &plan_hash,
+            ownership_confirmed,
+        )
+        .await
+    })
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, id, path, plan_hash, ownership_confirmed);
+        Err(AppError::skill_hub("MIGRATION_UNSUPPORTED", "当前平台仅支持迁移预览").into())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn skill_hub_manage_migration(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    action: SkillMigrationAction,
+) -> CommandResult<()> {
+    require_migration_window(&window)?;
+    #[cfg(target_os = "macos")]
+    return run_migration_action(app, &state, move |service, repo, control| async move {
+        use super::migration_confirm::{
+            archive::restore_migration_source, end::end_migration, resume_migration,
+        };
+        match action {
+            SkillMigrationAction::Resume => resume_migration(&service, &repo, &control, &id).await,
+            SkillMigrationAction::Restore => restore_migration_source(&repo, &id).await,
+            SkillMigrationAction::End => end_migration(&service, &repo, &control, &id).await,
+        }
+    })
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, id, action);
+        Err(AppError::skill_hub("MIGRATION_UNSUPPORTED", "当前平台仅支持迁移预览").into())
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn skill_hub_preview_local_migration(
     window: WebviewWindow,
     state: State<'_, AppState>,
     path: String,
-) -> CommandResult<super::migration_preview::MigrationPreview> {
-    if window.label() != "main" {
-        return Err(AppError::skill_hub("IMPORT_NOT_ALLOWED", "请在主窗口预览 Skill 迁移").into());
-    }
+) -> CommandResult<MigrationPreviewResult> {
+    require_migration_window(&window)?;
     let _gate = state.skill_hub_mutation.lock().await;
     let control = state
         .database_path
         .parent()
         .ok_or_else(|| AppError::skill_hub("IMPORT_PUBLISH_IO", "无法访问应用数据目录"))?;
-    service(&state)
+    let preview = service(&state)
         .preview_local_migration(path, control)
-        .await
-        .map_err(Into::into)
+        .await?;
+    Ok(MigrationPreviewResult {
+        can_confirm_migration: NEW_IMPORT_SUPPORTED
+            && preview.action != super::migration_preview::MigrationAction::Blocked,
+        preview,
+    })
 }
 
 #[tauri::command]

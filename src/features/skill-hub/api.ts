@@ -11,6 +11,8 @@ import type {
   SkillLibrary,
   SkillListQuery,
   SkillMigrationPreview,
+  SkillMigrationAction,
+  SkillMigrationSummary,
   SkillScanReport,
   SkillRestorePreview,
   SkillSummary,
@@ -60,6 +62,22 @@ export const skillHubApi = {
     invoke<SkillMigrationPreview>("skill_hub_preview_local_migration", {
       path,
     }),
+  confirmMigration: (
+    id: string,
+    path: string,
+    planHash: string,
+    ownershipConfirmed: boolean,
+  ) =>
+    invoke<void>("skill_hub_confirm_migration", {
+      id,
+      path,
+      planHash,
+      ownershipConfirmed,
+    }),
+  listMigrations: () =>
+    invoke<SkillMigrationSummary[]>("skill_hub_list_migrations"),
+  manageMigration: (id: string, action: SkillMigrationAction) =>
+    invoke<void>("skill_hub_manage_migration", { id, action }),
   confirmImport: (token: string, idempotencyKey: string) =>
     invoke<ConfirmSkillImportResult>("skill_hub_confirm_import", {
       token,

@@ -38,6 +38,9 @@ const {
       previewFile: vi.fn(),
       previewLocalImport: vi.fn(),
       previewLocalMigration: vi.fn(),
+      confirmMigration: vi.fn(),
+      listMigrations: vi.fn(),
+      manageMigration: vi.fn(),
       cancelImportPreview: vi.fn(),
       saveSnapshot: vi.fn(),
       previewRestore: vi.fn(),
@@ -348,6 +351,96 @@ describe("Skill Hub A1 page", () => {
     expect(document.body.textContent).toContain("复用已有中央 Skill");
     expect(document.body.textContent).toContain("central-skill");
     expect(document.body.textContent).toContain("管理权交接");
+    wrapper.unmount();
+  });
+
+  it("requires ownership confirmation and retries the same migration request", async () => {
+    const source = importPlan.source.displayPath;
+    chooseLocalSkillDirectory.mockResolvedValueOnce(source);
+    skillHubApi.previewLocalMigration.mockResolvedValue({
+      ...importPlan,
+      action: "publish_new",
+      migrationHash: "move-hash",
+      blockReason: null,
+      requiresOwnershipConfirmation: true,
+      canConfirmMigration: true,
+    });
+    skillHubApi.confirmMigration
+      .mockRejectedValueOnce({ code: "DATABASE_ERROR", message: "测试中断" })
+      .mockResolvedValueOnce(undefined);
+    const wrapper = await mountPage();
+    await wrapper.get('[data-test="skill-import-local"]').trigger("click");
+    await flushPromises();
+    const control = (id: string) =>
+      document.body.querySelector<HTMLInputElement | HTMLButtonElement>(
+        `[data-test="${id}"]`,
+      )!;
+    control("skill-preview-mode-migration").click();
+    await flushPromises();
+    expect(control("confirm-skill-migration").disabled).toBe(true);
+    control("confirm-migration-ownership").click();
+    await flushPromises();
+    control("confirm-skill-migration").click();
+    await flushPromises();
+    expect(skillHubApi.confirmMigration).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      source,
+      "move-hash",
+      true,
+    );
+    expect(document.body.textContent).toContain("测试中断");
+    control("confirm-skill-migration").click();
+    await flushPromises();
+    expect(skillHubApi.confirmMigration.mock.calls[1]).toEqual(
+      skillHubApi.confirmMigration.mock.calls[0],
+    );
+    expect(document.body.textContent).toContain("原目录已归档");
+    wrapper.unmount();
+  });
+
+  it("loads persisted migrations and confirms restoration and ending separately", async () => {
+    const entry = {
+      id: "migration-1",
+      sourcePath: "/tmp/original",
+      state: "archived",
+      currentLibrary: true,
+    };
+    skillHubApi.listMigrations
+      .mockResolvedValueOnce([entry])
+      .mockResolvedValueOnce([{ ...entry, state: "restored" }])
+      .mockResolvedValueOnce([]);
+    skillHubApi.manageMigration.mockResolvedValue(undefined);
+    const wrapper = await mountPage();
+    await wrapper
+      .get('[data-test="skill-migration-operations"]')
+      .trigger("click");
+    await flushPromises();
+    const click = async (label: string) => {
+      const button = [
+        ...document.body.querySelectorAll<HTMLButtonElement>(
+          '[role="dialog"] button',
+        ),
+      ].find((button) => button.textContent?.trim() === label);
+      expect(button).toBeDefined();
+      button!.click();
+      await flushPromises();
+    };
+    expect(document.body.textContent).toContain("/tmp/original");
+    await click("恢复原目录");
+    expect(skillHubApi.manageMigration).not.toHaveBeenCalled();
+    await click("确认恢复原目录");
+    expect(skillHubApi.manageMigration).toHaveBeenCalledWith(
+      entry.id,
+      "restore",
+    );
+    expect(document.body.textContent).toContain("原目录已恢复");
+    await click("结束迁移");
+    await click("确认结束迁移");
+    expect(skillHubApi.manageMigration).toHaveBeenLastCalledWith(
+      entry.id,
+      "end",
+    );
+    expect(document.body.textContent).toContain("没有待处理或可恢复的迁移");
     wrapper.unmount();
   });
 
