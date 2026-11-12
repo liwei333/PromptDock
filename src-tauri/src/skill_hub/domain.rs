@@ -618,7 +618,7 @@ pub(crate) struct RelocationPlan {
     pub(super) cross_volume: Option<CrossVolumeRelocation>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct CrossVolumeRelocation {
     pub(super) file_count: u64,

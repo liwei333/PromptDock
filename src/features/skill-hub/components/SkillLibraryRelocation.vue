@@ -120,7 +120,9 @@ onMounted(() => {
           {{ plan.crossVolume.directoryCount }} 个子目录，
           {{ plan.crossVolume.totalBytes.toLocaleString() }} 字节。
         </p>
-        <p>跨卷移动暂未开放。可以返回并选择同一卷的新位置。</p>
+        <p>
+          核验目标副本后切换中央库。原目录会保留在原位置的上级目录中，作为隐藏备份。
+        </p>
       </template>
       <p v-else>整个目录将移至同一卷的新位置，索引、修订和快照会保留。</p>
     </template>
@@ -134,7 +136,7 @@ onMounted(() => {
         恢复原位置
       </PdButton>
       <PdButton
-        v-if="plan && !plan.crossVolume"
+        v-if="plan"
         variant="primary"
         data-test="skill-relocation-confirm"
         :loading="working"

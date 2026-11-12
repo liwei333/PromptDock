@@ -15,6 +15,7 @@ use super::{
     security::{cap_identity, open_verified_root, validate_library_root, verify_stored_root},
 };
 
+mod cross_volume;
 mod tree;
 
 impl RelocationPlan {
@@ -157,9 +158,6 @@ pub(crate) async fn confirm(
     if plan.plan_hash != plan_hash {
         return Err(stale());
     }
-    if plan.cross_volume.is_some() {
-        return Err(cross_volume_unsupported());
-    }
     let mut tx = repo.pool().begin_with("BEGIN IMMEDIATE").await?;
     if sqlx::query_as::<_, RelocationRow>(PREPARED)
         .fetch_optional(&mut *tx)
@@ -229,6 +227,17 @@ async fn request_cancel(
     }
     let plan = operation.plan;
     check_current_library(&mut tx, &plan).await?;
+    if plan.cross_volume.is_some() {
+        let recorded = cross_volume::receipt(&mut tx, id).await?.is_some();
+        if recorded {
+            mark_rollback(&mut tx, id).await?;
+        } else {
+            owned_parent(&plan, false)?.ok_or_else(conflict)?;
+            finish(&mut tx, id, "cancelled").await?;
+        }
+        tx.commit().await?;
+        return Ok(!recorded);
+    }
     let (parent, _, name) = plan.paths()?;
     let original = open_parent(parent, &plan.original_parent_identity)?;
     if entry_identity(&original, name)?.as_deref() == Some(&plan.identity) {
@@ -242,12 +251,17 @@ async fn request_cancel(
     if !Layout::open(&plan)?.moved {
         return Err(conflict());
     }
-    sqlx::query("UPDATE sh_library_relocations SET rollback_requested = 1 WHERE id = ? AND state = 'prepared'")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    mark_rollback(&mut tx, id).await?;
     tx.commit().await?;
     Ok(false)
+}
+
+async fn mark_rollback(conn: &mut SqliteConnection, id: &str) -> Result<(), AppError> {
+    sqlx::query("UPDATE sh_library_relocations SET rollback_requested = 1 WHERE id = ? AND state = 'prepared'")
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 async fn complete(
@@ -258,6 +272,9 @@ async fn complete(
 ) -> Result<bool, AppError> {
     let mut tx = repo.pool().begin_with("BEGIN IMMEDIATE").await?;
     let operation = load_pending(&mut tx, id).await?;
+    if operation.plan.cross_volume.is_some() {
+        return cross_volume::settle(repo, tx, control, operation, allow_move).await;
+    }
     let plan = operation.plan;
     check_control(&plan, &control.canonicalize().map_err(|_| io())?)?;
     let forward = !operation.rollback_requested;
@@ -285,25 +302,7 @@ async fn complete(
         sync_dir(&other).map_err(|_| io())?;
     }
     let terminal = if forward {
-        let now = chrono::Utc::now().timestamp_millis();
-        let changed = sqlx::query(
-            "UPDATE sh_libraries SET canonical_path = ?, display_path = ?,
-             status = 'ready', error_code = NULL, error_message = NULL,
-             validated_at = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND active = 1
-             AND canonical_path = ? AND identity = ?",
-        )
-        .bind(&plan.destination_path)
-        .bind(&plan.destination_path)
-        .bind(now)
-        .bind(now)
-        .bind(&plan.library_id)
-        .bind(&plan.original_path)
-        .bind(&plan.identity)
-        .execute(&mut *tx)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Err(conflict());
-        }
+        switch_binding(&mut tx, &plan, &plan.identity).await?;
         "committed"
     } else {
         "cancelled"
@@ -314,6 +313,34 @@ async fn complete(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+async fn switch_binding(
+    conn: &mut SqliteConnection,
+    plan: &RelocationPlan,
+    identity: &str,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let changed = sqlx::query(
+        "UPDATE sh_libraries SET canonical_path = ?, display_path = ?, identity = ?,
+         status = 'ready', error_code = NULL, error_message = NULL,
+         validated_at = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND active = 1
+         AND canonical_path = ? AND identity = ?",
+    )
+    .bind(&plan.destination_path)
+    .bind(&plan.destination_path)
+    .bind(identity)
+    .bind(now)
+    .bind(now)
+    .bind(&plan.library_id)
+    .bind(&plan.original_path)
+    .bind(&plan.identity)
+    .execute(conn)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 async fn finish(conn: &mut SqliteConnection, id: &str, terminal: &str) -> Result<(), AppError> {

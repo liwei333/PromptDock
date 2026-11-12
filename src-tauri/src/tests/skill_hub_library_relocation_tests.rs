@@ -106,22 +106,27 @@ async fn cross_volume_relocation_preview_freezes_the_complete_tree() {
             .code(),
         "BASE_STALE"
     );
-    assert_eq!(
-        confirm(&repo, &control, destination_path, &changed.plan_hash)
-            .await
-            .unwrap_err()
-            .code(),
-        "LIBRARY_RELOCATION_CROSS_VOLUME"
-    );
     assert!(pending(&repo).await.unwrap().is_none());
     assert!(original.is_dir());
     assert!(fs::read_dir(&destination).unwrap().next().is_none());
     assert_eq!(fs::read(&hidden).unwrap(), b"hidden receipt");
 
+    let parent_modified = fs::metadata(hidden.parent().unwrap())
+        .unwrap()
+        .modified()
+        .unwrap();
     let replacement = hidden.with_file_name("replacement");
     fs::write(&replacement, b"hidden receipt").unwrap();
     fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(fs::metadata(&hidden).unwrap().modified().unwrap())
+        .unwrap();
     fs::rename(replacement, &hidden).unwrap();
+    fs::File::open(hidden.parent().unwrap())
+        .unwrap()
+        .set_modified(parent_modified)
+        .unwrap();
     let replaced = preview(&repo, &control, destination_path).await.unwrap();
     let changed_tree = serde_json::to_value(&changed).unwrap();
     let replaced_tree = serde_json::to_value(&replaced).unwrap();
@@ -398,7 +403,8 @@ async fn relocation_migration_preserves_existing_v12_index_and_checksums() {
     for entry in fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name.to_str().unwrap().starts_with("0013_") {
+        let (version, _) = name.to_str().unwrap().split_once('_').unwrap();
+        if version.parse::<u32>().unwrap() > 12 {
             continue;
         }
         fs::copy(entry.path(), migrations.join(name)).unwrap();
@@ -438,7 +444,7 @@ async fn relocation_migration_preserves_existing_v12_index_and_checksums() {
             .await
             .unwrap();
     assert_eq!(&after[..before.len()], &before);
-    assert_eq!(after.last().unwrap().0, 13);
+    assert_eq!(after.last().unwrap().0, 14);
     let repo = SkillHubRepository::new(database.pool().clone());
     assert_eq!(repo.get_library().await.unwrap().unwrap().id, "v12-library");
     assert_eq!(repo.get_skill("v12-skill").await.unwrap().folder, "review");
@@ -564,4 +570,183 @@ async fn relocation_rolls_back_a_moved_library_and_finishes_after_reopen() {
         repo.get_skill(&skill.id).await.unwrap().current_revision_id,
         skill.current_revision_id
     );
+}
+
+#[tokio::test]
+#[ignore = "creates and mounts an isolated APFS image using hdiutil"]
+async fn cross_volume_relocation_recovers_or_rolls_back_verified_copies() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut image =
+        super::skill_hub_import_stage_tests::MountedStagingImage::with_filesystem("256m", "APFS");
+    let mount = image.mount.canonicalize().unwrap();
+    for scenario in ["resume", "cancel", "changed", "offline"] {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (db, repo, skill, original, _) = fixture(&root).await;
+        let control = root.join("data");
+        let destination = mount.join(scenario);
+        fs::create_dir(&destination).unwrap();
+        let before = repo.get_library().await.unwrap().unwrap();
+        let original_metadata = fs::metadata(&original).unwrap();
+        assert_ne!(
+            original_metadata.dev(),
+            fs::metadata(&destination).unwrap().dev()
+        );
+        let revision = skill.current_revision_id.as_deref().unwrap();
+        create_skill_snapshot(&repo, &control, &skill.id, revision)
+            .await
+            .unwrap();
+        fs::create_dir_all(original.join(".hidden/empty")).unwrap();
+        let script = original.join(".hidden/check.sh");
+        fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let attribute = "com.promptdock.acceptance";
+        rustix::fs::fsetxattr(
+            fs::File::open(&script).unwrap(),
+            attribute,
+            b"keep this metadata",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        let resource_fork = "com.apple.ResourceFork";
+        let resource_bytes: Vec<u8> = (0..(128 * 1024 + 31))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        rustix::fs::fsetxattr(
+            fs::File::open(&script).unwrap(),
+            resource_fork,
+            &resource_bytes,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        let plan = preview(&repo, &control, destination.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER interrupt_cross_relocation BEFORE UPDATE OF canonical_path ON sh_libraries BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+            .execute(db.pool()).await.unwrap();
+        assert_eq!(
+            confirm(&repo, &control, &plan.destination_parent, &plan.plan_hash)
+                .await
+                .unwrap_err()
+                .code(),
+            "DATABASE_ERROR"
+        );
+        let operation = pending(&repo).await.unwrap().unwrap();
+        let archive =
+            original.with_file_name(format!(".promptdock-library-original-{}", operation.id));
+        let target = destination.join("library");
+        assert!(!original.exists());
+        assert_eq!(
+            fs::metadata(&archive).unwrap().ino(),
+            original_metadata.ino()
+        );
+        let copied = target.join(".hidden/check.sh");
+        assert_eq!(fs::read(&copied).unwrap(), b"#!/bin/sh\nexit 0\n");
+        assert_eq!(fs::metadata(&copied).unwrap().mode() & 0o777, 0o755);
+        assert!(target.join(".hidden/empty").is_dir());
+        let mut attr_value = [0_u8; 64];
+        let attr_size = rustix::fs::fgetxattr(
+            fs::File::open(&copied).unwrap(),
+            attribute,
+            &mut attr_value[..],
+        )
+        .unwrap();
+        assert_eq!(&attr_value[..attr_size], b"keep this metadata");
+        let mut copied_resource = vec![0; resource_bytes.len()];
+        let resource_size = rustix::fs::fgetxattr(
+            fs::File::open(&copied).unwrap(),
+            resource_fork,
+            &mut copied_resource[..],
+        )
+        .unwrap();
+        assert_eq!(resource_size, resource_bytes.len());
+        assert_eq!(copied_resource, resource_bytes);
+        let unavailable = mount.join("disconnected");
+        if scenario == "changed" {
+            fs::write(&copied, b"outside edit after publication").unwrap();
+        } else if scenario == "offline" {
+            fs::rename(&destination, &unavailable).unwrap();
+        } else if scenario == "resume" {
+            let staging: String = sqlx::query_scalar(
+                "SELECT container_name FROM sh_library_relocation_copies WHERE relocation_id = ?",
+            )
+            .bind(&operation.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            fs::remove_dir(destination.join(staging)).unwrap();
+        }
+        assert_eq!(
+            repo.get_library().await.unwrap().unwrap().identity,
+            before.identity
+        );
+        sqlx::query("DROP TRIGGER interrupt_cross_relocation")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.close().await;
+
+        let reopened = Database::connect_path(control.join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let repo = SkillHubRepository::new(reopened.pool().clone());
+        if scenario != "resume" {
+            settle(&repo, &control, &operation.id, Settlement::Cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&original).unwrap().ino(),
+                original_metadata.ino()
+            );
+            match scenario {
+                "changed" => assert_eq!(
+                    fs::read(&copied).unwrap(),
+                    b"outside edit after publication"
+                ),
+                "offline" => assert!(unavailable.join("library/.hidden/check.sh").is_file()),
+                _ => assert!(!target.exists()),
+            }
+            assert!(!archive.exists());
+            assert_eq!(
+                repo.get_library().await.unwrap().unwrap().identity,
+                before.identity
+            );
+        } else {
+            assert!(recover(&repo, &control).await.unwrap());
+            let moved = repo.get_library().await.unwrap().unwrap();
+            assert_eq!(moved.id, before.id);
+            assert_ne!(moved.identity, before.identity);
+            assert_eq!(moved.canonical_path, target.to_str().unwrap());
+            assert_eq!(
+                fs::metadata(&archive).unwrap().ino(),
+                original_metadata.ino()
+            );
+        }
+        assert!(pending(&repo).await.unwrap().is_none());
+        let service = SkillHubService::new(reopened.pool().clone());
+        service.scan_library().await.unwrap();
+        assert_eq!(
+            repo.get_skill(&skill.id)
+                .await
+                .unwrap()
+                .current_revision_id
+                .as_deref(),
+            Some(revision)
+        );
+        open_skill_snapshot(&repo, &control, &skill.id, revision)
+            .await
+            .unwrap();
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        let foreign_keys: i64 = sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        assert_eq!((integrity.as_str(), foreign_keys), ("ok", 0));
+        reopened.close().await;
+    }
+    assert!(image.detach());
 }

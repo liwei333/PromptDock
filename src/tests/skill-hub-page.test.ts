@@ -940,7 +940,7 @@ describe("Skill Hub A1 page", () => {
     wrapper.unmount();
   });
 
-  it("shows cross-volume inventory without offering a write action", async () => {
+  it("shows cross-volume inventory and writes only after confirmation", async () => {
     const plan = {
       libraryId: library.id,
       originalPath: library.canonicalPath,
@@ -965,10 +965,19 @@ describe("Skill Hub A1 page", () => {
     expect(dialog?.textContent).toContain("跨卷预览");
     expect(dialog?.textContent).toContain("2 个文件");
     expect(dialog?.textContent).toContain("3 个子目录");
-    expect(
-      dialog?.querySelector('[data-test="skill-relocation-confirm"]'),
-    ).toBeNull();
+    expect(dialog?.textContent).toContain("隐藏备份");
     expect(skillHubApi.confirmRelocation).not.toHaveBeenCalled();
+    dialog
+      ?.querySelector<HTMLButtonElement>(
+        '[data-test="skill-relocation-confirm"]',
+      )
+      ?.click();
+    await flushPromises();
+    expect(skillHubApi.confirmRelocation).toHaveBeenCalledOnce();
+    expect(skillHubApi.confirmRelocation).toHaveBeenCalledWith(
+      plan.destinationParent,
+      plan.planHash,
+    );
     wrapper.unmount();
   });
 
