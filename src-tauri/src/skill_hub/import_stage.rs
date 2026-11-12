@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     io::{Read, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 #[cfg(test)]
@@ -29,6 +29,7 @@ use super::{
         ImmutablePublishFault, PersistenceError, directory_entry_names, open_control_root,
         open_or_create_dir, publish_immutable_file, read_immutable_file, sync_dir,
     },
+    import_publish::current_library,
     repositories::SkillHubRepository,
     security::{
         cap_identity, is_cap_link_like, open_verified_root, same_cap_identity,
@@ -39,6 +40,8 @@ use super::{
 
 const STAGED_SCHEMA_VERSION: u32 = 1;
 const STAGED_CHECKPOINT_VERSION: u32 = 2;
+const LIBRARY_STAGED_CHECKPOINT_VERSION: u32 = 3;
+const LIBRARY_STAGING_PREFIX: &str = ".promptdock-import-";
 const STAGED_FILE_NAME: &str = "staged.json";
 const MAX_STAGED_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -197,6 +200,8 @@ pub(crate) struct StagedCandidate {
     pub(crate) relative_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) directory_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) container_identity: Option<String>,
     manifest_hash: String,
     file_count: usize,
     total_bytes: u64,
@@ -207,11 +212,103 @@ pub(crate) struct StagedCandidate {
 struct OwnedCandidate {
     id: String,
     relative_path: String,
+    #[cfg(not(windows))]
+    parent_name: String,
+    library: Option<(PathBuf, String)>,
     directory_identity: Option<String>,
     #[cfg(not(windows))]
     root_identity: String,
     #[cfg(windows)]
     identities: BTreeMap<std::path::PathBuf, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagingArea {
+    Control,
+    Library,
+}
+
+impl StagingArea {
+    fn checkpoint_version(self) -> u32 {
+        match self {
+            Self::Control => STAGED_CHECKPOINT_VERSION,
+            Self::Library => LIBRARY_STAGED_CHECKPOINT_VERSION,
+        }
+    }
+
+    fn parent_name(self, operation_id: &str, id: &str) -> String {
+        match self {
+            Self::Control => id.to_owned(),
+            Self::Library => format!("{LIBRARY_STAGING_PREFIX}{operation_id}-{id}"),
+        }
+    }
+}
+
+impl OwnedCandidate {
+    fn area(&self) -> StagingArea {
+        if self.library.is_some() {
+            StagingArea::Library
+        } else {
+            StagingArea::Control
+        }
+    }
+
+    fn container_identity(&self) -> Option<&str> {
+        #[cfg(not(windows))]
+        if self.area() == StagingArea::Library {
+            return Some(&self.root_identity);
+        }
+        None
+    }
+}
+
+fn select_staging_area(
+    control: &Dir,
+    library: Option<&(PathBuf, String)>,
+) -> Result<(StagingArea, Option<Dir>), AppError> {
+    use cap_fs_ext::MetadataExt;
+
+    if let Some((path, expected)) = library {
+        let root = open_staging_library(path, expected)?;
+        if control.dir_metadata().map_err(|_| staging_io())?.dev()
+            != root.dir_metadata().map_err(|_| staging_io())?.dev()
+        {
+            return Ok((StagingArea::Library, Some(root)));
+        }
+    }
+    Ok((StagingArea::Control, None))
+}
+
+fn open_staging_library(path: &Path, expected: &str) -> Result<Dir, AppError> {
+    let canonical = verify_stored_root(path, expected).map_err(|_| base_stale())?;
+    if canonical != path {
+        return Err(base_stale());
+    }
+    let root = open_verified_root(&canonical, expected).map_err(|_| base_stale())?;
+    if verify_stored_root(path, expected).map_err(|_| base_stale())? != canonical {
+        return Err(base_stale());
+    }
+    Ok(root)
+}
+
+fn staging_parent(
+    control: &Dir,
+    library: Option<&Dir>,
+    area: StagingArea,
+    operation_id: &str,
+    create: bool,
+) -> Result<Dir, AppError> {
+    if area == StagingArea::Library {
+        return library
+            .ok_or_else(staging_invalid)?
+            .try_clone()
+            .map_err(|_| staging_io());
+    }
+    let hub = open_or_create_dir(control, "skill_hub", create).map_err(map_persistence_error)?;
+    let staging = open_or_create_dir(&hub, "staging", create).map_err(map_persistence_error)?;
+    let operation =
+        open_or_create_dir(&staging, operation_id, create).map_err(map_persistence_error)?;
+    open_or_create_dir(&operation, "candidates", create).map_err(map_persistence_error)
 }
 
 pub(crate) async fn checkpoint_import_staged(
@@ -411,6 +508,7 @@ async fn checkpoint_import_staged_inner(
             .await?
             .ok_or_else(staging_invalid)?;
         let checkpoint = validate_checkpoint_and_candidate(
+            service,
             control_root,
             &operation,
             &binding,
@@ -445,19 +543,22 @@ async fn checkpoint_import_staged_inner(
         None => {
             let candidate_id = Uuid::new_v4().to_string();
             let candidate = copy_candidate(
+                service,
                 control_root,
-                operation_id,
+                &operation,
                 &candidate_id,
                 &binding.source,
                 options.clone(),
             )
             .await?;
             if let Err(error) = verify_candidate(
+                service,
                 control_root,
-                operation_id,
+                &operation,
                 &binding.source,
                 &candidate.relative_path,
                 candidate.directory_identity.as_deref(),
+                candidate.container_identity(),
             )
             .await
             {
@@ -515,6 +616,7 @@ async fn checkpoint_import_staged_inner(
     };
 
     let checkpoint = match validate_checkpoint_and_candidate(
+        service,
         control_root,
         &operation,
         &binding,
@@ -593,7 +695,7 @@ fn build_checkpoint(
         .ok_or_else(staging_invalid)?;
     Ok(StagedCheckpoint {
         schema_version: STAGED_SCHEMA_VERSION,
-        checkpoint_version: STAGED_CHECKPOINT_VERSION,
+        checkpoint_version: candidate.area().checkpoint_version(),
         operation_id: operation.id.clone(),
         kind: ImportOperationKind::Import,
         previous: PreviousCheckpoint {
@@ -604,6 +706,7 @@ fn build_checkpoint(
         candidate: StagedCandidate {
             relative_path: candidate.relative_path.clone(),
             directory_identity: Some(directory_identity),
+            container_identity: candidate.container_identity().map(str::to_owned),
             manifest_hash: source.manifest_hash.clone(),
             file_count: source.file_count,
             total_bytes: source.total_bytes,
@@ -776,6 +879,7 @@ async fn publish_staged_checkpoint(
 }
 
 pub(crate) async fn validate_checkpoint_and_candidate(
+    service: &SkillHubService,
     control_root: &Path,
     operation: &ImportOperation,
     binding: &ValidatedBinding,
@@ -786,11 +890,13 @@ pub(crate) async fn validate_checkpoint_and_candidate(
     let checkpoint =
         validate_staged_checkpoint(operation, binding, journal_path, journal_sha256, bytes)?;
     verify_candidate(
+        service,
         control_root,
-        &operation.id,
+        operation,
         &binding.source,
         &checkpoint.candidate.relative_path,
         checkpoint.candidate.directory_identity.as_deref(),
+        checkpoint.candidate.container_identity.as_deref(),
     )
     .await?;
     Ok(checkpoint)
@@ -805,17 +911,31 @@ pub(crate) fn validate_staged_checkpoint(
 ) -> Result<StagedCheckpoint, AppError> {
     let checkpoint: StagedCheckpoint =
         serde_json::from_slice(bytes).map_err(|_| staging_invalid())?;
+    let (area, _) = candidate_location(
+        &checkpoint.candidate.relative_path,
+        &operation.id,
+        &binding.source.folder,
+    )?;
     let supported_identity = match (
+        area,
         checkpoint.checkpoint_version,
         checkpoint.candidate.directory_identity.as_deref(),
     ) {
-        (1, None) => !cfg!(windows),
-        (STAGED_CHECKPOINT_VERSION, Some(identity)) => valid_handle_identity(identity),
+        (StagingArea::Control, 1, None) => !cfg!(windows),
+        (area, version, Some(identity)) if version == area.checkpoint_version() => {
+            valid_handle_identity(identity)
+        }
+        _ => false,
+    };
+    let supported_container = match (area, checkpoint.candidate.container_identity.as_deref()) {
+        (StagingArea::Control, None) => true,
+        (StagingArea::Library, Some(identity)) => valid_handle_identity(identity),
         _ => false,
     };
     if serde_json::to_vec(&checkpoint).map_err(|_| staging_invalid())? != bytes
         || checkpoint.schema_version != STAGED_SCHEMA_VERSION
         || !supported_identity
+        || !supported_container
         || checkpoint.operation_id != operation.id
         || checkpoint.kind != ImportOperationKind::Import
         || checkpoint.previous.path != journal_path
@@ -829,19 +949,14 @@ pub(crate) fn validate_staged_checkpoint(
     {
         return Err(staging_invalid());
     }
-    validate_candidate_path(
-        &checkpoint.candidate.relative_path,
-        &operation.id,
-        &binding.source.folder,
-    )?;
     Ok(checkpoint)
 }
 
-pub(crate) fn validate_candidate_path(
+fn candidate_location(
     relative_path: &str,
     operation_id: &str,
     folder: &str,
-) -> Result<String, AppError> {
+) -> Result<(StagingArea, String), AppError> {
     let parsed_operation_id = Uuid::parse_str(operation_id).map_err(|_| staging_invalid())?;
     if parsed_operation_id.to_string() != operation_id {
         return Err(staging_invalid());
@@ -853,36 +968,54 @@ pub(crate) fn validate_candidate_path(
         return Err(staging_invalid());
     }
     let components = relative_path.split('/').collect::<Vec<_>>();
-    if components.len() != 6
-        || components[0] != "skill_hub"
-        || components[1] != "staging"
-        || components[2] != operation_id
-        || components[3] != "candidates"
-        || components[5] != folder
-    {
+    let (area, id) = match components.as_slice() {
+        ["skill_hub", "staging", op, "candidates", id, leaf]
+            if *op == operation_id && *leaf == folder =>
+        {
+            (StagingArea::Control, *id)
+        }
+        [name, leaf] if cfg!(target_os = "macos") && *leaf == folder => (
+            StagingArea::Library,
+            name.strip_prefix(LIBRARY_STAGING_PREFIX)
+                .and_then(|value| value.strip_prefix(operation_id))
+                .and_then(|value| value.strip_prefix('-'))
+                .ok_or_else(staging_invalid)?,
+        ),
+        _ => return Err(staging_invalid()),
+    };
+    let candidate_id = Uuid::parse_str(id).map_err(|_| staging_invalid())?;
+    if candidate_id.to_string() != id {
         return Err(staging_invalid());
     }
-    let candidate_id = Uuid::parse_str(components[4]).map_err(|_| staging_invalid())?;
-    if candidate_id.to_string() != components[4] {
-        return Err(staging_invalid());
-    }
-    Ok(candidate_id.to_string())
+    Ok((area, candidate_id.to_string()))
 }
 
 async fn copy_candidate(
+    service: &SkillHubService,
     control_root: &Path,
-    operation_id: &str,
+    operation: &ImportOperation,
     candidate_id: &str,
     source: &FrozenSourceManifest,
     options: StageOptions,
 ) -> Result<OwnedCandidate, AppError> {
     let control_root = control_root.to_path_buf();
-    let operation_id = operation_id.to_string();
+    let operation_id = operation.id.clone();
+    #[cfg(target_os = "macos")]
+    let library = Some((
+        PathBuf::from(current_library(service, operation).await?),
+        operation.binding.library_identity.clone(),
+    ));
+    #[cfg(not(target_os = "macos"))]
+    let library = {
+        let _ = service;
+        None
+    };
     let candidate_id = candidate_id.to_string();
     let source = source.clone();
     tokio::task::spawn_blocking(move || {
         copy_candidate_blocking(
             &control_root,
+            library,
             &operation_id,
             &candidate_id,
             &source,
@@ -895,6 +1028,7 @@ async fn copy_candidate(
 
 fn copy_candidate_blocking(
     control_root: &Path,
+    library: Option<(PathBuf, String)>,
     operation_id: &str,
     candidate_id: &str,
     source: &FrozenSourceManifest,
@@ -905,20 +1039,23 @@ fn copy_candidate_blocking(
     let source_root =
         open_verified_root(&canonical_source, &source.identity).map_err(|_| base_stale())?;
 
-    let root = open_control_root(control_root).map_err(map_persistence_error)?;
-    let skill_hub = open_or_create_dir(&root, "skill_hub", true).map_err(map_persistence_error)?;
-    let staging = open_or_create_dir(&skill_hub, "staging", true).map_err(map_persistence_error)?;
-    let operation =
-        open_or_create_dir(&staging, operation_id, true).map_err(map_persistence_error)?;
-    let candidates =
-        open_or_create_dir(&operation, "candidates", true).map_err(map_persistence_error)?;
-    let candidate = create_owned_candidate_dir(&candidates, candidate_id)?;
+    let control = open_control_root(control_root).map_err(map_persistence_error)?;
+    let (area, library_root) = select_staging_area(&control, library.as_ref())?;
+    let parent_name = area.parent_name(operation_id, candidate_id);
+    let candidates = staging_parent(&control, library_root.as_ref(), area, operation_id, true)?;
+    let candidate = create_owned_candidate_dir(&candidates, candidate_id, &parent_name)?;
     let mut owned = OwnedCandidate {
         id: candidate_id.to_owned(),
-        relative_path: format!(
-            "skill_hub/staging/{operation_id}/candidates/{candidate_id}/{}",
-            source.folder
-        ),
+        relative_path: match area {
+            StagingArea::Control => format!(
+                "skill_hub/staging/{operation_id}/candidates/{parent_name}/{}",
+                source.folder
+            ),
+            StagingArea::Library => format!("{parent_name}/{}", source.folder),
+        },
+        library: library.filter(|_| area == StagingArea::Library),
+        #[cfg(not(windows))]
+        parent_name,
         directory_identity: None,
         #[cfg(not(windows))]
         root_identity: cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?),
@@ -991,31 +1128,30 @@ fn create_candidate_payload(parent: &Dir, folder: &str) -> Result<Dir, AppError>
     open_or_create_dir(parent, folder, false).map_err(map_persistence_error)
 }
 
-fn create_owned_candidate_dir(parent: &Dir, candidate_id: &str) -> Result<Dir, AppError> {
+fn create_owned_candidate_dir(
+    parent: &Dir,
+    candidate_id: &str,
+    name: &str,
+) -> Result<Dir, AppError> {
     let parsed = Uuid::parse_str(candidate_id).map_err(|_| staging_invalid())?;
     if parsed.to_string() != candidate_id {
         return Err(staging_invalid());
     }
     #[cfg(windows)]
-    return super::directory_move::create_windows_directory_noreplace(
-        parent,
-        OsStr::new(candidate_id),
-    )
-    .map_err(|_| staging_io());
+    return super::directory_move::create_windows_directory_noreplace(parent, OsStr::new(name))
+        .map_err(|_| staging_io());
 
     #[cfg(not(windows))]
     {
-        parent.create_dir(candidate_id).map_err(|_| staging_io())?;
+        parent.create_dir(name).map_err(|_| staging_io())?;
         let opened = (|| {
             sync_dir(parent).map_err(map_persistence_error)?;
-            open_or_create_dir(parent, candidate_id, false).map_err(map_persistence_error)
+            open_or_create_dir(parent, name, false).map_err(map_persistence_error)
         })();
         match opened {
             Ok(directory) => Ok(directory),
             Err(error) => {
-                parent
-                    .remove_dir(candidate_id)
-                    .map_err(|_| cleanup_failed())?;
+                parent.remove_dir(name).map_err(|_| cleanup_failed())?;
                 sync_dir(parent).map_err(|_| cleanup_failed())?;
                 Err(error)
             }
@@ -1171,20 +1307,42 @@ fn read_frozen_source_file(
 }
 
 async fn verify_candidate(
+    service: &SkillHubService,
     control_root: &Path,
-    operation_id: &str,
+    operation: &ImportOperation,
     source: &FrozenSourceManifest,
     relative_path: &str,
     expected_identity: Option<&str>,
+    expected_container: Option<&str>,
 ) -> Result<(), AppError> {
-    let candidate_id = validate_candidate_path(relative_path, operation_id, &source.folder)?;
+    let (area, id) = candidate_location(relative_path, &operation.id, &source.folder)?;
+    let library = if area == StagingArea::Library {
+        Some((
+            PathBuf::from(current_library(service, operation).await?),
+            operation.binding.library_identity.clone(),
+        ))
+    } else {
+        None
+    };
     let control_root = control_root.to_path_buf();
-    let operation_id = operation_id.to_string();
+    let operation_id = operation.id.clone();
     let source = source.clone();
     let expected_identity = expected_identity.map(str::to_owned);
+    let expected_container = expected_container.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
-        let candidate = open_candidate_dir(&root, &operation_id, &candidate_id, &source.folder)?;
+        let control = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let library = library
+            .as_ref()
+            .map(|(path, identity)| open_staging_library(path, identity))
+            .transpose()?;
+        let parent = open_candidate_parent(&control, library.as_ref(), &operation_id, area, &id)?;
+        if let Some(expected) = expected_container
+            && cap_identity(&parent.dir_metadata().map_err(|_| staging_io())?) != expected
+        {
+            return Err(staging_invalid());
+        }
+        let candidate =
+            open_or_create_dir(&parent, &source.folder, false).map_err(map_persistence_error)?;
         if let Some(expected) = expected_identity
             && cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?) != expected
         {
@@ -1196,22 +1354,52 @@ async fn verify_candidate(
     .map_err(|_| staging_io())?
 }
 
-fn open_candidate_dir(
-    root: &Dir,
+pub(super) fn open_staged_candidate_parent(
+    control: &Dir,
+    library: &Dir,
     operation_id: &str,
-    candidate_id: &str,
+    candidate: &StagedCandidate,
     folder: &str,
+) -> Result<Option<Dir>, AppError> {
+    let (area, id) = candidate_location(&candidate.relative_path, operation_id, folder)?;
+    if area == StagingArea::Library {
+        let name = area.parent_name(operation_id, &id);
+        match library.symlink_metadata(&name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(staging_io()),
+            Ok(metadata) => {
+                if !metadata.is_dir()
+                    || is_cap_link_like(&metadata)
+                    || candidate.container_identity.as_deref() != Some(&cap_identity(&metadata))
+                {
+                    return Err(staging_invalid());
+                }
+            }
+        }
+    }
+    let parent = open_candidate_parent(control, Some(library), operation_id, area, &id)?;
+    if let Some(expected) = &candidate.container_identity
+        && cap_identity(&parent.dir_metadata().map_err(|_| staging_io())?) != *expected
+    {
+        return Err(staging_invalid());
+    }
+    Ok(Some(parent))
+}
+
+fn open_candidate_parent(
+    control: &Dir,
+    library: Option<&Dir>,
+    operation_id: &str,
+    area: StagingArea,
+    candidate_id: &str,
 ) -> Result<Dir, AppError> {
-    let skill_hub = open_or_create_dir(root, "skill_hub", false).map_err(map_persistence_error)?;
-    let staging =
-        open_or_create_dir(&skill_hub, "staging", false).map_err(map_persistence_error)?;
-    let operation =
-        open_or_create_dir(&staging, operation_id, false).map_err(map_persistence_error)?;
-    let candidates =
-        open_or_create_dir(&operation, "candidates", false).map_err(map_persistence_error)?;
-    let candidate =
-        open_or_create_dir(&candidates, candidate_id, false).map_err(map_persistence_error)?;
-    open_or_create_dir(&candidate, folder, false).map_err(map_persistence_error)
+    let candidates = staging_parent(control, library, area, operation_id, false)?;
+    open_or_create_dir(
+        &candidates,
+        &area.parent_name(operation_id, candidate_id),
+        false,
+    )
+    .map_err(map_persistence_error)
 }
 
 pub(crate) fn verify_candidate_tree(
@@ -1368,15 +1556,19 @@ async fn cleanup_owned_candidate(
     let operation_id = operation_id.to_string();
     let candidate = candidate.clone();
     tokio::task::spawn_blocking(move || {
-        let root = open_control_root(&control_root).map_err(map_persistence_error)?;
-        let skill_hub =
-            open_or_create_dir(&root, "skill_hub", false).map_err(map_persistence_error)?;
-        let staging =
-            open_or_create_dir(&skill_hub, "staging", false).map_err(map_persistence_error)?;
-        let operation =
-            open_or_create_dir(&staging, &operation_id, false).map_err(map_persistence_error)?;
-        let candidates =
-            open_or_create_dir(&operation, "candidates", false).map_err(map_persistence_error)?;
+        let control = open_control_root(&control_root).map_err(map_persistence_error)?;
+        let library = candidate
+            .library
+            .as_ref()
+            .map(|(path, identity)| open_staging_library(path, identity))
+            .transpose()?;
+        let candidates = staging_parent(
+            &control,
+            library.as_ref(),
+            candidate.area(),
+            &operation_id,
+            false,
+        )?;
         remove_owned_candidate(&candidates, &candidate)
     })
     .await
@@ -1385,11 +1577,11 @@ async fn cleanup_owned_candidate(
 
 #[cfg(not(windows))]
 fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<(), AppError> {
-    let candidate_id = &candidate.id;
-    let parsed = Uuid::parse_str(candidate_id).map_err(|_| cleanup_failed())?;
-    if parsed.to_string() != *candidate_id {
+    let parsed = Uuid::parse_str(&candidate.id).map_err(|_| cleanup_failed())?;
+    if parsed.to_string() != candidate.id {
         return Err(cleanup_failed());
     }
+    let candidate_id = &candidate.parent_name;
     let metadata = parent
         .symlink_metadata(candidate_id)
         .map_err(|_| cleanup_failed())?;
@@ -1679,15 +1871,37 @@ fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<()
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn staging_library_rejects_a_symlink_to_the_original_directory_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().canonicalize().unwrap().join("library");
+    let moved = original.with_file_name("moved-library");
+    std::fs::create_dir(&original).unwrap();
+    let directory = Dir::open_ambient_dir(&original, cap_std::ambient_authority()).unwrap();
+    let identity = cap_identity(&directory.dir_metadata().unwrap());
+    std::fs::rename(&original, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    assert_eq!(
+        open_staging_library(&original, &identity)
+            .unwrap_err()
+            .code(),
+        "BASE_STALE"
+    );
+    assert_eq!(std::fs::read_dir(moved).unwrap().count(), 0);
+}
+
 #[cfg(all(test, not(windows)))]
 #[test]
 fn candidate_payload_creation_and_cleanup_preserve_an_occupied_name() {
     let temp = tempfile::tempdir().unwrap();
     let parent = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
     let id = Uuid::new_v4().to_string();
-    let candidate = create_owned_candidate_dir(&parent, &id).unwrap();
+    let candidate = create_owned_candidate_dir(&parent, &id, &id).unwrap();
     let owned = OwnedCandidate {
         relative_path: format!("{id}/payload"),
+        parent_name: id.clone(),
+        library: None,
         directory_identity: None,
         root_identity: cap_identity(&candidate.dir_metadata().unwrap()),
         id,
@@ -1713,7 +1927,7 @@ mod windows_cleanup_tests {
 
     fn candidate_fixture(parent: &Dir, root: &Path) -> OwnedCandidate {
         let id = Uuid::new_v4().to_string();
-        let candidate = create_owned_candidate_dir(parent, &id).unwrap();
+        let candidate = create_owned_candidate_dir(parent, &id, &id).unwrap();
         let mut identities = BTreeMap::from([(
             PathBuf::new(),
             super::super::security::cap_identity(&candidate.dir_metadata().unwrap()),
@@ -1733,6 +1947,7 @@ mod windows_cleanup_tests {
         OwnedCandidate {
             id,
             relative_path: String::new(),
+            library: None,
             directory_identity: None,
             identities,
         }

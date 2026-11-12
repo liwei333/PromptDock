@@ -1079,6 +1079,175 @@ impl Drop for MountedStagingImage {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "creates and mounts an isolated test image using hdiutil"]
+async fn import_to_a_library_on_another_volume_uses_same_volume_candidate() {
+    use crate::skill_hub::{
+        import_confirm::confirm_new_import,
+        import_publish::{
+            PublishFault, PublishOptions, finalize_published_import, publish_import_with_options,
+        },
+        import_recovery::{RecoveryOutcome, recover_interrupted_imports},
+        import_switch::checkpoint_import_switching,
+    };
+
+    let mut image = MountedStagingImage::create();
+    let host = tempdir().unwrap();
+    let library = image.mount.join("library");
+    let control = host.path().join("control");
+    let incoming = host.path().join("incoming");
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&control).unwrap();
+    write_skill(&incoming);
+    let source = incoming.join("new-skill");
+    let original = tree_manifest(&source);
+    let (library_device, control_device) = (file_identity(&library).0, file_identity(&control).0);
+    assert_ne!(library_device, control_device);
+    eprintln!(
+        "central library {} device {library_device}; control {} device {control_device}",
+        library.display(),
+        control.display()
+    );
+
+    let database = Database::connect_path(host.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(database.pool().clone());
+    let repo = SkillHubRepository::new(database.pool().clone());
+    service
+        .configure_library(library.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let plan = service
+        .preview_local_import(source.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let store = Mutex::new(ImportPlanStore::default());
+    let token = store.lock().unwrap().insert(plan).token;
+    let operation = confirm_new_import(
+        &store,
+        &service,
+        &repo,
+        &control,
+        &token,
+        "cross-volume-copy",
+    )
+    .await
+    .expect("cross-volume import completes via same-volume candidate");
+    assert_eq!(operation.state, ImportOperationState::CleanupDone);
+    assert_eq!(operation.recovery_metadata["stagedCheckpointVersion"], 3);
+    let staged = operation.recovery_metadata["stagingPath"].as_str().unwrap();
+    assert!(staged.starts_with(&format!(".promptdock-import-{}-", operation.id)));
+    assert!(!library.join(staged).exists());
+    assert!(!library.join(staged).parent().unwrap().exists());
+    assert!(!control.join("skill_hub/staging").exists());
+    assert_eq!(tree_manifest(&library.join("new-skill")), original);
+    assert_eq!(tree_manifest(&source), original);
+    let events = repo
+        .list_import_operation_events(&operation.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[6].code, "IMPORT_CLEANUP_DONE");
+    let replay = finalize_published_import(&service, &repo, &control, &operation.id)
+        .await
+        .unwrap();
+    assert_eq!(replay, operation);
+
+    let recovery_source = incoming.join("recover-skill");
+    write_skill_named(&incoming, "recover-skill");
+    fs::write(recovery_source.join("SKILL.md"), "---\nname: Recovery on another volume\ndescription: Recovery fixture\n---\nRecovery bytes\n").unwrap();
+    let recovery_manifest = tree_manifest(&recovery_source);
+    let plan = service
+        .preview_local_import(recovery_source.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let token = store.lock().unwrap().insert(plan).token;
+    let prepared =
+        prepare_import_operation(&store, &service, &repo, &token, "cross-volume-recovery")
+            .await
+            .unwrap()
+            .operation;
+    let id = &prepared.id;
+    checkpoint_import_backed_up(&service, &repo, &control, id)
+        .await
+        .unwrap();
+    let staged = checkpoint_import_staged(&service, &repo, &control, id)
+        .await
+        .unwrap();
+    let candidate = library.join(staged.recovery_metadata["stagingPath"].as_str().unwrap());
+    let candidate_identity = file_identity(&candidate);
+    assert_eq!(candidate_identity.0, file_identity(&library).0);
+    checkpoint_import_switching(&service, &repo, &control, id)
+        .await
+        .unwrap();
+    let interrupted = publish_import_with_options(
+        &service,
+        &repo,
+        &control,
+        id,
+        PublishOptions {
+            fault: Some(PublishFault::AfterRename),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(interrupted.code(), "IMPORT_PUBLISH_IO");
+    let target = library.join("recover-skill");
+    assert_eq!(file_identity(&target), candidate_identity);
+    assert!(!candidate.exists());
+    fs::remove_dir(candidate.parent().unwrap()).unwrap();
+    assert_eq!(
+        repo.list_import_operation_events(id).await.unwrap().len(),
+        4
+    );
+    database.pool().close().await;
+
+    let reopened = Database::connect_path(host.path().join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(reopened.pool().clone());
+    let repo = SkillHubRepository::new(reopened.pool().clone());
+    let reports = recover_interrupted_imports(&service, &repo, &control)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].operation_id.as_deref(), Some(id.as_str()));
+    assert_eq!(reports[0].outcome, RecoveryOutcome::Completed);
+    assert_eq!(
+        repo.get_import_operation(id).await.unwrap().unwrap().state,
+        ImportOperationState::CleanupDone
+    );
+    assert_eq!(file_identity(&target), candidate_identity);
+    assert_eq!(tree_manifest(&target), recovery_manifest);
+    assert_eq!(tree_manifest(&recovery_source), recovery_manifest);
+    assert_eq!(
+        repo.list_import_operation_events(id).await.unwrap().len(),
+        7
+    );
+    let indexes: i64 = sqlx::query_scalar("SELECT count(*) FROM sh_skills")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(indexes, 2);
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(reopened.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    reopened.pool().close().await;
+    assert!(image.detach());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "creates and mounts an isolated test image using hdiutil"]
 async fn real_enospc_during_staging_recovers_after_freeing_disk_space() {
     use std::io::Write;
 

@@ -170,6 +170,7 @@ pub(crate) async fn checkpoint_import_switching_with_options(
         .map_err(|_| invalid())?
         .ok_or_else(invalid)?;
     let staged = validate_checkpoint_and_candidate(
+        service,
         control_root,
         &operation,
         &binding,
@@ -283,6 +284,7 @@ pub(crate) async fn checkpoint_import_switching_with_options(
         return Err(invalid());
     }
     validate_checkpoint_and_candidate(
+        service,
         control_root,
         &operation,
         &binding,

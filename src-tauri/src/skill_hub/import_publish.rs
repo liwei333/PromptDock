@@ -28,7 +28,7 @@ use super::{
         ImmutablePublishFault, PersistenceError, open_control_root, open_or_create_dir,
         publish_immutable_file, read_immutable_file, sync_dir,
     },
-    import_stage::{StagedCandidate, validate_candidate_path, verify_candidate_tree},
+    import_stage::{StagedCandidate, open_staged_candidate_parent, verify_candidate_tree},
     import_switch::read_switching_evidence,
     repositories::{SkillHubRepository, read_import_operation},
     security::{
@@ -442,7 +442,9 @@ pub(super) async fn unpublished_migration_guard(
     Ok(move || {
         let handles = context.handles()?;
         let folder = &context.binding.source.folder;
-        let candidate = entry_identity(&handles.parent, folder)?.ok_or_else(target_conflict)?;
+        let candidate = handles
+            .staged_identity(folder)?
+            .ok_or_else(target_conflict)?;
         if context
             .candidate
             .directory_identity
@@ -461,7 +463,7 @@ pub(super) async fn unpublished_migration_guard(
             if target.is_some() {
                 return Err(target_conflict());
             }
-            let tree = open_or_create_dir(&handles.parent, folder, false).map_err(map_io)?;
+            let tree = open_or_create_dir(handles.parent()?, folder, false).map_err(map_io)?;
             if directory_identity(&tree)? != candidate {
                 return Err(invalid());
             }
@@ -469,7 +471,7 @@ pub(super) async fn unpublished_migration_guard(
         }
         if target.as_ref() == Some(&candidate)
             || entry_identity(&handles.library, folder)? != target
-            || entry_identity(&handles.parent, folder)?.as_ref() != Some(&candidate)
+            || handles.staged_identity(folder)?.as_ref() != Some(&candidate)
         {
             return Err(target_conflict());
         }
@@ -509,7 +511,7 @@ async fn lock_migration_publication(
     Ok(Some(tx))
 }
 
-async fn current_library(
+pub(super) async fn current_library(
     service: &SkillHubService,
     operation: &ImportOperation,
 ) -> Result<String, AppError> {
@@ -566,7 +568,7 @@ impl CleanupEvidence {
         if actual != self.bytes {
             return Err(invalid());
         }
-        verify_no_staged_payload(&handles.parent)?;
+        handles.verify_no_staged_payload()?;
         context.check_handles(&handles)
     }
 }
@@ -593,7 +595,7 @@ impl PublishedGuard {
             }
         }
         context.check_handles(handles)?;
-        if entry_identity(&handles.parent, folder)?.is_some()
+        if handles.staged_identity(folder)?.is_some()
             || entry_identity(&handles.library, folder)?.as_deref()
                 != Some(self.target_identity.as_str())
         {
@@ -605,8 +607,28 @@ impl PublishedGuard {
 struct Handles {
     control: Dir,
     journal: Dir,
-    parent: Dir,
+    parent: Option<Dir>,
     library: Dir,
+}
+
+impl Handles {
+    fn parent(&self) -> Result<&Dir, AppError> {
+        self.parent.as_ref().ok_or_else(target_conflict)
+    }
+
+    fn staged_identity(&self, folder: &str) -> Result<Option<String>, AppError> {
+        match &self.parent {
+            Some(parent) => entry_identity(parent, folder),
+            None => Ok(None),
+        }
+    }
+
+    fn verify_no_staged_payload(&self) -> Result<(), AppError> {
+        if let Some(parent) = &self.parent {
+            verify_no_staged_payload(parent)?;
+        }
+        Ok(())
+    }
 }
 
 impl Context {
@@ -708,7 +730,7 @@ impl Context {
     fn finalize(&self, guard: PublishedGuard) -> Result<(Value, CleanupEvidence), AppError> {
         let handles = self.handles()?;
         guard.recheck_with_handles(self, &handles)?;
-        verify_no_staged_payload(&handles.parent)?;
+        handles.verify_no_staged_payload()?;
         let mut metadata = self.operation.recovery_metadata.clone();
         let verified_hash = metadata
             .get("fsVerifiedCheckpointSha256")
@@ -743,9 +765,41 @@ impl Context {
                 &mut PublishOptions::default(),
             )?;
         }
+        if let Some(identity) = &self.candidate.container_identity {
+            self.remove_library_container(&guard, identity)?;
+        }
         let evidence = CleanupEvidence { guard, bytes };
         evidence.recheck(self)?;
         Ok((metadata, evidence))
+    }
+
+    fn remove_library_container(
+        &self,
+        guard: &PublishedGuard,
+        expected_identity: &str,
+    ) -> Result<(), AppError> {
+        let handles = self.handles()?;
+        guard.recheck_with_handles(self, &handles)?;
+        handles.verify_no_staged_payload()?;
+        if handles.parent.is_some() {
+            let name = Path::new(&self.candidate.relative_path)
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .ok_or_else(invalid)?;
+            match entry_identity(&handles.library, name)? {
+                Some(identity) if identity == expected_identity => {
+                    match handles.library.remove_dir(name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(io()),
+                    }
+                }
+                None => {}
+                Some(_) => return Err(invalid()),
+            }
+        }
+        sync_dir(&handles.library).map_err(map_io)
     }
 
     fn handles(&self) -> Result<Handles, AppError> {
@@ -754,22 +808,6 @@ impl Context {
         }
         let control = open_control_root(&self.control).map_err(map_io)?;
         let journal = descend(&control, &["skill_hub", "journals", &self.operation.id])?;
-        let candidate_id = validate_candidate_path(
-            &self.candidate.relative_path,
-            &self.operation.id,
-            &self.binding.source.folder,
-        )
-        .map_err(|_| invalid())?;
-        let parent = descend(
-            &control,
-            &[
-                "skill_hub",
-                "staging",
-                &self.operation.id,
-                "candidates",
-                &candidate_id,
-            ],
-        )?;
         let path = verify_stored_root(&self.library, &self.operation.binding.library_identity)
             .map_err(|_| stale())?;
         if path != self.library {
@@ -777,6 +815,20 @@ impl Context {
         }
         let library = open_verified_root(&path, &self.operation.binding.library_identity)
             .map_err(|_| stale())?;
+        let parent = open_staged_candidate_parent(
+            &control,
+            &library,
+            &self.operation.id,
+            &self.candidate,
+            &self.binding.source.folder,
+        )
+        .map_err(|error| {
+            if error.code() == "IMPORT_STAGING_IO" {
+                io()
+            } else {
+                invalid()
+            }
+        })?;
         Ok(Handles {
             control,
             journal,
@@ -789,12 +841,16 @@ impl Context {
         for (a, b) in [
             (&fresh.control, &h.control),
             (&fresh.journal, &h.journal),
-            (&fresh.parent, &h.parent),
             (&fresh.library, &h.library),
         ] {
             if directory_identity(a)? != directory_identity(b)? {
                 return Err(invalid());
             }
+        }
+        if fresh.parent.as_ref().map(directory_identity).transpose()?
+            != h.parent.as_ref().map(directory_identity).transpose()?
+        {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -839,12 +895,12 @@ impl Context {
     // Returns the only two admissible ownership states. Metadata inspection never follows a link.
     fn location(&self, h: &Handles, intent: Option<&PublishIntent>) -> Result<bool, AppError> {
         let folder = &self.binding.source.folder;
-        let mut candidate = entry_identity(&h.parent, folder)?;
+        let mut candidate = h.staged_identity(folder)?;
         let target = entry_identity(&h.library, folder)?;
         // A rename between the two metadata reads can appear as dual presence of
         // one inode. Re-read the source name; real simultaneous directories still fail.
         if candidate.is_some() && candidate == target {
-            candidate = entry_identity(&h.parent, folder)?;
+            candidate = h.staged_identity(folder)?;
         }
         match (candidate, target, intent) {
             (Some(c), None, i) => {
@@ -858,12 +914,12 @@ impl Context {
                 {
                     return Err(target_conflict());
                 }
-                let root = open_or_create_dir(&h.parent, folder, false).map_err(map_io)?;
+                let root = open_or_create_dir(h.parent()?, folder, false).map_err(map_io)?;
                 if directory_identity(&root)? != c {
                     return Err(invalid());
                 }
                 verify_candidate_tree(&root, &self.binding.source).map_err(|_| invalid())?;
-                if entry_identity(&h.parent, folder)?.as_deref() != Some(c.as_str()) {
+                if h.staged_identity(folder)?.as_deref() != Some(c.as_str()) {
                     return Err(invalid());
                 }
                 Ok(true)
@@ -948,7 +1004,7 @@ impl Context {
                     return Err(invalid());
                 }
                 self.verify_source()?;
-                match entry_identity(&h.parent, &self.binding.source.folder)? {
+                match h.staged_identity(&self.binding.source.folder)? {
                     Some(identity) => self.expected_intent(identity),
                     None => self.intent(&h)?.ok_or_else(invalid)?.0,
                 }
@@ -1071,10 +1127,10 @@ impl Context {
     ) -> Result<VerifiedCandidate, AppError> {
         #[cfg(not(windows))]
         let candidate =
-            open_or_create_dir(&h.parent, &self.binding.source.folder, false).map_err(map_io)?;
+            open_or_create_dir(h.parent()?, &self.binding.source.folder, false).map_err(map_io)?;
         #[cfg(windows)]
         let candidate = open_directory_for_rename(
-            &h.parent,
+            h.parent()?,
             OsStr::new(&self.binding.source.folder),
             &intent.candidate_identity,
         )
@@ -1112,7 +1168,7 @@ impl Context {
                 self.check_handles(&h)?;
                 let folder = &self.binding.source.folder;
                 if directory_identity(&candidate.directory)? != intent.candidate_identity
-                    || entry_identity(&h.parent, folder)?.as_deref()
+                    || h.staged_identity(folder)?.as_deref()
                         != Some(intent.candidate_identity.as_str())
                 {
                     return Err(target_conflict());
@@ -1121,7 +1177,7 @@ impl Context {
                 {
                     use cap_std::fs::MetadataExt;
                     let target_device = h.library.dir_metadata().map_err(|_| io())?.dev();
-                    if h.parent.dir_metadata().map_err(|_| io())?.dev() != target_device
+                    if h.parent()?.dir_metadata().map_err(|_| io())?.dev() != target_device
                         || candidate.directory.dir_metadata().map_err(|_| io())?.dev()
                             != target_device
                     {
@@ -1131,7 +1187,7 @@ impl Context {
                 // The baseline read and rename are separate filesystem operations.
                 // RENAME_EXCL protects the target name from concurrent creation.
                 let result = exclusive_rename(
-                    &h.parent,
+                    h.parent()?,
                     folder,
                     &intent.candidate_identity,
                     &candidate.directory,
@@ -1157,7 +1213,9 @@ impl Context {
                 return Err(io());
             }
         }
-        sync_dir(&h.parent).map_err(map_io)?;
+        if let Some(parent) = &h.parent {
+            sync_dir(parent).map_err(map_io)?;
+        }
         sync_dir(&h.library).map_err(map_io)?;
         self.check_handles(&h)?;
         #[cfg(test)]
