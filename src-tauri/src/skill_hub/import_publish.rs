@@ -33,7 +33,7 @@ use super::{
     repositories::{SkillHubRepository, read_import_operation},
     security::{
         cap_identity, is_cap_link_like, open_verified_root, valid_handle_identity,
-        verify_stored_root,
+        verify_publish_library_root, verify_stored_root,
     },
     services::SkillHubService,
 };
@@ -808,13 +808,14 @@ impl Context {
         }
         let control = open_control_root(&self.control).map_err(map_io)?;
         let journal = descend(&control, &["skill_hub", "journals", &self.operation.id])?;
-        let path = verify_stored_root(&self.library, &self.operation.binding.library_identity)
-            .map_err(|_| stale())?;
+        let path =
+            verify_publish_library_root(&self.library, &self.operation.binding.library_identity)
+                .map_err(library_access_error)?;
         if path != self.library {
             return Err(stale());
         }
         let library = open_verified_root(&path, &self.operation.binding.library_identity)
-            .map_err(|_| stale())?;
+            .map_err(library_access_error)?;
         let parent = open_staged_candidate_parent(
             &control,
             &library,
@@ -1501,6 +1502,15 @@ fn io() -> AppError {
 }
 fn stale() -> AppError {
     AppError::skill_hub("BASE_STALE", "中央库或来源事实已变化")
+}
+fn library_access_error(error: AppError) -> AppError {
+    match error.code() {
+        "ENTRY_MISSING" | "PERMISSION_DENIED" => AppError::skill_hub(
+            "IMPORT_LIBRARY_UNAVAILABLE",
+            "暂时无法访问中央 Skill 库，请恢复目录连接或权限后重试",
+        ),
+        _ => stale(),
+    }
 }
 fn conflict() -> AppError {
     AppError::skill_hub("IMPORT_STATE_CONFLICT", "导入状态不允许中央发布")

@@ -142,6 +142,21 @@ pub fn cap_identity(metadata: &cap_std::fs::Metadata) -> String {
 }
 
 pub fn verify_stored_root(path: &Path, expected_identity: &str) -> Result<PathBuf, AppError> {
+    verify_stored_root_with_type_error(path, expected_identity, "ENTRY_MISSING")
+}
+
+pub(super) fn verify_publish_library_root(
+    path: &Path,
+    expected_identity: &str,
+) -> Result<PathBuf, AppError> {
+    verify_stored_root_with_type_error(path, expected_identity, "ROOT_UNVERIFIED")
+}
+
+fn verify_stored_root_with_type_error(
+    path: &Path,
+    expected_identity: &str,
+    wrong_type_code: &'static str,
+) -> Result<PathBuf, AppError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| safe_io_error(&error, "中央库目录"))?;
     if is_link_like(&metadata) {
@@ -151,7 +166,7 @@ pub fn verify_stored_root(path: &Path, expected_identity: &str) -> Result<PathBu
         ));
     }
     if !metadata.is_dir() {
-        return Err(AppError::skill_hub("ENTRY_MISSING", "中央库目录已丢失"));
+        return Err(AppError::skill_hub(wrong_type_code, "中央库目录已丢失"));
     }
     let canonical = path
         .canonicalize()

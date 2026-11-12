@@ -363,6 +363,117 @@ async fn with_options(
     .await
 }
 
+#[tokio::test]
+async fn startup_retries_a_temporarily_missing_library_but_rejects_a_replacement() {
+    enum Replacement {
+        Directory,
+        File,
+        Symlink,
+    }
+
+    for replacement in [
+        None,
+        Some(Replacement::Directory),
+        Some(Replacement::File),
+        Some(Replacement::Symlink),
+    ] {
+        let temp = tempdir().unwrap();
+        let f = backed_up_fixture(temp.path()).await;
+        let id = &f.operation.id;
+        let error = with_options(
+            &f,
+            PublishOptions {
+                fault: Some(PublishFault::AfterRename),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "IMPORT_PUBLISH_IO");
+        assert_state(&f, ImportOperationState::Switching, 4).await;
+        let target = f.library.join("new-skill");
+        let expected_identity = identity(&target);
+        let expected_manifest = tree_manifest(&target);
+        let prior_events = f.repository.list_import_operation_events(id).await.unwrap();
+        let detached = f.library.with_file_name("temporarily-detached");
+        fs::rename(&f.library, &detached).unwrap();
+        match replacement {
+            Some(Replacement::Directory) => {
+                fs::create_dir(&f.library).unwrap();
+                fs::write(f.library.join("sentinel"), b"external directory").unwrap();
+            }
+            Some(Replacement::File) => fs::write(&f.library, b"external file").unwrap(),
+            Some(Replacement::Symlink) => {
+                std::os::unix::fs::symlink(&detached, &f.library).unwrap()
+            }
+            None => {}
+        }
+        f.database.pool().close().await;
+
+        let database = Database::connect_path(temp.path().join("promptdock.sqlite3"))
+            .await
+            .unwrap();
+        let service = SkillHubService::new(database.pool().clone());
+        let repo = SkillHubRepository::new(database.pool().clone());
+        let reports = recover_interrupted_imports(&service, &repo, &f.control_root)
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        let pending = repo.get_import_operation(id).await.unwrap().unwrap();
+        if let Some(replacement) = replacement {
+            assert_eq!(reports[0].outcome, RecoveryOutcome::NeedsReview);
+            assert_eq!(reports[0].reason, Some("BASE_STALE"));
+            assert_eq!(pending.state, ImportOperationState::RecoveryRequired);
+            assert_eq!(
+                pending.recovery_from_state,
+                Some(ImportOperationState::Switching)
+            );
+            let events = repo.list_import_operation_events(id).await.unwrap();
+            assert_eq!(events.len(), 5);
+            assert_eq!(&events[..prior_events.len()], &prior_events);
+            assert_eq!(events[4].code, "IMPORT_RECOVERY_REQUIRED");
+            match replacement {
+                Replacement::Directory => {
+                    assert_eq!(
+                        fs::read(f.library.join("sentinel")).unwrap(),
+                        b"external directory"
+                    );
+                    assert!(!target.exists());
+                }
+                Replacement::File => assert_eq!(fs::read(&f.library).unwrap(), b"external file"),
+                Replacement::Symlink => assert_eq!(fs::read_link(&f.library).unwrap(), detached),
+            }
+            assert_eq!(identity(&detached.join("new-skill")), expected_identity);
+            assert_eq!(
+                tree_manifest(&detached.join("new-skill")),
+                expected_manifest
+            );
+        } else {
+            assert_eq!(reports[0].outcome, RecoveryOutcome::RetryLater);
+            assert_eq!(reports[0].reason, Some("IMPORT_LIBRARY_UNAVAILABLE"));
+            assert_eq!(pending, f.operation);
+            assert_eq!(
+                repo.list_import_operation_events(id).await.unwrap(),
+                prior_events
+            );
+            fs::rename(&detached, &f.library).unwrap();
+            let reports = recover_interrupted_imports(&service, &repo, &f.control_root)
+                .await
+                .unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, RecoveryOutcome::Completed);
+            let settled = repo.get_import_operation(id).await.unwrap().unwrap();
+            assert_eq!(settled.state, ImportOperationState::CleanupDone);
+            let events = repo.list_import_operation_events(id).await.unwrap();
+            assert_eq!(events.len(), 7);
+            assert_eq!(&events[..prior_events.len()], &prior_events);
+            assert_eq!(identity(&target), expected_identity);
+            assert_eq!(tree_manifest(&target), expected_manifest);
+        }
+        database.pool().close().await;
+    }
+}
+
 fn artifact(f: &BackedUpFixture, name: &str) -> PathBuf {
     staged_path(f).with_file_name(name)
 }

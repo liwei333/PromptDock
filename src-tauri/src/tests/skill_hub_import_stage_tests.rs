@@ -1211,6 +1211,27 @@ async fn import_to_a_library_on_another_volume_uses_same_volume_candidate() {
         .unwrap();
     let service = SkillHubService::new(reopened.pool().clone());
     let repo = SkillHubRepository::new(reopened.pool().clone());
+    let unavailable = library.with_file_name("temporarily-unavailable-library");
+    fs::rename(&library, &unavailable).unwrap();
+    let reports = recover_interrupted_imports(&service, &repo, &control)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, RecoveryOutcome::RetryLater);
+    assert_eq!(reports[0].reason, Some("IMPORT_LIBRARY_UNAVAILABLE"));
+    assert_eq!(
+        repo.get_import_operation(id).await.unwrap().unwrap().state,
+        ImportOperationState::Switching
+    );
+    assert_eq!(
+        repo.list_import_operation_events(id).await.unwrap().len(),
+        4
+    );
+    assert_eq!(
+        file_identity(&unavailable.join("recover-skill")),
+        candidate_identity
+    );
+    fs::rename(&unavailable, &library).unwrap();
     let reports = recover_interrupted_imports(&service, &repo, &control)
         .await
         .unwrap();
