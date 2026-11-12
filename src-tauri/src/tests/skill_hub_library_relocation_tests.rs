@@ -48,6 +48,112 @@ async fn fixture(root: &Path) -> (Database, SkillHubRepository, SkillDetail, Pat
 }
 
 #[tokio::test]
+#[ignore = "creates and mounts an isolated APFS image using hdiutil"]
+async fn cross_volume_relocation_preview_freezes_the_complete_tree() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut image =
+        super::skill_hub_import_stage_tests::MountedStagingImage::with_filesystem("256m", "APFS");
+    let temp = tempdir().unwrap();
+    let host = temp.path().canonicalize().unwrap();
+    let (db, repo, _, original, _) = fixture(&host).await;
+    let control = host.join("data");
+    let destination = image.mount.canonicalize().unwrap().join("destination");
+    fs::create_dir(&destination).unwrap();
+    assert_ne!(
+        fs::metadata(&original).unwrap().dev(),
+        fs::metadata(&destination).unwrap().dev()
+    );
+    eprintln!(
+        "relocation preview {} -> {}",
+        original.display(),
+        destination.display()
+    );
+    fs::create_dir_all(original.join(".private/empty")).unwrap();
+    let hidden = original.join(".private/receipt.json");
+    fs::write(&hidden, b"hidden receipt").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let destination_path = destination.to_str().unwrap();
+    let initial = preview(&repo, &control, destination_path)
+        .await
+        .expect("preview a complete cross-volume tree");
+    let serialized = serde_json::to_value(&initial).unwrap();
+    assert_eq!(serialized["crossVolume"]["fileCount"], 2);
+    assert_eq!(serialized["crossVolume"]["directoryCount"], 3);
+    let expected_bytes = fs::metadata(original.join("review/SKILL.md"))
+        .unwrap()
+        .len()
+        + fs::metadata(&hidden).unwrap().len();
+    assert_eq!(serialized["crossVolume"]["totalBytes"], expected_bytes);
+    assert_eq!(
+        preview(&repo, &control, destination_path)
+            .await
+            .unwrap()
+            .plan_hash,
+        initial.plan_hash
+    );
+    assert!(pending(&repo).await.unwrap().is_none());
+    assert!(!destination.join("library").exists());
+
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    let changed = preview(&repo, &control, destination_path).await.unwrap();
+    assert_ne!(changed.plan_hash, initial.plan_hash);
+    assert_eq!(
+        confirm(&repo, &control, destination_path, &initial.plan_hash)
+            .await
+            .unwrap_err()
+            .code(),
+        "BASE_STALE"
+    );
+    assert_eq!(
+        confirm(&repo, &control, destination_path, &changed.plan_hash)
+            .await
+            .unwrap_err()
+            .code(),
+        "LIBRARY_RELOCATION_CROSS_VOLUME"
+    );
+    assert!(pending(&repo).await.unwrap().is_none());
+    assert!(original.is_dir());
+    assert!(fs::read_dir(&destination).unwrap().next().is_none());
+    assert_eq!(fs::read(&hidden).unwrap(), b"hidden receipt");
+
+    let replacement = hidden.with_file_name("replacement");
+    fs::write(&replacement, b"hidden receipt").unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(replacement, &hidden).unwrap();
+    let replaced = preview(&repo, &control, destination_path).await.unwrap();
+    let changed_tree = serde_json::to_value(&changed).unwrap();
+    let replaced_tree = serde_json::to_value(&replaced).unwrap();
+    assert_eq!(
+        changed_tree["crossVolume"]["contentSha256"],
+        replaced_tree["crossVolume"]["contentSha256"]
+    );
+    assert_ne!(
+        changed_tree["crossVolume"]["sourceSha256"],
+        replaced_tree["crossVolume"]["sourceSha256"]
+    );
+    assert_ne!(changed.plan_hash, replaced.plan_hash);
+
+    std::os::unix::fs::symlink(&control, original.join("outside-link")).unwrap();
+    assert_eq!(
+        preview(&repo, &control, destination_path)
+            .await
+            .unwrap_err()
+            .code(),
+        "LIBRARY_RELOCATION_UNSUPPORTED_ENTRY"
+    );
+    assert!(
+        fs::symlink_metadata(original.join("outside-link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(fs::read_dir(&destination).unwrap().next().is_none());
+    db.close().await;
+    assert!(image.detach());
+}
+
+#[tokio::test]
 async fn relocation_preserves_index_and_snapshot_through_rescan() {
     let temp = tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

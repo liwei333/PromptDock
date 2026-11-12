@@ -114,6 +114,14 @@ onMounted(() => {
       </p>
       <p v-if="pending?.rollbackRequested">已请求恢复到原位置。</p>
       <p v-else-if="pending">检测到未完成的迁移。可继续迁移或恢复到原位置。</p>
+      <template v-else-if="plan.crossVolume">
+        <p>
+          跨卷预览 · {{ plan.crossVolume.fileCount }} 个文件、
+          {{ plan.crossVolume.directoryCount }} 个子目录，
+          {{ plan.crossVolume.totalBytes.toLocaleString() }} 字节。
+        </p>
+        <p>跨卷移动暂未开放。可以返回并选择同一卷的新位置。</p>
+      </template>
       <p v-else>整个目录将移至同一卷的新位置，索引、修订和快照会保留。</p>
     </template>
     <template #footer>
@@ -126,7 +134,7 @@ onMounted(() => {
         恢复原位置
       </PdButton>
       <PdButton
-        v-if="plan"
+        v-if="plan && !plan.crossVolume"
         variant="primary"
         data-test="skill-relocation-confirm"
         :loading="working"

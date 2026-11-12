@@ -940,6 +940,38 @@ describe("Skill Hub A1 page", () => {
     wrapper.unmount();
   });
 
+  it("shows cross-volume inventory without offering a write action", async () => {
+    const plan = {
+      libraryId: library.id,
+      originalPath: library.canonicalPath,
+      destinationParent: "/Volumes/TestDisk",
+      destinationPath: "/Volumes/TestDisk/中央技能库",
+      planHash: "a".repeat(64),
+      crossVolume: { fileCount: 2, directoryCount: 3, totalBytes: 64 },
+    };
+    skillHubApi.getLibrary.mockResolvedValue(library);
+    skillHubApi.relocationStatus.mockResolvedValue({
+      supported: true,
+      pending: null,
+    });
+    chooseSkillLibraryDirectory.mockResolvedValue(plan.destinationParent);
+    skillHubApi.previewRelocation.mockResolvedValue(plan);
+    const wrapper = await mountPage();
+    await wrapper
+      .get('[data-test="skill-library-relocation"]')
+      .trigger("click");
+    await flushPromises();
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("跨卷预览");
+    expect(dialog?.textContent).toContain("2 个文件");
+    expect(dialog?.textContent).toContain("3 个子目录");
+    expect(
+      dialog?.querySelector('[data-test="skill-relocation-confirm"]'),
+    ).toBeNull();
+    expect(skillHubApi.confirmRelocation).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
   it("loads a persisted central library move and explicitly resumes it", async () => {
     const pending = {
       id: "move-1",

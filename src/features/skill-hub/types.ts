@@ -259,6 +259,11 @@ export interface SkillRelocationPlan {
   destinationParent: string;
   destinationPath: string;
   planHash: string;
+  crossVolume?: {
+    fileCount: number;
+    directoryCount: number;
+    totalBytes: number;
+  };
 }
 
 export interface SkillRelocationStatus {

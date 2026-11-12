@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::DirExt;
 use cap_fs_ext::MetadataExt;
 use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,8 @@ use super::{
     repositories::SkillHubRepository,
     security::{cap_identity, open_verified_root, validate_library_root, verify_stored_root},
 };
+
+mod tree;
 
 impl RelocationPlan {
     fn hash(&self) -> Result<String, AppError> {
@@ -120,11 +123,25 @@ fn build_plan(
         identity: library.identity.clone(),
         original_parent_identity: old.identity,
         destination_parent_identity: new.identity,
+        cross_volume: None,
     };
     check_control(&plan, &control)?;
     let layout = Layout::open(&plan)?;
     if layout.moved {
         return Err(stale());
+    }
+    if layout.cross_volume {
+        let source = layout
+            .original
+            .open_dir_nofollow(name)
+            .map_err(|_| stale())?;
+        if cap_identity(&source.dir_metadata().map_err(|_| stale())?) != plan.identity {
+            return Err(stale());
+        }
+        plan.cross_volume = Some(tree::capture(&source)?);
+        if Layout::open(&plan)?.moved {
+            return Err(stale());
+        }
     }
     plan.plan_hash = plan.hash()?;
     Ok(plan)
@@ -139,6 +156,9 @@ pub(crate) async fn confirm(
     let plan = preview(repo, control, destination).await?;
     if plan.plan_hash != plan_hash {
         return Err(stale());
+    }
+    if plan.cross_volume.is_some() {
+        return Err(cross_volume_unsupported());
     }
     let mut tx = repo.pool().begin_with("BEGIN IMMEDIATE").await?;
     if sqlx::query_as::<_, RelocationRow>(PREPARED)
@@ -413,6 +433,7 @@ struct Layout {
     original: Dir,
     destination: Dir,
     moved: bool,
+    cross_volume: bool,
 }
 
 impl Layout {
@@ -435,11 +456,8 @@ impl Layout {
         let root = entry_parent.symlink_metadata(name).map_err(|_| stale())?;
         let old_device = original.dir_metadata().map_err(|_| io())?.dev();
         let new_device = destination.dir_metadata().map_err(|_| io())?.dev();
-        if root.dev() != old_device || old_device != new_device {
-            return Err(AppError::skill_hub(
-                "LIBRARY_RELOCATION_CROSS_VOLUME",
-                "请选择与原中央库处于同一卷的目录",
-            ));
+        if root.dev() != if moved { new_device } else { old_device } {
+            return Err(cross_volume_unsupported());
         }
         if cap_identity(&root) != plan.identity {
             return Err(stale());
@@ -448,10 +466,14 @@ impl Layout {
             original,
             destination,
             moved,
+            cross_volume: old_device != new_device,
         })
     }
 
     fn rename(&self, plan: &RelocationPlan, reverse: bool) -> Result<(), AppError> {
+        if self.cross_volume {
+            return Err(cross_volume_unsupported());
+        }
         let (old, new, name) = plan.paths()?;
         let (source, target) = if reverse {
             (&self.destination, &self.original)
@@ -543,6 +565,13 @@ fn conflict() -> AppError {
     AppError::skill_hub(
         "LIBRARY_RELOCATION_CONFLICT",
         "无法确认原中央库和新位置的目录归属",
+    )
+}
+
+fn cross_volume_unsupported() -> AppError {
+    AppError::skill_hub(
+        "LIBRARY_RELOCATION_CROSS_VOLUME",
+        "跨卷中央库移动暂未开放，请选择同一卷的新位置",
     )
 }
 

@@ -614,6 +614,18 @@ pub(crate) struct RelocationPlan {
     pub(super) identity: String,
     pub(super) original_parent_identity: String,
     pub(super) destination_parent_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cross_volume: Option<CrossVolumeRelocation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CrossVolumeRelocation {
+    pub(super) file_count: u64,
+    pub(super) directory_count: u64,
+    pub(super) total_bytes: u64,
+    pub(super) content_sha256: String,
+    pub(super) source_sha256: String,
 }
 
 #[derive(Clone, Serialize)]
