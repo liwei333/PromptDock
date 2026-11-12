@@ -52,6 +52,7 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 
 - **节点 4 候选 `dd1ab6b` · 后端与应用界面确认链路通过，系统目录选择待验收**。249 项 Rust、295 项前端、格式、类型、构建及 Clippy 全部通过，独立复审完成。取消或过期 token 不写入，错误 token 与已知重试键不能推进原操作。macOS 原构建的系统选择器选中隔离目录后「打开」仍为禁用，未取得原始选择器通过证据。
 - **macOS 补充验收**。从 `dd1ab6b` 构建独立 App，临时副本只替换两个目录选择函数的返回路径。原生窗口点击关闭预览后直接查得零操作、零索引、无目标。再次预览并确认后显示「导入完成」，列表显示一条 Skill。直接核对中央目录与来源的两个文件逐字节一致，SQLite 为 `CLEANUP_DONE`、7 条事件、完整性正常、无外键问题。补测使用独立应用标识 `com.promptdock.acceptance.confirmfixture20261111`，真实用户数据未参与。这份证据覆盖确认按钮到文件和数据库，不覆盖系统选择器。
+- **`485db14` macOS 原生补验 · 目录选择和取消通过**。在 macOS 26.4.1 arm64 打包生产代码，仅覆盖应用标识与名称。隔离 App `com.promptdock.acceptance.nativeimport20261112` 通过系统选择器配置并扫描 `LibraryParent/CentralLibrary`，再从同一系统选择器选取 `Incoming/native-import-skill`，进入实际复制预览。关闭预览后中央库仍为空，隔离 App 的 `promptdock.sqlite3` 中 Skill、导入操作和事件仍各为零，已有测试 Prompt 的整行导出一致，完整性为 `ok`、无外键违规，已独立只读复核。第二次选择时自动化中 Open 仍显示禁用，原生成功确认、同名冲突及重启读回待验。打包、前端格式和 306 项前端测试通过。
 
 ## 节点 5：快照、恢复与迁移
 
