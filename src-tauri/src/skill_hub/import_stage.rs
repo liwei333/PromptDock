@@ -922,19 +922,29 @@ fn create_owned_candidate_dir(parent: &Dir, candidate_id: &str) -> Result<Dir, A
     if parsed.to_string() != candidate_id {
         return Err(staging_invalid());
     }
-    parent.create_dir(candidate_id).map_err(|_| staging_io())?;
-    let opened = (|| {
-        sync_dir(parent).map_err(map_persistence_error)?;
-        open_or_create_dir(parent, candidate_id, false).map_err(map_persistence_error)
-    })();
-    match opened {
-        Ok(directory) => Ok(directory),
-        Err(error) => {
-            parent
-                .remove_dir(candidate_id)
-                .map_err(|_| cleanup_failed())?;
-            sync_dir(parent).map_err(|_| cleanup_failed())?;
-            Err(error)
+    #[cfg(windows)]
+    return super::directory_move::create_windows_directory_noreplace(
+        parent,
+        OsStr::new(candidate_id),
+    )
+    .map_err(|_| staging_io());
+
+    #[cfg(not(windows))]
+    {
+        parent.create_dir(candidate_id).map_err(|_| staging_io())?;
+        let opened = (|| {
+            sync_dir(parent).map_err(map_persistence_error)?;
+            open_or_create_dir(parent, candidate_id, false).map_err(map_persistence_error)
+        })();
+        match opened {
+            Ok(directory) => Ok(directory),
+            Err(error) => {
+                parent
+                    .remove_dir(candidate_id)
+                    .map_err(|_| cleanup_failed())?;
+                sync_dir(parent).map_err(|_| cleanup_failed())?;
+                Err(error)
+            }
         }
     }
 }
@@ -969,6 +979,18 @@ fn copy_frozen_file(
         .write(true)
         .create_new(true)
         .follow(FollowSymlinks::No);
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+        };
+
+        super::directory_move::windows_component(file_name).map_err(|_| staging_invalid())?;
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH);
+    }
     let mut target = destination_parent
         .open_with(Path::new(file_name), &options)
         .map_err(|_| staging_io())?;

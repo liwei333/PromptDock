@@ -65,9 +65,31 @@ pub(crate) fn open_or_create_dir(
     name: &str,
     allow_create: bool,
 ) -> Result<Dir, PersistenceError> {
+    #[cfg(windows)]
+    super::directory_move::windows_component(std::ffi::OsStr::new(name))
+        .map_err(|_| PersistenceError::Invalid)?;
+
     let before = match parent.symlink_metadata(name) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_create => {
+            #[cfg(windows)]
+            match super::directory_move::create_windows_directory_noreplace(
+                parent,
+                std::ffi::OsStr::new(name),
+            ) {
+                Ok(directory) => return Ok(directory),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    return Err(PersistenceError::Invalid);
+                }
+                Err(_) => return Err(PersistenceError::Io),
+            }
+            #[cfg(not(windows))]
             match parent.create_dir(name) {
                 Ok(()) => sync_dir(parent)?,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

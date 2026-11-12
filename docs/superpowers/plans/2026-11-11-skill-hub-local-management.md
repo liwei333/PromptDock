@@ -136,3 +136,9 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - Windows 检查点在已验证的日志目录内排他创建临时文件，保留带写穿和 `DELETE` 权限的句柄，先写入并同步完整内容，再用同一文件句柄完成排他改名。改名成功后在句柄仍打开时核对目标身份并读回。争用时保留获胜文件，失败时只按本次临时文件的句柄请求删除。改名成功后读回失败会保留检查点供重试。macOS 继续使用硬链接发布和目录同步。超长输入在创建文件前拒绝。 [Microsoft 写穿与元数据说明](https://learn.microsoft.com/en-us/windows/desktop/api/fileapi/nf-fileapi-createfilew)
 - 回归覆盖超长输入零写入、目标抢占、读回失败后重新打开并复用原文件身份，以及子进程在临时内容同步后、改名前退出。后一用例验证重试可以发布目标，并保留中断留下的临时文件。macOS Rust 全套 289/289、格式、Clippy 和差异检查通过。Windows 专项源码与实际仓库后端通过 x64 交叉检查和 Clippy。独立静态复验未发现 P0/P1。
 - Windows 写入开关保持关闭，原生状态为 `UNVERIFIED_WINDOWS_RUNTIME`。Windows 专项待实测。后续继续处理暂存目录及其父目录的持久化、中断残留对账，以及最终目录已移动后的 SQLite 结算。现有目录同步调用和本节点的文件写穿需要分别取得运行证据。
+
+### 6d：Windows 暂存目录与文件创建
+
+- Windows 控制日志与暂存目录通过已验证父目录的句柄，按单段 UTF-16 名称调用 `NtCreateFile`。使用 `FILE_CREATE`、`FILE_DIRECTORY_FILE` 和 `FILE_WRITE_THROUGH`，拒绝替换现有目录和跟随重解析点。通用目录入口在争用时重新核对已存在对象，专属候选目录仍要求排他创建。Windows 暂存文件创建请求写穿，文件内容和权限设置后仍执行 `sync_all`。 [Microsoft NtCreateFile 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+- Windows 专项覆盖同名异大小写占用、现有目录身份和内容保留、嵌套目录创建，以及拒绝 Junction、非单组件路径和保留设备名。Windows x64 后端和专项源码通过交叉检查及 Clippy。macOS Rust 289/289、格式、Clippy 和差异检查通过。独立复审发现现有目录与新建目录的名称约束不一致，统一入口校验后通过复审。
+- Windows 测试机 SSH 探测仍超时，状态为 `UNVERIFIED_WINDOWS_RUNTIME`，写入入口继续关闭。下一步核实 NTFS 上目录和其父目录的实际持久化、失败后按持有句柄清理暂存目录，以及从文件移动完成到 SQLite 提交之间的重启恢复。写穿请求和文件同步已有实现，目录同步仍须单独取得运行证据。

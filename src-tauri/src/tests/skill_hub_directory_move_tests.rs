@@ -156,6 +156,13 @@ fn directory_move_and_root_validation_reject_windows_junctions() {
 
     let parent = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
     assert!(
+        crate::skill_hub::directory_move::create_windows_directory_noreplace(
+            &parent,
+            OsStr::new("junction"),
+        )
+        .is_err()
+    );
+    assert!(
         rename_directory_noreplace(
             &parent,
             OsStr::new("junction"),
@@ -412,4 +419,51 @@ fn immutable_checkpoint_retries_after_process_exits_before_rename() {
     assert!(result.created);
     assert_eq!(result.bytes, b"intent");
     assert_eq!(fs::read(old_temporary).unwrap(), b"intent");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_write_through_directory_creation_keeps_existing_entries() {
+    use crate::skill_hub::{
+        directory_move::create_windows_directory_noreplace, import_persistence::open_or_create_dir,
+    };
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let child = create_windows_directory_noreplace(&root, OsStr::new("candidate")).unwrap();
+    assert!(child.dir_metadata().unwrap().is_dir());
+    fs::write(temp.path().join("candidate/keep"), b"original").unwrap();
+    let identity = cap_identity(&child.dir_metadata().unwrap());
+    let error = create_windows_directory_noreplace(&root, OsStr::new("CANDIDATE"))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(create_windows_directory_noreplace(&root, OsStr::new("candidate/nested")).is_err());
+    let reused = open_or_create_dir(&root, "candidate", true).unwrap();
+    assert_eq!(cap_identity(&reused.dir_metadata().unwrap()), identity);
+    assert_eq!(
+        fs::read(temp.path().join("candidate/keep")).unwrap(),
+        b"original"
+    );
+    assert!(!temp.path().join("candidate/nested").exists());
+    let nested = open_or_create_dir(&reused, "nested", true).unwrap();
+    assert!(nested.dir_metadata().unwrap().is_dir());
+    for invalid in [
+        "candidate/nested",
+        "candidate/missing",
+        "NUL.txt",
+        "com¹.log",
+    ] {
+        assert_eq!(
+            open_or_create_dir(&root, invalid, true).err().unwrap(),
+            crate::skill_hub::import_persistence::PersistenceError::Invalid,
+        );
+        assert_eq!(
+            create_windows_directory_noreplace(&root, OsStr::new(invalid))
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+        );
+    }
 }

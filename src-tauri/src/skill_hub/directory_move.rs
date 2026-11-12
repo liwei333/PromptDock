@@ -193,6 +193,23 @@ pub(super) fn windows_component(name: &OsStr) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
     require_component(name)?;
+    if let Some(prefix) = Path::new(name).file_prefix().and_then(OsStr::to_str) {
+        let prefix = prefix.trim_end().to_ascii_uppercase();
+        let device_number = prefix
+            .strip_prefix("COM")
+            .or_else(|| prefix.strip_prefix("LPT"));
+        if matches!(
+            prefix.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || device_number.is_some_and(|number| {
+            matches!(
+                number,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        }) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
     let wide: Vec<_> = name.encode_wide().collect();
     let forbidden: &[u8] = b"<>:\"/\\|?*";
     if wide
@@ -293,4 +310,89 @@ pub(super) fn directory_names(
             records = &records[next..];
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn create_windows_directory_noreplace(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    use std::{
+        fs::File,
+        mem::size_of,
+        os::windows::io::{AsRawHandle, FromRawHandle},
+        ptr::{null, null_mut},
+    };
+
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH,
+                NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+                RtlNtStatusToDosError, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_NORMAL, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, SYNCHRONIZE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    let mut wide = windows_component(name)?;
+    if super::security::is_cap_link_like(&parent.dir_metadata()?) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let length = u16::try_from(wide.len().saturating_mul(size_of::<u16>()))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle = null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: The parent handle, counted UTF-16 name and output buffers live
+    // through the synchronous call. FILE_CREATE makes the operation exclusive.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_WRITE_THROUGH | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: The converter accepts any NTSTATUS value.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: NtCreateFile returned a new, owned handle on success.
+    let directory = Dir::from_std_file(unsafe { File::from_raw_handle(handle) });
+    let metadata = directory.dir_metadata()?;
+    if !metadata.is_dir() || super::security::is_cap_link_like(&metadata) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(directory)
 }
