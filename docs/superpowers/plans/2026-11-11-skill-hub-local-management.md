@@ -155,3 +155,10 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - 独立临时目录及文件型 `promptdock.sqlite3` 覆盖三种替换。切换前或发布前用同内容新目录替换暂存载荷时，分别保留 `STAGED` 和 `SWITCHING`，中央库没有新增目标。移动后、生成验证检查点前替换中央目标，重开数据库后进入 `RECOVERY_REQUIRED`，两个目录均保留，SQLite 没有写入 Skill 索引。另以 v1 历史检查点验证已移动的原目录在数据库重开后达到 `CLEANUP_DONE`，保留目录身份，事件共七条。
 - 独立复审发现 macOS 首次创建时可能采用已占用的同名目录。修复后使用排他创建，清理只递归身份已知的候选载荷，碰撞用例核对未知目录的身份和字节不变，复审通过。macOS 的目录创建和打开是独立系统调用，中间仍存在外部改名的时间窗口。
 - macOS Rust 全套 294/294、格式及 Clippy 通过。Windows x64 后端及专项源码通过交叉检查和 Clippy。Windows 测试机 SSH 超时，仍为 `UNVERIFIED_WINDOWS_RUNTIME`，写入入口继续关闭。原生 App 由平台端到端节点验收。
+
+### 6g：发布进程中断与 NTFS 同步诊断
+
+- macOS 用真实子进程分别在发布意图落盘后、排他改名成功且父目录同步前、文件验证检查点落盘后、索引快照读取完成且事务开始前退出。每次使用独立的 `libraries/library`、`controls/control/skill_hub` 和 `promptdock.sqlite3`。重开后比对原四条事件、三个历史文件的字节和身份、暂存或目标身份及完整清单。未移动时保留 `SWITCHING` 等待确认，已移动时恢复到 `CLEANUP_DONE`，恰有七条事件和一条 Skill 索引。退出前尚未写入的索引保持为空，所有场景的 SQLite 完整性为 `ok`，外键违规为 0。
+- macOS 26.4.1 arm64 全套 Rust 295/295、格式、Clippy 和差异检查通过。独立复审指出应在子进程启动前保存原事件与历史文件，补齐证据后复审通过。
+- Windows 增加显式运行的诊断 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline windows_ntfs_directory_flush_diagnostics -- --ignored --nocapture`。用标准用户在本地 NTFS `TEMP` 执行，比较后端现用句柄和以 `GENERIC_WRITE` 打开的同一目录，记录打开或刷新阶段的原始 Win32 错误码。诊断只验证调用和结果，进程退出、操作系统重启与断电持久性需要各自的证据。 [Microsoft FlushFileBuffers 访问要求](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+- Windows 测试机 SSH 探测超时，诊断源码通过 Windows x64 后端交叉检查和 Clippy，原生标记为 `UNVERIFIED_WINDOWS_RUNTIME`。下一步用实际 Win32 结果决定目录持久化实现，再将进程中断矩阵应用于 Windows 后端。Windows 写入入口继续关闭。

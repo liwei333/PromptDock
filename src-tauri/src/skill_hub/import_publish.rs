@@ -179,6 +179,8 @@ pub(crate) struct PublishOptions {
     #[cfg(test)]
     pub(crate) before_rename: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    pub(crate) after_rename: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     pub(crate) before_final_rechecks: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) after_staged_check: Option<Box<dyn FnOnce() + Send>>,
@@ -1131,7 +1133,12 @@ impl Context {
                     &h.library,
                     options_fault(&options),
                 );
-                result.map_err(rename_app_error)
+                result.map_err(rename_app_error)?;
+                #[cfg(test)]
+                if let Some(hook) = options.after_rename.take() {
+                    hook();
+                }
+                Ok(())
             })();
             if let Err(error) = attempt {
                 // Another publisher may have moved the candidate during the baseline check

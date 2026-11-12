@@ -5,6 +5,91 @@ use tempfile::tempdir;
 
 use crate::skill_hub::{directory_move::rename_directory_noreplace, security::cap_identity};
 
+#[cfg(windows)]
+#[test]
+#[ignore = "NTFS runtime diagnostic; run explicitly on the Windows acceptance machine"]
+fn windows_ntfs_directory_flush_diagnostics() {
+    use std::{
+        io,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW,
+    };
+
+    use crate::skill_hub::{
+        directory_move::create_windows_directory_noreplace, import_persistence::sync_dir,
+    };
+
+    let temp = tempdir().unwrap();
+    let parent = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let candidate = create_windows_directory_noreplace(&parent, OsStr::new("candidate")).unwrap();
+    let payload = temp.path().join("candidate/SKILL.md");
+    fs::write(&payload, b"directory flush fixture").unwrap();
+    let volume_file = fs::File::open(&payload).unwrap();
+    let mut filesystem = [0_u16; 32];
+    // SAFETY: The file handle and writable UTF-16 buffer remain live for
+    // the call. The unused optional outputs are null.
+    let read_volume = unsafe {
+        GetVolumeInformationByHandleW(
+            volume_file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    };
+    assert_ne!(read_volume, 0, "{}", io::Error::last_os_error());
+    let len = filesystem.iter().position(|&unit| unit == 0).unwrap();
+    let filesystem = String::from_utf16(&filesystem[..len]).unwrap();
+    assert_eq!(filesystem, "NTFS", "TEMP must be on NTFS for this probe");
+    drop(volume_file);
+
+    let expected = cap_identity(&candidate.dir_metadata().unwrap());
+    let report = |operation, result: io::Result<()>| match result {
+        Ok(()) => eprintln!("{operation}: success"),
+        Err(error) => eprintln!("{operation}: {:?} ({error})", error.raw_os_error()),
+    };
+    for (name, directory, path) in [
+        ("ambient parent", &parent, temp.path().to_path_buf()),
+        (
+            "write-through child",
+            &candidate,
+            temp.path().join("candidate"),
+        ),
+    ] {
+        eprintln!("{name} backend sync_dir: {:?}", sync_dir(directory));
+        let file = directory.try_clone().unwrap().into_std_file();
+        report(format!("{name} existing handle flush"), file.sync_all());
+        match fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => {
+                let opened = Dir::from_std_file(file);
+                assert_eq!(
+                    cap_identity(&opened.dir_metadata().unwrap()),
+                    cap_identity(&directory.dir_metadata().unwrap()),
+                );
+                report(
+                    format!("{name} GENERIC_WRITE handle flush"),
+                    opened.into_std_file().sync_all(),
+                );
+            }
+            Err(error) => report(format!("{name} GENERIC_WRITE open"), Err(error)),
+        }
+    }
+    assert_eq!(cap_identity(&candidate.dir_metadata().unwrap()), expected);
+    assert_eq!(fs::read(payload).unwrap(), b"directory flush fixture");
+}
+
 #[test]
 fn directory_move_preserves_identity_and_refuses_existing_destination() {
     let temp = tempdir().unwrap();
