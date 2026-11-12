@@ -104,7 +104,13 @@ pub(crate) fn start_skill_hub_recovery(
         );
         #[cfg(not(target_os = "macos"))]
         let restored = false;
-        if (imported || restored)
+        #[cfg(target_os = "macos")]
+        let migrated = report_startup_recovery(
+            super::migration_confirm::archive::recover_migration_archives(&repository).await,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let migrated = false;
+        if (imported || restored || migrated)
             && let Ok(Some(library)) = service.get_library().await
         {
             emit_change(&app, "recovered", library.id, None);

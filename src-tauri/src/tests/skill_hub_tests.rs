@@ -1254,7 +1254,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
     assert_eq!(&v7_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        10
+        11
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
@@ -2916,6 +2916,15 @@ async fn migration_confirmation_reopens_after_central_checkpoint_failure() {
         7
     );
     assert_eq!(fs::read(&source).unwrap(), original);
+    crate::skill_hub::migration_confirm::archive::archive_migration_source(&repo, &id)
+        .await
+        .unwrap();
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(parent.join(format!(".promptdock-migrated-{id}/SKILL.md"))).unwrap(),
+        original
+    );
+    assert_eq!(fs::read(library.join("local/SKILL.md")).unwrap(), original);
 }
 
 #[cfg(target_os = "macos")]
@@ -2981,4 +2990,180 @@ async fn migration_confirmation_reuses_existing_central_skill_without_import() {
     );
     assert!(parent.join("incoming/SKILL.md").is_file());
     assert!(!library.join("incoming").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn migration_archive_recovers_both_directions_and_preserves_occupied_names() {
+    use crate::skill_hub::{
+        import_recovery::RecoveryOutcome,
+        migration_confirm::{
+            archive::{
+                archive_migration_source, archive_migration_source_with_hook,
+                recover_migration_archives, restore_migration_source,
+            },
+            confirm_central_migration,
+        },
+        repositories::SkillHubRepository,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let parent = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&control).unwrap();
+    let fm = "name: Same\ndescription: Reuse verified copy";
+    write_skill(&library, "central", fm, "same body");
+    write_skill(&parent, "incoming", fm, "same body");
+    let original = parent.join("incoming");
+    let bytes = fs::read(original.join("SKILL.md")).unwrap();
+    let inode = fs::metadata(&original).unwrap().ino();
+    let path = original.display().to_string();
+    let db_path = control.join("promptdock.sqlite3");
+    let db = Database::connect_path(&db_path).await.unwrap();
+    let service = SkillHubService::new(db.pool().clone());
+    let repo = SkillHubRepository::new(db.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    service.scan_library().await.unwrap();
+    let preview = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let archive = parent.join(format!(".promptdock-migrated-{id}"));
+    assert!(archive_migration_source(&repo, &id).await.is_err());
+    confirm_central_migration(
+        &service,
+        &repo,
+        &control,
+        &id,
+        &path,
+        &preview.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join("unknown"), b"unowned").unwrap();
+    assert!(archive_migration_source(&repo, &id).await.is_err());
+    assert_eq!(fs::read(archive.join("unknown")).unwrap(), b"unowned");
+    assert_eq!(fs::metadata(&original).unwrap().ino(), inode);
+    fs::rename(&archive, parent.join("retained-unknown")).unwrap();
+    let pending = recover_migration_archives(&repo).await.unwrap();
+    assert_eq!(pending[0].outcome, RecoveryOutcome::AwaitingConfirmation);
+    assert!(original.exists() && !archive.exists());
+
+    let central = library.join("central/SKILL.md");
+    fs::write(&central, b"external central edit").unwrap();
+    assert!(archive_migration_source(&repo, &id).await.is_err());
+    assert!(original.exists() && !archive.exists());
+    fs::write(&central, &bytes).unwrap();
+    let late = b"late source edit";
+    assert_eq!(
+        archive_migration_source_with_hook(&repo, &id, || fs::write(
+            original.join("SKILL.md"),
+            late
+        )
+        .unwrap())
+        .await
+        .unwrap_err()
+        .code(),
+        "BASE_STALE"
+    );
+    assert_eq!(fs::metadata(&original).unwrap().ino(), inode);
+    assert_eq!(fs::read(original.join("SKILL.md")).unwrap(), late);
+    assert!(!archive.exists());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM sh_skill_migration_archives WHERE migration_id = ?"
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap(),
+        "prepared"
+    );
+    fs::write(original.join("SKILL.md"), &bytes).unwrap();
+
+    sqlx::query("CREATE TRIGGER stop_archive BEFORE UPDATE ON sh_skill_migration_archives WHEN NEW.state = 'archived' BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        .execute(db.pool()).await.unwrap();
+    assert_eq!(
+        archive_migration_source(&repo, &id)
+            .await
+            .unwrap_err()
+            .code(),
+        "DATABASE_ERROR"
+    );
+    assert!(!original.exists());
+    assert_eq!(fs::metadata(&archive).unwrap().ino(), inode);
+    drop(repo);
+    drop(service);
+    db.close().await;
+
+    let db = Database::connect_path(&db_path).await.unwrap();
+    let repo = SkillHubRepository::new(db.pool().clone());
+    sqlx::query("DROP TRIGGER stop_archive")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let recovered = recover_migration_archives(&repo).await.unwrap();
+    assert_eq!(recovered[0].outcome, RecoveryOutcome::Completed);
+    archive_migration_source(&repo, &id).await.unwrap();
+    assert_eq!(fs::read(archive.join("SKILL.md")).unwrap(), bytes);
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("unknown"), b"replacement").unwrap();
+    assert!(restore_migration_source(&repo, &id).await.is_err());
+    assert_eq!(fs::read(original.join("unknown")).unwrap(), b"replacement");
+    assert_eq!(fs::metadata(&archive).unwrap().ino(), inode);
+    fs::rename(&original, parent.join("retained-replacement")).unwrap();
+
+    fs::write(&central, b"external edit after archival").unwrap();
+    sqlx::query("CREATE TRIGGER stop_restore_archive BEFORE UPDATE ON sh_skill_migration_archives WHEN NEW.state = 'restored' BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        .execute(db.pool()).await.unwrap();
+    assert_eq!(
+        restore_migration_source(&repo, &id)
+            .await
+            .unwrap_err()
+            .code(),
+        "DATABASE_ERROR"
+    );
+    assert_eq!(fs::metadata(&original).unwrap().ino(), inode);
+    assert!(!archive.exists());
+    drop(repo);
+    db.close().await;
+
+    let db = Database::connect_path(&db_path).await.unwrap();
+    let repo = SkillHubRepository::new(db.pool().clone());
+    sqlx::query("DROP TRIGGER stop_restore_archive")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let recovered = recover_migration_archives(&repo).await.unwrap();
+    assert_eq!(recovered[0].outcome, RecoveryOutcome::Completed);
+    restore_migration_source(&repo, &id).await.unwrap();
+    assert!(archive_migration_source(&repo, &id).await.is_err());
+    assert_eq!(fs::read(original.join("SKILL.md")).unwrap(), bytes);
+    assert_eq!(fs::read(central).unwrap(), b"external edit after archival");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM sh_skill_migration_archives WHERE migration_id = ?"
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap(),
+        "restored"
+    );
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

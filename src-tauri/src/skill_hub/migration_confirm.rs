@@ -333,9 +333,18 @@ impl CentralProof {
         binding: CentralBinding,
         library_path: PathBuf,
     ) -> Result<Self, AppError> {
+        let source_entry = plan.import.source.folder.clone();
+        Self::capture_at(plan, binding, library_path, &source_entry)
+    }
+
+    fn capture_at(
+        plan: MigrationPreview,
+        binding: CentralBinding,
+        library_path: PathBuf,
+        source_entry: &str,
+    ) -> Result<Self, AppError> {
         let (parent, parent_identity) = source_parent(&plan)?;
-        let source_dir =
-            open_child(parent, parent_identity, &plan.import.source.folder).map_err(|_| stale())?;
+        let source_dir = open_child(parent, parent_identity, source_entry).map_err(|_| stale())?;
         let target_dir = open_child(
             &library_path,
             &plan.import.library_identity,
@@ -365,13 +374,33 @@ impl CentralProof {
             source,
             target,
         };
-        proof.recheck()?;
+        proof.recheck_at(source_entry)?;
         Ok(proof)
     }
 
     fn recheck(&self) -> Result<(), AppError> {
+        self.recheck_at(&self.plan.import.source.folder)
+    }
+
+    fn recheck_target(&self) -> Result<(), AppError> {
+        let open = || {
+            open_child(
+                &self.library_path,
+                &self.plan.import.library_identity,
+                &self.binding.folder,
+            )
+            .map_err(|_| stale())
+        };
+        let files = frozen_files(&self.plan.import.source.files);
+        self.target.recheck(&open()?, &files).map_err(|_| stale())?;
+        if dir_identity(&open()?).map_err(|_| stale())? != self.target.identity {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    fn recheck_at(&self, folder: &str) -> Result<(), AppError> {
         let (parent, parent_identity) = source_parent(&self.plan)?;
-        let folder = &self.plan.import.source.folder;
         let files = frozen_files(&self.plan.import.source.files);
         let source = open_child(parent, parent_identity, folder).map_err(|_| stale())?;
         self.source.recheck(&source, &files).map_err(|_| stale())?;
@@ -524,3 +553,5 @@ fn conflict() -> AppError {
 fn stale() -> AppError {
     AppError::skill_hub("BASE_STALE", "迁移来源或中央库已变化，请重新预览")
 }
+
+pub(crate) mod archive;
