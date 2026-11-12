@@ -168,3 +168,110 @@ fn directory_move_and_root_validation_reject_windows_junctions() {
     assert!(!temp.path().join("unexpected").exists());
     assert_eq!(fs::read(original.join("keep")).unwrap(), b"original");
 }
+
+#[cfg(windows)]
+#[test]
+fn verified_windows_directory_handle_can_read_and_rename_without_reopening_source() {
+    use std::io::Read;
+
+    use crate::skill_hub::directory_move::{
+        open_directory_for_rename, rename_open_directory_noreplace,
+    };
+
+    let temp = tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("candidate/sub")).unwrap();
+    fs::write(temp.path().join("candidate/sub/SKILL.md"), b"verified").unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let identity = cap_identity(&root.symlink_metadata("candidate").unwrap());
+    let candidate = open_directory_for_rename(&root, OsStr::new("candidate"), &identity).unwrap();
+    assert!(fs::rename(temp.path().join("candidate"), temp.path().join("other")).is_err());
+    use crate::skill_hub::import_persistence::directory_entry_names;
+    assert_eq!(directory_entry_names(&candidate, 1).unwrap(), ["sub"]);
+    assert_eq!(directory_entry_names(&candidate, 1).unwrap(), ["sub"]);
+    let mut content = Vec::new();
+    candidate
+        .open("sub/SKILL.md")
+        .unwrap()
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, b"verified");
+    rename_open_directory_noreplace(&candidate, &root, OsStr::new("published")).unwrap();
+    assert_eq!(cap_identity(&candidate.dir_metadata().unwrap()), identity);
+    drop(candidate);
+    assert!(!temp.path().join("candidate").exists());
+    assert_eq!(
+        fs::read(temp.path().join("published/sub/SKILL.md")).unwrap(),
+        b"verified"
+    );
+}
+
+#[test]
+fn directory_proof_detects_a_same_size_replacement_before_rename() {
+    use crate::skill_hub::import_persistence::TreeStamps;
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    let skill = temp.path().join("sub/SKILL.md");
+    fs::write(&skill, b"before").unwrap();
+    let proof = TreeStamps::capture(&root, ["sub/SKILL.md"].into_iter()).unwrap();
+    proof.recheck(&root).unwrap();
+    fs::rename(&skill, temp.path().join("original")).unwrap();
+    fs::write(&skill, b"edited").unwrap();
+    assert!(proof.recheck(&root).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_proof_detects_same_file_edit_after_last_write_time_is_restored() {
+    use crate::skill_hub::import_persistence::TreeStamps;
+    use std::{
+        io::Write,
+        time::{Duration, SystemTime},
+    };
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let path = temp.path().join("SKILL.md");
+    fs::write(&path, b"before").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    drop(file);
+    let original_time = fs::metadata(&path).unwrap().modified().unwrap();
+    let original_id = cap_identity(&root.symlink_metadata("SKILL.md").unwrap());
+    let proof = TreeStamps::capture(&root, ["SKILL.md"].into_iter()).unwrap();
+    proof.recheck(&root).unwrap();
+
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(b"edited").unwrap();
+    file.set_modified(original_time).unwrap();
+    drop(file);
+    let after = root.symlink_metadata("SKILL.md").unwrap();
+    assert_eq!(cap_identity(&after), original_id);
+    assert_eq!(after.len(), 6);
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        original_time
+    );
+    assert!(proof.recheck(&root).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_handle_enumeration_reads_all_batches_and_restarts_after_limit_error() {
+    use crate::skill_hub::import_persistence::directory_entry_names;
+
+    let temp = tempdir().unwrap();
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+    let expected: Vec<_> = (0..96)
+        .map(|index| std::ffi::OsString::from(format!("{index:03}-{}.md", "x".repeat(120))))
+        .collect();
+    for name in &expected {
+        fs::write(temp.path().join(name), b"").unwrap();
+    }
+    assert!(directory_entry_names(&root, expected.len() - 1).is_err());
+    let mut found = directory_entry_names(&root, expected.len()).unwrap();
+    found.sort();
+    assert_eq!(found, expected);
+}

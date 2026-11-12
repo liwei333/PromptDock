@@ -26,11 +26,14 @@ use super::{
         validate_binding, verify_existing_backed_up_checkpoint,
     },
     import_persistence::{
-        ImmutablePublishFault, PersistenceError, open_control_root, open_or_create_dir,
-        publish_immutable_file, read_immutable_file, sync_dir,
+        ImmutablePublishFault, PersistenceError, directory_entry_names, open_control_root,
+        open_or_create_dir, publish_immutable_file, read_immutable_file, sync_dir,
     },
     repositories::SkillHubRepository,
-    security::{open_verified_root, same_cap_identity, validate_relative_path, verify_stored_root},
+    security::{
+        is_cap_link_like, open_verified_root, same_cap_identity, validate_relative_path,
+        verify_stored_root,
+    },
     services::SkillHubService,
 };
 
@@ -994,12 +997,12 @@ fn copy_frozen_file(
 fn open_source_directory(parent: &Dir, name: &OsStr) -> Result<Dir, AppError> {
     let path = Path::new(name);
     let before = parent.symlink_metadata(path).map_err(|_| base_stale())?;
-    if before.file_type().is_symlink() || !before.is_dir() {
+    if is_cap_link_like(&before) || !before.is_dir() {
         return Err(base_stale());
     }
     let directory = parent.open_dir_nofollow(path).map_err(|_| base_stale())?;
     let after = directory.dir_metadata().map_err(|_| base_stale())?;
-    if !after.is_dir() || !same_cap_identity(&before, &after) {
+    if is_cap_link_like(&after) || !after.is_dir() || !same_cap_identity(&before, &after) {
         return Err(base_stale());
     }
     Ok(directory)
@@ -1012,7 +1015,7 @@ fn read_frozen_source_file(
 ) -> Result<(Vec<u8>, cap_std::fs::Permissions), AppError> {
     let path = Path::new(name);
     let before = parent.symlink_metadata(path).map_err(|_| base_stale())?;
-    if before.file_type().is_symlink()
+    if is_cap_link_like(&before)
         || !before.is_file()
         || before.len() != frozen.size_bytes as u64
         || is_executable(&before) != frozen.executable
@@ -1023,7 +1026,8 @@ fn read_frozen_source_file(
     options.read(true).follow(FollowSymlinks::No);
     let file = parent.open_with(path, &options).map_err(|_| base_stale())?;
     let after = file.metadata().map_err(|_| base_stale())?;
-    if !after.is_file()
+    if is_cap_link_like(&after)
+        || !after.is_file()
         || !same_cap_identity(&before, &after)
         || after.len() != frozen.size_bytes as u64
         || is_executable(&after) != frozen.executable
@@ -1118,6 +1122,7 @@ pub(crate) fn verify_frozen_tree(root: &Dir, files: &[FrozenSkillFile]) -> Resul
         root,
         Path::new(""),
         &expected_files,
+        expected_directories.len(),
         &mut seen_files,
         &mut seen_directories,
     )?;
@@ -1134,23 +1139,21 @@ fn inventory_candidate(
     current: &Dir,
     current_relative: &Path,
     expected_files: &BTreeMap<&str, &FrozenSkillFile>,
+    directory_limit: usize,
     seen_files: &mut BTreeSet<String>,
     seen_directories: &mut BTreeSet<String>,
 ) -> Result<(), AppError> {
-    let mut entries = current
-        .entries()
-        .map_err(|_| staging_io())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| staging_io())?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let name = entry.file_name();
+    let limit = expected_files.len().saturating_sub(seen_files.len())
+        + directory_limit.saturating_sub(seen_directories.len());
+    let mut names = directory_entry_names(current, limit).map_err(map_persistence_error)?;
+    names.sort();
+    for name in names {
         let relative = current_relative.join(&name);
         let relative_text = relative.to_string_lossy().replace('\\', "/");
         let metadata = current
             .symlink_metadata(Path::new(&name))
             .map_err(|_| staging_io())?;
-        if metadata.file_type().is_symlink() {
+        if is_cap_link_like(&metadata) {
             return Err(staging_invalid());
         }
         if metadata.is_dir() {
@@ -1159,13 +1162,17 @@ fn inventory_candidate(
                 .open_dir_nofollow(Path::new(&name))
                 .map_err(|_| staging_invalid())?;
             let opened = child.dir_metadata().map_err(|_| staging_io())?;
-            if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+            if is_cap_link_like(&opened)
+                || !opened.is_dir()
+                || !same_cap_identity(&metadata, &opened)
+            {
                 return Err(staging_invalid());
             }
             inventory_candidate(
                 &child,
                 &relative,
                 expected_files,
+                directory_limit,
                 seen_files,
                 seen_directories,
             )?;
@@ -1183,7 +1190,8 @@ fn inventory_candidate(
             .open_with(Path::new(&name), &options)
             .map_err(|_| staging_invalid())?;
         let opened = file.metadata().map_err(|_| staging_io())?;
-        if !opened.is_file()
+        if is_cap_link_like(&opened)
+            || !opened.is_file()
             || !same_cap_identity(&metadata, &opened)
             || opened.len() != expected.size_bytes as u64
             || is_executable(&opened) != expected.executable
@@ -1241,14 +1249,14 @@ fn remove_owned_candidate(parent: &Dir, candidate_id: &str) -> Result<(), AppErr
     let metadata = parent
         .symlink_metadata(candidate_id)
         .map_err(|_| cleanup_failed())?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_cap_link_like(&metadata) || !metadata.is_dir() {
         return Err(cleanup_failed());
     }
     let directory = parent
         .open_dir_nofollow(candidate_id)
         .map_err(|_| cleanup_failed())?;
     let opened = directory.dir_metadata().map_err(|_| cleanup_failed())?;
-    if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+    if is_cap_link_like(&opened) || !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
         return Err(cleanup_failed());
     }
     remove_tree_contents(&directory)?;
@@ -1269,7 +1277,7 @@ fn remove_tree_contents(directory: &Dir) -> Result<(), AppError> {
         let metadata = directory
             .symlink_metadata(Path::new(&name))
             .map_err(|_| cleanup_failed())?;
-        if metadata.file_type().is_symlink() {
+        if is_cap_link_like(&metadata) {
             return Err(cleanup_failed());
         }
         if metadata.is_dir() {
@@ -1277,7 +1285,10 @@ fn remove_tree_contents(directory: &Dir) -> Result<(), AppError> {
                 .open_dir_nofollow(Path::new(&name))
                 .map_err(|_| cleanup_failed())?;
             let opened = child.dir_metadata().map_err(|_| cleanup_failed())?;
-            if !opened.is_dir() || !same_cap_identity(&metadata, &opened) {
+            if is_cap_link_like(&opened)
+                || !opened.is_dir()
+                || !same_cap_identity(&metadata, &opened)
+            {
                 return Err(cleanup_failed());
             }
             remove_tree_contents(&child)?;

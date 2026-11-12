@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::{collections::BTreeSet, path::PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -12,7 +12,8 @@ use cap_std::fs::{Dir, OpenOptions};
 use uuid::Uuid;
 
 use super::security::{
-    cap_identity, directory_path_identity, is_link_like, open_root_directory, same_cap_identity,
+    cap_identity, directory_path_identity, is_cap_link_like, is_link_like, open_root_directory,
+    same_cap_identity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,14 +82,14 @@ pub(crate) fn open_or_create_dir(
         }
         Err(_) => return Err(PersistenceError::Io),
     };
-    if before.file_type().is_symlink() || !before.is_dir() {
+    if is_cap_link_like(&before) || !before.is_dir() {
         return Err(PersistenceError::Invalid);
     }
     let directory = parent
         .open_dir_nofollow(name)
         .map_err(|_| PersistenceError::Invalid)?;
     let after = directory.dir_metadata().map_err(|_| PersistenceError::Io)?;
-    if !after.is_dir() || !same_cap_identity(&before, &after) {
+    if is_cap_link_like(&after) || !after.is_dir() || !same_cap_identity(&before, &after) {
         return Err(PersistenceError::Invalid);
     }
     Ok(directory)
@@ -104,7 +105,7 @@ pub(crate) fn read_immutable_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(PersistenceError::Io),
     };
-    if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
+    if is_cap_link_like(&before) || !before.is_file() || before.len() > max_bytes {
         return Err(PersistenceError::Invalid);
     }
     let mut options = OpenOptions::new();
@@ -113,7 +114,7 @@ pub(crate) fn read_immutable_file(
         .open_with(file_name, &options)
         .map_err(|_| PersistenceError::Invalid)?;
     let after = file.metadata().map_err(|_| PersistenceError::Io)?;
-    if !after.is_file() || !same_cap_identity(&before, &after) {
+    if is_cap_link_like(&after) || !after.is_file() || !same_cap_identity(&before, &after) {
         return Err(PersistenceError::Invalid);
     }
     let mut bytes = Vec::new();
@@ -213,6 +214,32 @@ where
     }
 }
 
+pub(crate) fn directory_entry_names(
+    directory: &Dir,
+    limit: usize,
+) -> Result<Vec<std::ffi::OsString>, PersistenceError> {
+    #[cfg(windows)]
+    return super::directory_move::directory_names(directory, limit).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            PersistenceError::Invalid
+        } else {
+            PersistenceError::Io
+        }
+    });
+    #[cfg(not(windows))]
+    {
+        let entries = directory.entries().map_err(|_| PersistenceError::Io)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            if names.len() == limit {
+                return Err(PersistenceError::Invalid);
+            }
+            names.push(entry.map_err(|_| PersistenceError::Io)?.file_name());
+        }
+        Ok(names)
+    }
+}
+
 pub(crate) fn sync_dir(directory: &Dir) -> Result<(), PersistenceError> {
     directory
         .try_clone()
@@ -246,14 +273,100 @@ impl From<cap_std::fs::Metadata> for FileStamp {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    identity: String,
+    attributes: u32,
+    size: u64,
+    changed: i64,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl FileStamp {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read(
+        directory: &Dir,
+        name: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, PersistenceError> {
+        let metadata = match name {
+            Some(name) => directory.symlink_metadata(name),
+            None => directory.dir_metadata(),
+        }
+        .map_err(|_| PersistenceError::Invalid)?;
+        Ok(metadata.into())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read(
+        directory: &Dir,
+        name: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, PersistenceError> {
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+
+        fn stamp(
+            handle: RawHandle,
+            metadata: cap_std::fs::Metadata,
+        ) -> Result<FileStamp, PersistenceError> {
+            if is_cap_link_like(&metadata) {
+                return Err(PersistenceError::Invalid);
+            }
+            let mut info = FILE_BASIC_INFO::default();
+            // SAFETY: The live handle and writable FILE_BASIC_INFO match the information class.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    (&mut info as *mut FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(PersistenceError::Io);
+            }
+            Ok(FileStamp {
+                identity: cap_identity(&metadata),
+                attributes: info.FileAttributes,
+                size: metadata.len(),
+                changed: info.ChangeTime,
+            })
+        }
+
+        if let Some(name) = name {
+            let mut options = OpenOptions::new();
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .follow(FollowSymlinks::No);
+            let file = directory
+                .open_with(name, &options)
+                .map_err(|_| PersistenceError::Invalid)?;
+            stamp(
+                file.as_raw_handle(),
+                file.metadata().map_err(|_| PersistenceError::Io)?,
+            )
+        } else {
+            stamp(
+                directory.as_raw_handle(),
+                directory.dir_metadata().map_err(|_| PersistenceError::Io)?,
+            )
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Clone)]
 pub(crate) struct TreeStamps {
     paths: BTreeSet<PathBuf>,
     tree: Vec<FileStamp>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl TreeStamps {
     pub(crate) fn capture<'a>(
         root: &Dir,
@@ -284,10 +397,7 @@ impl TreeStamps {
             .iter()
             .map(|path| {
                 let Some(name) = path.file_name() else {
-                    return Ok(candidate
-                        .dir_metadata()
-                        .map_err(|_| PersistenceError::Invalid)?
-                        .into());
+                    return FileStamp::read(candidate, None);
                 };
                 let mut directories = Vec::new();
                 let mut parent = candidate;
@@ -301,10 +411,7 @@ impl TreeStamps {
                     directories.push(child);
                     parent = directories.last().ok_or(PersistenceError::Invalid)?;
                 }
-                Ok(parent
-                    .symlink_metadata(name)
-                    .map_err(|_| PersistenceError::Invalid)?
-                    .into())
+                FileStamp::read(parent, Some(name))
             })
             .collect()
     }

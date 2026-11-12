@@ -1,10 +1,15 @@
 //! New-only central publication. The write-ahead directory identity proves ownership after rename.
-use std::path::{Path, PathBuf};
-
-#[cfg(any(target_os = "macos", windows))]
-use super::directory_move::rename_directory_noreplace;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 #[cfg(target_os = "macos")]
+use super::directory_move::rename_directory_noreplace;
+#[cfg(windows)]
+use super::directory_move::{open_directory_for_rename, rename_open_directory_noreplace};
+
+#[cfg(any(target_os = "macos", windows))]
 use super::import_persistence::{FileStamp, TreeStamps};
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -26,7 +31,7 @@ use super::{
     import_stage::{StagedCandidate, validate_candidate_path, verify_candidate_tree},
     import_switch::read_switching_evidence,
     repositories::{SkillHubRepository, read_import_operation},
-    security::{cap_identity, open_verified_root, verify_stored_root},
+    security::{cap_identity, is_cap_link_like, open_verified_root, verify_stored_root},
     services::SkillHubService,
 };
 use crate::domain::errors::AppError;
@@ -51,18 +56,18 @@ struct Library {
 
 struct VerifiedCandidate {
     directory: Dir,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     stamps: PublishStamps,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Clone)]
 struct PublishStamps {
     tree: TreeStamps,
     journal: Vec<FileStamp>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl PublishStamps {
     fn capture(
         candidate: &Dir,
@@ -85,12 +90,7 @@ impl PublishStamps {
     fn journal(directory: &Dir) -> Result<Vec<FileStamp>, AppError> {
         ["journal.json", "staged.json", "switching.json", INTENT]
             .into_iter()
-            .map(|name| {
-                Ok(directory
-                    .symlink_metadata(name)
-                    .map_err(|_| invalid())?
-                    .into())
-            })
+            .map(|name| FileStamp::read(directory, Some(OsStr::new(name))).map_err(|_| invalid()))
             .collect()
     }
 
@@ -526,9 +526,9 @@ struct Evidence {
 #[derive(Clone)]
 struct PublishedGuard {
     target_identity: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     stamps: PublishStamps,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     checkpoint: FileStamp,
 }
 
@@ -565,14 +565,12 @@ impl PublishedGuard {
         if directory_identity(&target)? != self.target_identity {
             return Err(target_conflict());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.stamps.recheck(&target, &handles.journal)?;
-            let checkpoint = handles
-                .journal
-                .symlink_metadata(VERIFIED)
+            let checkpoint = FileStamp::read(&handles.journal, Some(OsStr::new(VERIFIED)))
                 .map_err(|_| invalid())?;
-            if FileStamp::from(checkpoint) != self.checkpoint {
+            if checkpoint != self.checkpoint {
                 return Err(invalid());
             }
         }
@@ -673,14 +671,11 @@ impl Context {
         }
         let guard = PublishedGuard {
             target_identity: evidence.intent.candidate_identity.clone(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             stamps: PublishStamps::capture(&target, &handles.journal, &self.binding)?,
-            #[cfg(target_os = "macos")]
-            checkpoint: handles
-                .journal
-                .symlink_metadata(VERIFIED)
-                .map_err(|_| invalid())?
-                .into(),
+            #[cfg(any(target_os = "macos", windows))]
+            checkpoint: FileStamp::read(&handles.journal, Some(OsStr::new(VERIFIED)))
+                .map_err(|_| invalid())?,
         };
         self.verify_final(&evidence)?;
         let snapshot = super::services::read_published_skill(&target, &self.binding.source.folder)?;
@@ -1047,21 +1042,29 @@ impl Context {
         h: &Handles,
         (intent, intent_bytes): &CanonicalIntent,
     ) -> Result<VerifiedCandidate, AppError> {
+        #[cfg(not(windows))]
         let candidate =
             open_or_create_dir(&h.parent, &self.binding.source.folder, false).map_err(map_io)?;
+        #[cfg(windows)]
+        let candidate = open_directory_for_rename(
+            &h.parent,
+            OsStr::new(&self.binding.source.folder),
+            &intent.candidate_identity,
+        )
+        .map_err(|error| rename_app_error(classify_rename_error(error)))?;
         if directory_identity(&candidate)? != intent.candidate_identity {
             return Err(target_conflict());
         }
         // Record the metadata before reading the contents. Any change during
         // verification or during the central scan invalidates these reads.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let stamps = PublishStamps::capture(&candidate, &h.journal, &self.binding)?;
         self.historical(h)?;
         require_bytes(&h.journal, INTENT, intent_bytes)?;
         verify_candidate_tree(&candidate, &self.binding.source).map_err(|_| invalid())?;
         Ok(VerifiedCandidate {
             directory: candidate,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             stamps,
         })
     }
@@ -1077,7 +1080,7 @@ impl Context {
             self.check_handles(&h)?;
             let attempt = (|| -> Result<(), AppError> {
                 baseline?;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 candidate.stamps.recheck(&candidate.directory, &h.journal)?;
                 self.check_handles(&h)?;
                 let folder = &self.binding.source.folder;
@@ -1104,16 +1107,11 @@ impl Context {
                     &h.parent,
                     folder,
                     &intent.candidate_identity,
+                    &candidate.directory,
                     &h.library,
                     options_fault(&options),
                 );
-                match result {
-                    Ok(()) => {}
-                    Err(RenameError::Contended) => return Err(target_conflict()),
-                    Err(RenameError::Unsupported) => return Err(unsupported()),
-                    Err(RenameError::Io) => return Err(io()),
-                }
-                Ok(())
+                result.map_err(rename_app_error)
             })();
             if let Err(error) = attempt {
                 // Another publisher may have moved the candidate during the baseline check
@@ -1230,7 +1228,7 @@ fn directory_identity(dir: &Dir) -> Result<String, AppError> {
 fn entry_identity(dir: &Dir, name: &str) -> Result<Option<String>, AppError> {
     match dir.symlink_metadata(name) {
         Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_dir() {
+            if is_cap_link_like(&m) || !m.is_dir() {
                 return Err(target_conflict());
             }
             Ok(Some(cap_identity(&m)))
@@ -1352,14 +1350,13 @@ enum RenameError {
 }
 #[cfg(any(target_os = "macos", windows))]
 fn exclusive_rename(
-    parent: &Dir,
+    _parent: &Dir,
     folder: &str,
-    identity: &str,
+    _identity: &str,
+    _candidate: &Dir,
     library: &Dir,
     fault: RenameFault,
 ) -> Result<(), RenameError> {
-    use std::{ffi::OsStr, io::ErrorKind};
-
     #[cfg(test)]
     match fault {
         RenameFault::Exdev | RenameFault::Unsupported => return Err(RenameError::Unsupported),
@@ -1369,20 +1366,44 @@ fn exclusive_rename(
     let _ = fault;
 
     let name = OsStr::new(folder);
-    rename_directory_noreplace(parent, name, identity, library, name).map_err(|error| {
-        match error.kind() {
-            ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::InvalidData => {
-                RenameError::Contended
-            }
-            ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
-                RenameError::Unsupported
-            }
-            _ => RenameError::Io,
-        }
-    })
+    #[cfg(target_os = "macos")]
+    let result = rename_directory_noreplace(_parent, name, _identity, library, name);
+    #[cfg(windows)]
+    let result = rename_open_directory_noreplace(_candidate, library, name);
+    result.map_err(classify_rename_error)
 }
+
+#[cfg(any(target_os = "macos", windows))]
+fn classify_rename_error(error: std::io::Error) -> RenameError {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::InvalidData => {
+            RenameError::Contended
+        }
+        ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
+            RenameError::Unsupported
+        }
+        _ => RenameError::Io,
+    }
+}
+
+fn rename_app_error(error: RenameError) -> AppError {
+    match error {
+        RenameError::Contended => target_conflict(),
+        RenameError::Unsupported => unsupported(),
+        RenameError::Io => io(),
+    }
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
-fn exclusive_rename(_: &Dir, _: &str, _: &str, _: &Dir, _: RenameFault) -> Result<(), RenameError> {
+fn exclusive_rename(
+    _: &Dir,
+    _: &str,
+    _: &str,
+    _: &Dir,
+    _: &Dir,
+    _: RenameFault,
+) -> Result<(), RenameError> {
     Err(RenameError::Unsupported)
 }
 fn invalid() -> AppError {

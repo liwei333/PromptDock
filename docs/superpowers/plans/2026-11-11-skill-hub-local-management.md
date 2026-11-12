@@ -123,3 +123,10 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - **执行证据**。在 macOS 运行完整 Rust 套件，285/285 通过。发布专项 34/34，目录改名专项 2/2。格式、Clippy 和差异检查通过。在临时 crate 引用仓库实际的 `security.rs`、`directory_move.rs`、`import_persistence.rs` 和改名测试，`cargo check --target x86_64-pc-windows-msvc --tests --offline` 和同目标 Clippy 通过。旧安全模块在同一 Rust 1.92.0 目标编译时复现了 `std::fs::Metadata` 缺少 `dev` 和 `ino` 的错误。完整 Tauri crate 的 Windows 交叉检查停在 bundled SQLite C 编译，Mac 上的交叉环境缺少 Windows C 运行库头文件 `stdlib.h`。
 - **运行边界**。已配置的 Windows 测试机 SSH 探测超时。Windows 专项的共享占用、Junction、同卷排他改名和原生 App 均待实测，状态为 `UNVERIFIED_WINDOWS_RUNTIME`。Windows 写入开关保持关闭。
 - **下一验收点**。让 Windows 发布链路以可改名的来源句柄完成最终校验，处理候选目录只读句柄与 `DELETE` 权限的互斥。验证控制记录、暂存目录和最终目录的持久化顺序及重启对账，再联通确认、发布和收尾。在同一原生隔离库检查目标抢占、重解析点、共享占用、故障重开和旧 SQLite 记录保留。
+
+### 6b：同一 Windows 句柄校验和发布
+
+- Windows 暂存目录以 `DELETE | FILE_GENERIC_READ` 打开并拒绝共享删除。发布持有该句柄完成目录枚举、相对文件读取、完整清单校验和排他改名。独立初审确认依赖的 `Dir::entries()` 在 Windows 会重新按路径枚举，已改用 `FileFullDirectoryRestartInfo` 与 `FileFullDirectoryInfo`，检查记录偏移、对齐、名称长度和预期条目数。来源、候选和检查点路径核对实际打开的对象并拒绝重解析点。 [Microsoft 目录枚举接口](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/nf-winbase-getfileinformationbyhandleex)
+- 候选树、日志和已发布检查点使用身份、长度、属性及 Windows `ChangeTime` 检测变化。Windows 路径先核对历史日志、意图字节和完整文件内容，再读取最终中央库基线，改名前只复核元数据、路径和身份。复核与系统调用之间仍有窗口，目录身份与完整清单在移动后继续核对。专项覆盖同句柄读取和改名、跨批次枚举、枚举超限后的重启，以及同文件同长度改写并恢复修改时间。
+- 独立复审发现路径式枚举和基线读取后的全量复验问题，修正后复审无剩余 P0/P1。Windows x64 Rust 后端交叉检查及 Clippy 通过，临时 crate 引用实际仓库模块和 Windows 专项源码。macOS Rust 286/286、格式、Clippy 和差异检查通过。
+- Windows 发布及用户写入入口保持关闭。启用前仍需在 Windows 实测目录与不可变检查点落盘、进程中断与重启对账、SQLite 入库和回滚，以及原生 App 确认导入。现有 `sync_dir` 不能作为 Windows 目录持久化的验收证据。Windows 测试机 SSH 探测超时，当前为 `UNVERIFIED_WINDOWS_RUNTIME`。
