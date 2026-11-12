@@ -350,7 +350,7 @@ fn publish_windows_checkpoint(
     })();
 
     if attempt != Ok(true) {
-        let cleanup = delete_windows_temporary(&temporary);
+        let cleanup = mark_windows_delete(temporary.as_handle(), false);
         // Preserve the primary failure while releasing only our temporary file.
         attempt?;
         cleanup?;
@@ -377,22 +377,37 @@ fn publish_windows_checkpoint(
 }
 
 #[cfg(windows)]
-fn delete_windows_temporary(file: &cap_std::fs::File) -> Result<(), PersistenceError> {
+pub(super) fn mark_windows_delete(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    readonly: bool,
+) -> Result<(), PersistenceError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FileDispositionInfo,
+        FileDispositionInfoEx, SetFileInformationByHandle,
     };
 
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: This live handle has DELETE access and the buffer matches the information class.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
+    let extended = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let (class, data, length) = if readonly {
+        (
+            FileDispositionInfoEx,
+            (&extended as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>(),
+        )
+    } else {
+        (
             FileDispositionInfo,
             (&info as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>(),
         )
     };
+    // SAFETY: The live handle has DELETE access and the buffer matches the information class.
+    let ok =
+        unsafe { SetFileInformationByHandle(handle.as_raw_handle(), class, data, length as u32) };
     if ok == 0 {
         return Err(PersistenceError::Io);
     }

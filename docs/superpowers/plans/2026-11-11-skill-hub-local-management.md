@@ -142,3 +142,9 @@ A3 Agent/Workspace、A4 Link/Sync、B 使用统计、C 任务审批、D 模型�
 - Windows 控制日志与暂存目录通过已验证父目录的句柄，按单段 UTF-16 名称调用 `NtCreateFile`。使用 `FILE_CREATE`、`FILE_DIRECTORY_FILE` 和 `FILE_WRITE_THROUGH`，拒绝替换现有目录和跟随重解析点。通用目录入口在争用时重新核对已存在对象，专属候选目录仍要求排他创建。Windows 暂存文件创建请求写穿，文件内容和权限设置后仍执行 `sync_all`。 [Microsoft NtCreateFile 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile)
 - Windows 专项覆盖同名异大小写占用、现有目录身份和内容保留、嵌套目录创建，以及拒绝 Junction、非单组件路径和保留设备名。Windows x64 后端和专项源码通过交叉检查及 Clippy。macOS Rust 289/289、格式、Clippy 和差异检查通过。独立复审发现现有目录与新建目录的名称约束不一致，统一入口校验后通过复审。
 - Windows 测试机 SSH 探测仍超时，状态为 `UNVERIFIED_WINDOWS_RUNTIME`，写入入口继续关闭。下一步核实 NTFS 上目录和其父目录的实际持久化、失败后按持有句柄清理暂存目录，以及从文件移动完成到 SQLite 提交之间的重启恢复。写穿请求和文件同步已有实现，目录同步仍须单独取得运行证据。
+
+### 6e：Windows 暂存失败后的按句柄清理
+
+- 当前调用记录它实际创建的候选根、子目录和文件身份。清理先完整枚举并审核这棵树，为已知对象取得无跟随的 `DELETE` 句柄。未知条目、重解析点、同名替换、缺失记录或共享占用均使审核在删除前停止。审核成功后按句柄自底向上删除。只读文件额外申请 `FILE_WRITE_ATTRIBUTES`，再请求按句柄忽略只读属性。审核后的系统调用仍可能失败，已删的已知对象与保留的其他对象须按实际结果区分。 [Microsoft 按句柄删除契约](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4c26c8cb-5a8f-4339-a372-b315c4974131)
+- Windows 写入或校验暂存检查点失败且归属不确定时保留候选。进程重启后，内存身份表不再存在，旧暂存目录不按名称自动删除。后续需验证暂存检查点与发布意图之间的身份连续性、NTFS 目录持久化，以及目录移动后 SQLite 尚未结算的重启路径。
+- Windows 专项覆盖未知条目及共享占用保留、只读文件清理、同名文件替换和候选根替换。Windows x64 后端及专项源码通过交叉检查及 Clippy。macOS Rust 289/289、格式、Clippy 和差异检查通过。独立复审发现只读文件句柄权限缺口，修复后复审通过。Windows 测试机 SSH 探测超时，原生仍为 `UNVERIFIED_WINDOWS_RUNTIME`，写入入口保持关闭。

@@ -197,6 +197,14 @@ pub(crate) struct StagedCandidate {
     files: Vec<FrozenSkillFile>,
 }
 
+#[derive(Clone)]
+struct OwnedCandidate {
+    id: String,
+    relative_path: String,
+    #[cfg(windows)]
+    identities: BTreeMap<std::path::PathBuf, String>,
+}
+
 pub(crate) async fn checkpoint_import_staged(
     service: &SkillHubService,
     repository: &SkillHubRepository,
@@ -427,12 +435,12 @@ async fn checkpoint_import_staged_inner(
         .await
         .map_err(|_| base_stale())?;
 
-    let mut owned_candidate: Option<(String, String)> = None;
+    let mut owned_candidate: Option<OwnedCandidate> = None;
     let checkpoint_bytes = match load_staged_checkpoint(control_root, operation_id).await? {
         Some(bytes) => bytes,
         None => {
             let candidate_id = Uuid::new_v4().to_string();
-            let candidate_path = copy_candidate(
+            let candidate = copy_candidate(
                 control_root,
                 operation_id,
                 &candidate_id,
@@ -440,11 +448,15 @@ async fn checkpoint_import_staged_inner(
                 options.clone(),
             )
             .await?;
-            owned_candidate = Some((candidate_id.clone(), candidate_path.clone()));
-            if let Err(error) =
-                verify_candidate(control_root, operation_id, &binding.source, &candidate_path).await
+            if let Err(error) = verify_candidate(
+                control_root,
+                operation_id,
+                &binding.source,
+                &candidate.relative_path,
+            )
+            .await
             {
-                cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault)
+                cleanup_owned_candidate(control_root, operation_id, &candidate, options.fault)
                     .await?;
                 return Err(error);
             }
@@ -452,7 +464,7 @@ async fn checkpoint_import_staged_inner(
                 .await
                 .is_err()
             {
-                cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault)
+                cleanup_owned_candidate(control_root, operation_id, &candidate, options.fault)
                     .await?;
                 return Err(base_stale());
             }
@@ -461,7 +473,7 @@ async fn checkpoint_import_staged_inner(
                 &binding.source,
                 &journal.relative_path,
                 &journal.sha256,
-                candidate_path,
+                candidate.relative_path.clone(),
             );
             let proposed_bytes = serde_json::to_vec(&proposed).map_err(|_| staging_invalid())?;
             match publish_staged_checkpoint(
@@ -472,18 +484,21 @@ async fn checkpoint_import_staged_inner(
             )
             .await
             {
-                Ok(bytes) => bytes,
+                Ok(bytes) => {
+                    owned_candidate = Some(candidate);
+                    bytes
+                }
                 Err(error) => {
-                    if load_staged_checkpoint(control_root, operation_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
+                    // A failed Windows publication can still have installed its marker.
+                    #[cfg(not(windows))]
+                    if matches!(
+                        load_staged_checkpoint(control_root, operation_id).await,
+                        Ok(None)
+                    ) {
                         cleanup_owned_candidate(
                             control_root,
                             operation_id,
-                            &candidate_id,
+                            &candidate,
                             options.fault,
                         )
                         .await?;
@@ -506,17 +521,18 @@ async fn checkpoint_import_staged_inner(
     {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
-            if let Some((candidate_id, _)) = &owned_candidate {
-                cleanup_owned_candidate(control_root, operation_id, candidate_id, options.fault)
+            #[cfg(not(windows))]
+            if let Some(candidate) = &owned_candidate {
+                cleanup_owned_candidate(control_root, operation_id, candidate, options.fault)
                     .await?;
             }
             return Err(error);
         }
     };
-    if let Some((candidate_id, candidate_path)) = owned_candidate
-        && checkpoint.candidate.relative_path != candidate_path
+    if let Some(candidate) = owned_candidate
+        && checkpoint.candidate.relative_path != candidate.relative_path
     {
-        cleanup_owned_candidate(control_root, operation_id, &candidate_id, options.fault).await?;
+        cleanup_owned_candidate(control_root, operation_id, &candidate, options.fault).await?;
     }
     revalidate_current_facts(service, &operation, &binding)
         .await
@@ -840,7 +856,7 @@ async fn copy_candidate(
     candidate_id: &str,
     source: &FrozenSourceManifest,
     options: StageOptions,
-) -> Result<String, AppError> {
+) -> Result<OwnedCandidate, AppError> {
     let control_root = control_root.to_path_buf();
     let operation_id = operation_id.to_string();
     let candidate_id = candidate_id.to_string();
@@ -864,7 +880,7 @@ fn copy_candidate_blocking(
     candidate_id: &str,
     source: &FrozenSourceManifest,
     options: StageOptions,
-) -> Result<String, AppError> {
+) -> Result<OwnedCandidate, AppError> {
     let canonical_source = verify_stored_root(Path::new(&source.canonical_path), &source.identity)
         .map_err(|_| base_stale())?;
     let source_root =
@@ -878,16 +894,44 @@ fn copy_candidate_blocking(
     let candidates =
         open_or_create_dir(&operation, "candidates", true).map_err(map_persistence_error)?;
     let candidate = create_owned_candidate_dir(&candidates, candidate_id)?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut owned = OwnedCandidate {
+        id: candidate_id.to_owned(),
+        relative_path: format!(
+            "skill_hub/staging/{operation_id}/candidates/{candidate_id}/{}",
+            source.folder
+        ),
+        #[cfg(windows)]
+        identities: BTreeMap::from([(
+            std::path::PathBuf::new(),
+            super::security::cap_identity(&candidate.dir_metadata().map_err(|_| staging_io())?),
+        )]),
+    };
 
     let result = (|| {
         #[cfg(test)]
         if options.fault == StageFault::CandidateSetup {
             return Err(staging_io());
         }
+        #[cfg(not(windows))]
         let destination =
             open_or_create_dir(&candidate, &source.folder, true).map_err(map_persistence_error)?;
+        #[cfg(windows)]
+        let destination = open_owned_windows_child(
+            &candidate,
+            OsStr::new(&source.folder),
+            Path::new(&source.folder),
+            &mut owned.identities,
+        )?;
         for (index, frozen) in source.files.iter().enumerate() {
-            copy_frozen_file(&source_root, &destination, frozen, options.fault)?;
+            copy_frozen_file(
+                &source_root,
+                &destination,
+                frozen,
+                options.fault,
+                #[cfg(windows)]
+                Some((Path::new(&source.folder), &mut owned.identities)),
+            )?;
             #[cfg(not(test))]
             let _ = index;
             #[cfg(test)]
@@ -908,13 +952,12 @@ fn copy_candidate_blocking(
         Ok(())
     })();
     if let Err(error) = result {
-        remove_owned_candidate(&candidates, candidate_id)?;
+        #[cfg(windows)]
+        drop(candidate);
+        remove_owned_candidate(&candidates, &owned)?;
         return Err(error);
     }
-    Ok(format!(
-        "skill_hub/staging/{operation_id}/candidates/{candidate_id}/{}",
-        source.folder
-    ))
+    Ok(owned)
 }
 
 fn create_owned_candidate_dir(parent: &Dir, candidate_id: &str) -> Result<Dir, AppError> {
@@ -954,6 +997,7 @@ fn copy_frozen_file(
     destination_root: &Dir,
     frozen: &FrozenSkillFile,
     fault: StageFault,
+    #[cfg(windows)] mut ownership: Option<(&Path, &mut BTreeMap<std::path::PathBuf, String>)>,
 ) -> Result<(), AppError> {
     #[cfg(not(test))]
     let _ = fault;
@@ -961,12 +1005,21 @@ fn copy_frozen_file(
     let components = relative.components().collect::<Vec<_>>();
     let mut source_parent = source_root.try_clone().map_err(|_| staging_io())?;
     let mut destination_parent = destination_root.try_clone().map_err(|_| staging_io())?;
+    #[cfg(windows)]
+    let mut created_path = ownership.as_ref().map(|(path, _)| path.to_path_buf());
     for component in &components[..components.len().saturating_sub(1)] {
         let Component::Normal(name) = component else {
             return Err(staging_invalid());
         };
         source_parent = open_source_directory(&source_parent, name)?;
         let name = name.to_str().ok_or_else(staging_invalid)?;
+        #[cfg(windows)]
+        if let (Some((_, identities)), Some(path)) = (&mut ownership, &mut created_path) {
+            path.push(name);
+            destination_parent =
+                open_owned_windows_child(&destination_parent, OsStr::new(name), path, identities)?;
+            continue;
+        }
         destination_parent =
             open_or_create_dir(&destination_parent, name, true).map_err(map_persistence_error)?;
     }
@@ -994,6 +1047,17 @@ fn copy_frozen_file(
     let mut target = destination_parent
         .open_with(Path::new(file_name), &options)
         .map_err(|_| staging_io())?;
+    #[cfg(windows)]
+    if let (Some((_, identities)), Some(path)) = (ownership, created_path) {
+        let metadata = target.metadata().map_err(|_| staging_io())?;
+        if !metadata.is_file() || is_cap_link_like(&metadata) {
+            return Err(staging_invalid());
+        }
+        identities.insert(
+            path.join(file_name),
+            super::security::cap_identity(&metadata),
+        );
+    }
     #[cfg(test)]
     if fault == StageFault::CopyWrite {
         return Err(staging_io());
@@ -1116,7 +1180,14 @@ pub(crate) fn copy_frozen_tree(
     files: &[FrozenSkillFile],
 ) -> Result<(), AppError> {
     for file in files {
-        copy_frozen_file(source, destination, file, StageFault::None)?;
+        copy_frozen_file(
+            source,
+            destination,
+            file,
+            StageFault::None,
+            #[cfg(windows)]
+            None,
+        )?;
     }
     sync_dir(destination).map_err(map_persistence_error)
 }
@@ -1235,7 +1306,7 @@ fn inventory_candidate(
 async fn cleanup_owned_candidate(
     control_root: &Path,
     operation_id: &str,
-    candidate_id: &str,
+    candidate: &OwnedCandidate,
     fault: StageFault,
 ) -> Result<(), AppError> {
     #[cfg(not(test))]
@@ -1246,7 +1317,7 @@ async fn cleanup_owned_candidate(
     }
     let control_root = control_root.to_path_buf();
     let operation_id = operation_id.to_string();
-    let candidate_id = candidate_id.to_string();
+    let candidate = candidate.clone();
     tokio::task::spawn_blocking(move || {
         let root = open_control_root(&control_root).map_err(map_persistence_error)?;
         let skill_hub =
@@ -1257,15 +1328,17 @@ async fn cleanup_owned_candidate(
             open_or_create_dir(&staging, &operation_id, false).map_err(map_persistence_error)?;
         let candidates =
             open_or_create_dir(&operation, "candidates", false).map_err(map_persistence_error)?;
-        remove_owned_candidate(&candidates, &candidate_id)
+        remove_owned_candidate(&candidates, &candidate)
     })
     .await
     .map_err(|_| cleanup_failed())?
 }
 
-fn remove_owned_candidate(parent: &Dir, candidate_id: &str) -> Result<(), AppError> {
+#[cfg(not(windows))]
+fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<(), AppError> {
+    let candidate_id = &candidate.id;
     let parsed = Uuid::parse_str(candidate_id).map_err(|_| cleanup_failed())?;
-    if parsed.to_string() != candidate_id {
+    if parsed.to_string() != *candidate_id {
         return Err(cleanup_failed());
     }
     let metadata = parent
@@ -1288,6 +1361,7 @@ fn remove_owned_candidate(parent: &Dir, candidate_id: &str) -> Result<(), AppErr
     sync_dir(parent).map_err(|_| cleanup_failed())
 }
 
+#[cfg(not(windows))]
 fn remove_tree_contents(directory: &Dir) -> Result<(), AppError> {
     let entries = directory
         .entries()
@@ -1387,4 +1461,242 @@ fn state_conflict() -> AppError {
         "IMPORT_STATE_CONFLICT",
         "导入操作状态不允许创建 staging 检查点",
     )
+}
+
+#[cfg(windows)]
+fn open_owned_windows_child(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    identities: &mut BTreeMap<std::path::PathBuf, String>,
+) -> Result<Dir, AppError> {
+    use super::{directory_move::create_windows_directory_noreplace, security::cap_identity};
+
+    if let Some(expected) = identities.get(path) {
+        let name = name.to_str().ok_or_else(staging_invalid)?;
+        let child = open_or_create_dir(parent, name, false).map_err(map_persistence_error)?;
+        if cap_identity(&child.dir_metadata().map_err(|_| staging_io())?) != *expected {
+            return Err(staging_invalid());
+        }
+        return Ok(child);
+    }
+    let child = create_windows_directory_noreplace(parent, name).map_err(|_| staging_io())?;
+    identities.insert(
+        path.to_path_buf(),
+        cap_identity(&child.dir_metadata().map_err(|_| staging_io())?),
+    );
+    Ok(child)
+}
+
+#[cfg(windows)]
+enum WindowsCleanupEntry {
+    File(cap_std::fs::File),
+    Directory(Dir, Vec<Self>),
+}
+
+#[cfg(windows)]
+impl WindowsCleanupEntry {
+    fn inspect(
+        parent: &Dir,
+        name: &OsStr,
+        path: &Path,
+        identities: &BTreeMap<std::path::PathBuf, String>,
+        remaining: &mut usize,
+    ) -> Result<Self, AppError> {
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+        };
+
+        use super::{directory_move::open_directory_for_rename, security::cap_identity};
+        let expected = identities.get(path).ok_or_else(cleanup_failed)?;
+        let before = parent
+            .symlink_metadata(name)
+            .map_err(|_| cleanup_failed())?;
+        if is_cap_link_like(&before) || cap_identity(&before) != *expected {
+            return Err(cleanup_failed());
+        }
+        *remaining = remaining.checked_sub(1).ok_or_else(cleanup_failed)?;
+        if before.is_dir() {
+            let directory =
+                open_directory_for_rename(parent, name, expected).map_err(|_| cleanup_failed())?;
+            let names =
+                directory_entry_names(&directory, *remaining).map_err(|_| cleanup_failed())?;
+            let children = names
+                .into_iter()
+                .map(|name| {
+                    Self::inspect(&directory, &name, &path.join(&name), identities, remaining)
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Self::Directory(directory, children))
+        } else if before.is_file() {
+            let mut options = OpenOptions::new();
+            options
+                .access_mode(
+                    DELETE
+                        | FILE_READ_ATTRIBUTES
+                        | if before.permissions().readonly() {
+                            FILE_WRITE_ATTRIBUTES
+                        } else {
+                            0
+                        },
+                )
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+                .follow(FollowSymlinks::No);
+            let file = parent
+                .open_with(name, &options)
+                .map_err(|_| cleanup_failed())?;
+            let opened = file.metadata().map_err(|_| cleanup_failed())?;
+            if is_cap_link_like(&opened) || !opened.is_file() || cap_identity(&opened) != *expected
+            {
+                return Err(cleanup_failed());
+            }
+            Ok(Self::File(file))
+        } else {
+            Err(cleanup_failed())
+        }
+    }
+
+    fn delete(self) -> Result<(), AppError> {
+        use super::import_persistence::mark_windows_delete;
+        use std::os::windows::io::AsHandle;
+
+        match self {
+            Self::File(file) => {
+                let metadata = file.metadata().map_err(|_| cleanup_failed())?;
+                if is_cap_link_like(&metadata) {
+                    return Err(cleanup_failed());
+                }
+                mark_windows_delete(file.as_handle(), metadata.permissions().readonly())
+                    .map_err(|_| cleanup_failed())
+            }
+            Self::Directory(directory, children) => {
+                for child in children {
+                    child.delete()?;
+                }
+                if is_cap_link_like(&directory.dir_metadata().map_err(|_| cleanup_failed())?) {
+                    return Err(cleanup_failed());
+                }
+                mark_windows_delete(directory.as_handle(), false).map_err(|_| cleanup_failed())
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_owned_candidate(parent: &Dir, candidate: &OwnedCandidate) -> Result<(), AppError> {
+    let id = Uuid::parse_str(&candidate.id).map_err(|_| cleanup_failed())?;
+    if id.to_string() != candidate.id {
+        return Err(cleanup_failed());
+    }
+    let mut remaining = candidate.identities.len();
+    let tree = WindowsCleanupEntry::inspect(
+        parent,
+        OsStr::new(&candidate.id),
+        Path::new(""),
+        &candidate.identities,
+        &mut remaining,
+    )?;
+    if remaining != 0 {
+        return Err(cleanup_failed());
+    }
+    tree.delete()?;
+    match parent.symlink_metadata(&candidate.id) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(cleanup_failed()),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_cleanup_tests {
+    use super::*;
+    use cap_std::ambient_authority;
+    use std::{fs, path::PathBuf};
+
+    fn candidate_fixture(parent: &Dir, root: &Path) -> OwnedCandidate {
+        let id = Uuid::new_v4().to_string();
+        let candidate = create_owned_candidate_dir(parent, &id).unwrap();
+        let mut identities = BTreeMap::from([(
+            PathBuf::new(),
+            super::super::security::cap_identity(&candidate.dir_metadata().unwrap()),
+        )]);
+        let child = open_owned_windows_child(
+            &candidate,
+            OsStr::new("payload"),
+            Path::new("payload"),
+            &mut identities,
+        )
+        .unwrap();
+        fs::write(root.join(&id).join("payload/SKILL.md"), b"owned").unwrap();
+        identities.insert(
+            PathBuf::from("payload/SKILL.md"),
+            super::super::security::cap_identity(&child.symlink_metadata("SKILL.md").unwrap()),
+        );
+        OwnedCandidate {
+            id,
+            relative_path: String::new(),
+            identities,
+        }
+    }
+
+    #[test]
+    fn windows_cleanup_audits_whole_tree_and_preserves_unknown_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let candidate = candidate_fixture(&root, temp.path());
+        let path = temp.path().join(&candidate.id);
+        let unknown = path.join("payload/unknown");
+        fs::write(&unknown, b"foreign").unwrap();
+        assert!(remove_owned_candidate(&root, &candidate).is_err());
+        assert_eq!(fs::read(path.join("payload/SKILL.md")).unwrap(), b"owned");
+        assert_eq!(fs::read(&unknown).unwrap(), b"foreign");
+
+        fs::remove_file(unknown).unwrap();
+        let original = path.join("payload/SKILL.md");
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&original)
+            .unwrap();
+        assert!(remove_owned_candidate(&root, &candidate).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"owned");
+        drop(reader);
+
+        let mut permissions = fs::metadata(&original).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(original, permissions).unwrap();
+        remove_owned_candidate(&root, &candidate).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn windows_cleanup_rejects_replaced_root_and_same_name_replaced_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let candidate = candidate_fixture(&root, temp.path());
+        let path = temp.path().join(&candidate.id);
+        let payload = path.join("payload/SKILL.md");
+        let original_file = temp.path().join("saved-file");
+        fs::rename(&payload, &original_file).unwrap();
+        fs::write(&payload, b"owned").unwrap();
+        assert!(remove_owned_candidate(&root, &candidate).is_err());
+        assert_eq!(fs::read(&payload).unwrap(), b"owned");
+        fs::remove_file(payload).unwrap();
+        fs::rename(original_file, path.join("payload/SKILL.md")).unwrap();
+
+        let saved_root = temp.path().join("saved-root");
+        fs::rename(&path, &saved_root).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("foreign"), b"foreign").unwrap();
+        assert!(remove_owned_candidate(&root, &candidate).is_err());
+        assert_eq!(fs::read(path.join("foreign")).unwrap(), b"foreign");
+        assert_eq!(
+            fs::read(saved_root.join("payload/SKILL.md")).unwrap(),
+            b"owned"
+        );
+    }
 }
