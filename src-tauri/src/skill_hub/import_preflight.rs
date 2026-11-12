@@ -78,7 +78,7 @@ fn plans_match_for_revalidation(
     &normalized_current == stored_plan
 }
 
-fn plan_hash_is_valid(plan: &ImportPreviewPlanCore) -> bool {
+pub(super) fn plan_hash_is_valid(plan: &ImportPreviewPlanCore) -> bool {
     let Ok(plan_bytes) = serde_json::to_vec(&(
         &plan.source,
         plan.classification,

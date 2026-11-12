@@ -47,7 +47,7 @@ pub(crate) async fn prepare_import_operation(
     repository.create_import_operation(request).await
 }
 
-fn new_import_operation(
+pub(super) fn new_import_operation(
     plan: ImportPreviewPlanCore,
     idempotency_key: &str,
 ) -> Result<NewImportOperation, AppError> {

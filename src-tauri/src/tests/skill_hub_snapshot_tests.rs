@@ -224,10 +224,19 @@ async fn restore_upgrade_preserves_v7_saved_snapshot_and_prompt_facts() {
 
 #[tokio::test]
 async fn restore_execution_upgrade_resumes_a_real_v8_preparation() {
+    assert_restore_preparation_upgrade(8).await;
+}
+
+#[tokio::test]
+async fn migration_schema_upgrade_preserves_a_real_v9_restore_preparation() {
+    assert_restore_preparation_upgrade(9).await;
+}
+
+async fn assert_restore_preparation_upgrade(version: u32) {
     use crate::skill_hub::snapshots::restore_apply::execution::execute_skill_restore;
     let temp = tempdir().unwrap();
     let root = temp.path();
-    let old = historical_snapshot_pool(root, 8).await;
+    let old = historical_snapshot_pool(root, version).await;
     let skill_id = index_in_pool(root, &old).await;
     let old_repo = SkillHubRepository::new(old.clone());
     let indexed_revision: String =
@@ -243,6 +252,18 @@ async fn restore_execution_upgrade_resumes_a_real_v8_preparation() {
     let database = Database::connect_path(root.join("promptdock.sqlite3"))
         .await
         .unwrap();
+    let migration_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sh_skill_migrations")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(migration_rows, 0);
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(database.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let repo = SkillHubRepository::new(database.pool().clone());
     let (state, rollback_requested): (String, bool) = sqlx::query_as(
         "SELECT state, rollback_requested FROM sh_skill_restore_operations WHERE id = ?",
@@ -380,7 +401,7 @@ async fn assert_snapshot_upgrade(version: u32) {
     assert_eq!(&migrated[..version as usize], version_checksums);
     assert_eq!(
         migrated.iter().map(|row| row.0).collect::<Vec<_>>(),
-        (1..=9).collect::<Vec<_>>()
+        (1..=10).collect::<Vec<_>>()
     );
     let body: String = sqlx::query_scalar("SELECT body FROM prompts WHERE id = 'legacy-prompt'")
         .fetch_one(pool)

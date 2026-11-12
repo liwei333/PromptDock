@@ -4,7 +4,7 @@ use std::{
 };
 
 use cap_std::fs::Dir;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain::errors::AppError;
@@ -20,7 +20,7 @@ use super::{
     security::{cap_identity, file_identity, open_verified_root, verify_stored_root},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MigrationAction {
     PublishNew,
@@ -28,12 +28,12 @@ pub(crate) enum MigrationAction {
     Blocked,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MigrationPreview {
     pub(crate) migration_hash: String,
     pub(crate) action: MigrationAction,
-    pub(crate) block_reason: Option<&'static str>,
+    pub(crate) block_reason: Option<String>,
     pub(crate) source_parent_path: Option<PathBuf>,
     pub(crate) source_parent_identity: Option<String>,
     pub(crate) target_identity: Option<String>,
@@ -147,19 +147,7 @@ fn check_paths(
     }
     let parent_identity = path_identity(parent)?;
 
-    let files: Vec<_> = import
-        .source
-        .files
-        .iter()
-        .map(|file| FrozenSkillFile {
-            relative_path: file.relative_path.clone(),
-            sha256: file.sha256.clone(),
-            size_bytes: file.size_bytes,
-            executable: file.executable,
-            kind: file.kind.clone(),
-            previewable: file.previewable,
-        })
-        .collect();
+    let files = frozen_files(&import.source.files);
     let selected = open_child(parent, &parent_identity, source_folder)?;
     let source_proof = VerifiedTree::capture(&selected, &files)?;
     if source_proof.identity != import.source.identity {
@@ -223,14 +211,31 @@ fn check_paths(
     })
 }
 
-struct VerifiedTree {
-    identity: String,
+pub(super) fn frozen_files(files: &[super::domain::SkillFile]) -> Vec<FrozenSkillFile> {
+    files
+        .iter()
+        .map(|file| FrozenSkillFile {
+            relative_path: file.relative_path.clone(),
+            sha256: file.sha256.clone(),
+            size_bytes: file.size_bytes,
+            executable: file.executable,
+            kind: file.kind.clone(),
+            previewable: file.previewable,
+        })
+        .collect()
+}
+
+pub(super) struct VerifiedTree {
+    pub(super) identity: String,
     #[cfg(target_os = "macos")]
     stamps: super::import_persistence::TreeStamps,
 }
 
 impl VerifiedTree {
-    fn capture(directory: &Dir, files: &[FrozenSkillFile]) -> Result<Self, &'static str> {
+    pub(super) fn capture(
+        directory: &Dir,
+        files: &[FrozenSkillFile],
+    ) -> Result<Self, &'static str> {
         let proof = Self {
             identity: dir_identity(directory)?,
             #[cfg(target_os = "macos")]
@@ -246,7 +251,11 @@ impl VerifiedTree {
         Ok(proof)
     }
 
-    fn recheck(&self, directory: &Dir, _files: &[FrozenSkillFile]) -> Result<(), &'static str> {
+    pub(super) fn recheck(
+        &self,
+        directory: &Dir,
+        _files: &[FrozenSkillFile],
+    ) -> Result<(), &'static str> {
         if dir_identity(directory)? != self.identity {
             return Err("SOURCE_UNVERIFIED");
         }
@@ -286,7 +295,7 @@ fn path_identity(path: &Path) -> Result<String, &'static str> {
         .map_err(|_| "SOURCE_UNVERIFIED")
 }
 
-fn open_child(path: &Path, identity: &str, folder: &str) -> Result<Dir, &'static str> {
+pub(super) fn open_child(path: &Path, identity: &str, folder: &str) -> Result<Dir, &'static str> {
     let root = reopen(path, identity)?;
     open_or_create_dir(&root, folder, false).map_err(|_| "SOURCE_UNVERIFIED")
 }
@@ -298,7 +307,7 @@ fn reopen(path: &Path, identity: &str) -> Result<Dir, &'static str> {
     open_verified_root(path, identity).map_err(|_| "SOURCE_UNVERIFIED")
 }
 
-fn dir_identity(directory: &Dir) -> Result<String, &'static str> {
+pub(super) fn dir_identity(directory: &Dir) -> Result<String, &'static str> {
     directory
         .dir_metadata()
         .map(|metadata| cap_identity(&metadata))
@@ -314,24 +323,28 @@ fn result(
     let mut preview = MigrationPreview {
         migration_hash: String::new(),
         action,
-        block_reason,
+        block_reason: block_reason.map(str::to_owned),
         source_parent_path: checked.as_ref().map(|paths| paths.parent.clone()),
         source_parent_identity: checked.as_ref().map(|paths| paths.parent_identity.clone()),
         target_identity: checked.and_then(|paths| paths.target_identity),
         requires_ownership_confirmation: action != MigrationAction::Blocked,
         import,
     };
+    preview.migration_hash = compute_migration_hash(&preview)?;
+    Ok(preview)
+}
+
+pub(super) fn compute_migration_hash(preview: &MigrationPreview) -> Result<String, AppError> {
     let bytes = serde_json::to_vec(&(
         "local-skill-migration-v1",
         &preview.import.plan_hash,
         preview.action,
-        preview.block_reason,
+        &preview.block_reason,
         &preview.source_parent_path,
         &preview.source_parent_identity,
         &preview.target_identity,
     ))?;
-    preview.migration_hash = format!("{:x}", Sha256::digest(bytes));
-    Ok(preview)
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 #[cfg(all(test, target_os = "macos"))]

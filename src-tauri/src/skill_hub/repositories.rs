@@ -131,11 +131,7 @@ impl SkillHubRepository {
         &self,
         operation_id: &str,
     ) -> Result<Option<ImportOperation>, AppError> {
-        let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
-            .bind(operation_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        row.as_ref().map(map_import_operation).transpose()
+        read_import_operation(&self.pool, operation_id).await
     }
 
     pub async fn find_import_operation_by_idempotency_key(
@@ -1046,6 +1042,17 @@ fn escape_like(value: &str) -> String {
 const IMPORT_OPERATION_SELECT_BY_ID: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE id = ? LIMIT 1";
 const IMPORT_OPERATION_SELECT_BY_IDEMPOTENCY_KEY: &str = "SELECT id, kind, idempotency_key, plan_hash, source_identity, source_manifest_hash, source_manifest_json, library_id, library_identity, baseline_identity, baseline_hash, baseline_manifest_json, recovery_metadata_json, state, recovery_from_state, error_code, error_summary, created_at, updated_at, finished_at FROM sh_import_operations WHERE idempotency_key = ? LIMIT 1";
 
+pub(super) async fn read_import_operation<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    operation_id: &str,
+) -> Result<Option<ImportOperation>, AppError> {
+    let row = sqlx::query(IMPORT_OPERATION_SELECT_BY_ID)
+        .bind(operation_id)
+        .fetch_optional(executor)
+        .await?;
+    row.as_ref().map(map_import_operation).transpose()
+}
+
 async fn require_committed_index(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     current: &ImportOperation,
@@ -1122,7 +1129,7 @@ async fn require_committed_index(
     Ok(())
 }
 
-fn indexed_skill_id(library_id: &str, folder: &str) -> String {
+pub(super) fn indexed_skill_id(library_id: &str, folder: &str) -> String {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!("promptdock-skill:{library_id}:{folder}").as_bytes(),

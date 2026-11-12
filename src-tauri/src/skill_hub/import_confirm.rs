@@ -50,9 +50,18 @@ pub(crate) async fn confirm_new_import(
             idempotency_key.trim(),
         ))?)
     );
-    let mut operation = prepare_import_operation(store, service, repository, token, &key)
+    let operation = prepare_import_operation(store, service, repository, token, &key)
         .await?
         .operation;
+    advance_import(service, repository, control, operation).await
+}
+
+pub(super) async fn advance_import(
+    service: &SkillHubService,
+    repository: &SkillHubRepository,
+    control: &Path,
+    mut operation: ImportOperation,
+) -> Result<ImportOperation, AppError> {
     loop {
         let id = &operation.id;
         operation = match operation.state {

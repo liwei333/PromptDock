@@ -1254,7 +1254,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
     assert_eq!(&v7_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        9
+        10
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
@@ -2677,7 +2677,7 @@ description: Outside migration scope",
         .preview_local_migration(control.join("app-owned").display().to_string(), &control)
         .await
         .unwrap();
-    assert_eq!(overlap.block_reason, Some("OVERLAPPING_ROOTS"));
+    assert_eq!(overlap.block_reason.as_deref(), Some("OVERLAPPING_ROOTS"));
     let private_library = control.join("skill_hub/private-library");
     fs::create_dir_all(&private_library).unwrap();
     service
@@ -2688,7 +2688,7 @@ description: Outside migration scope",
         .preview_local_migration(parent.join("local").display().to_string(), &control)
         .await
         .unwrap();
-    assert_eq!(overlap.block_reason, Some("OVERLAPPING_ROOTS"));
+    assert_eq!(overlap.block_reason.as_deref(), Some("OVERLAPPING_ROOTS"));
 }
 
 #[tokio::test]
@@ -2713,7 +2713,10 @@ async fn migration_preview_reuses_only_one_verified_index_and_blocks_conflicts_a
         .unwrap();
     let preview = || service.preview_local_migration(path.clone(), &control);
     let unindexed = preview().await.unwrap();
-    assert_eq!(unindexed.block_reason, Some("DUPLICATE_UNVERIFIED"));
+    assert_eq!(
+        unindexed.block_reason.as_deref(),
+        Some("DUPLICATE_UNVERIFIED")
+    );
     service.scan_library().await.unwrap();
     let reuse = preview().await.unwrap();
     assert_eq!(
@@ -2726,19 +2729,256 @@ async fn migration_preview_reuses_only_one_verified_index_and_blocks_conflicts_a
 
     write_skill(&library, "second", contents, "body");
     assert_eq!(
-        preview().await.unwrap().block_reason,
+        preview().await.unwrap().block_reason.as_deref(),
         Some("DUPLICATE_AMBIGUOUS")
     );
     fs::remove_file(library.join("second/SKILL.md")).unwrap();
     fs::remove_dir(library.join("second")).unwrap();
     write_skill(&library, "second", contents, "other content");
-    assert_eq!(preview().await.unwrap().block_reason, Some("NAME_CONFLICT"));
+    assert_eq!(
+        preview().await.unwrap().block_reason.as_deref(),
+        Some("NAME_CONFLICT")
+    );
     fs::remove_file(library.join("second/SKILL.md")).unwrap();
     fs::remove_dir(library.join("second")).unwrap();
 
     fs::create_dir(source.join("local/empty-untracked")).unwrap();
     let untracked = preview().await.unwrap();
-    assert_eq!(untracked.block_reason, Some("SOURCE_UNVERIFIED"));
+    assert_eq!(untracked.block_reason.as_deref(), Some("SOURCE_UNVERIFIED"));
     assert!(source.join("local/empty-untracked").is_dir());
     assert!(!control.join("skill_hub").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn migration_confirmation_reopens_after_central_checkpoint_failure() {
+    use crate::skill_hub::{
+        migration_confirm::confirm_central_migration, repositories::SkillHubRepository,
+    };
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let parent = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&control).unwrap();
+    write_skill(
+        &parent,
+        "local",
+        "name: Local\ndescription: Migrate safely",
+        "body",
+    );
+    let source = parent.join("local/SKILL.md");
+    let original = fs::read(&source).unwrap();
+    let path = parent.join("local").display().to_string();
+    let db_path = control.join("promptdock.sqlite3");
+    let db = Database::connect_path(&db_path).await.unwrap();
+    let service = SkillHubService::new(db.pool().clone());
+    let repo = SkillHubRepository::new(db.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    let preview = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        confirm_central_migration(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &preview.migration_hash,
+            false
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "APPROVAL_REQUIRED"
+    );
+    fs::write(&source, [original.as_slice(), b"\nchanged"].concat()).unwrap();
+    assert_eq!(
+        confirm_central_migration(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &preview.migration_hash,
+            true
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "BASE_STALE"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_skill_migrations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!library.join("local").exists());
+    fs::write(&source, &original).unwrap();
+
+    sqlx::query("CREATE TRIGGER stop_central_migration BEFORE UPDATE ON sh_skill_migrations BEGIN SELECT RAISE(ABORT, 'interrupted'); END").execute(db.pool()).await.unwrap();
+    assert_eq!(
+        confirm_central_migration(
+            &service,
+            &repo,
+            &control,
+            &id,
+            &path,
+            &preview.migration_hash,
+            true
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "DATABASE_ERROR"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM sh_skill_migrations WHERE id = ?")
+            .bind(&id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        "approved"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read(library.join("local/SKILL.md")).unwrap(), original);
+    drop(repo);
+    drop(service);
+    db.close().await;
+
+    let db = Database::connect_path(&db_path).await.unwrap();
+    let service = SkillHubService::new(db.pool().clone());
+    let repo = SkillHubRepository::new(db.pool().clone());
+    sqlx::query("DROP TRIGGER stop_central_migration")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let first = confirm_central_migration(
+        &service,
+        &repo,
+        &control,
+        &id,
+        &path,
+        &preview.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    let retry = confirm_central_migration(
+        &service,
+        &repo,
+        &control,
+        &id,
+        &path,
+        &preview.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, retry);
+    assert_eq!(
+        confirm_central_migration(&service, &repo, &control, &id, &path, &"0".repeat(64), true)
+            .await
+            .unwrap_err()
+            .code(),
+        "MIGRATION_CONFLICT"
+    );
+
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM sh_skill_migrations WHERE id = ?")
+            .bind(&id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        "central_verified"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_import_operations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_import_operation_events")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn migration_confirmation_reuses_existing_central_skill_without_import() {
+    use crate::skill_hub::{
+        migration_confirm::confirm_central_migration, repositories::SkillHubRepository,
+    };
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let parent = root.join("external");
+    let control = root.join("control");
+    fs::create_dir(&control).unwrap();
+    let fm = "name: Same\ndescription: Reuse verified copy";
+    write_skill(&library, "central", fm, "same body");
+    write_skill(&parent, "incoming", fm, "same body");
+    let path = parent.join("incoming").display().to_string();
+    let db = Database::connect_path(control.join("promptdock.sqlite3"))
+        .await
+        .unwrap();
+    let service = SkillHubService::new(db.pool().clone());
+    let repo = SkillHubRepository::new(db.pool().clone());
+    service
+        .configure_library(library.display().to_string())
+        .await
+        .unwrap();
+    service.scan_library().await.unwrap();
+    let preview = service
+        .preview_local_migration(path.clone(), &control)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let confirmed = confirm_central_migration(
+        &service,
+        &repo,
+        &control,
+        &id,
+        &path,
+        &preview.migration_hash,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        Some(confirmed.skill_id),
+        preview.import.target.existing_skill_id
+    );
+    assert_eq!(Some(confirmed.target_identity), preview.target_identity);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_import_operations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_skill_revisions")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(parent.join("incoming/SKILL.md").is_file());
+    assert!(!library.join("incoming").exists());
 }
