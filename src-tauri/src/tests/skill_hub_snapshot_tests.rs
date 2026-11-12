@@ -26,7 +26,10 @@ async fn indexed_skill(root: &Path) -> (Database, SkillHubRepository, SkillDetai
 }
 
 async fn index_in_pool(root: &Path, pool: &sqlx::SqlitePool) -> String {
-    let library = root.join("library");
+    index_library(&root.join("library"), pool).await
+}
+
+async fn index_library(library: &Path, pool: &sqlx::SqlitePool) -> String {
     let skill = library.join("review");
     fs::create_dir_all(skill.join("scripts")).unwrap();
     fs::write(
@@ -49,6 +52,266 @@ async fn index_in_pool(root: &Path, pool: &sqlx::SqlitePool) -> String {
         .unwrap()
         .remove(0)
         .id
+}
+
+#[tokio::test]
+#[ignore = "creates and mounts an isolated APFS image using hdiutil"]
+async fn restore_on_another_volume_resumes_and_rolls_back_after_sqlite_reopen() {
+    use std::os::unix::fs::MetadataExt;
+
+    use crate::skill_hub::{
+        import_recovery::RecoveryOutcome,
+        snapshots::restore_apply::{
+            execution::{
+                execute_skill_restore, recover_interrupted_restores, roll_back_skill_restore,
+            },
+            prepare_skill_restore,
+        },
+    };
+
+    let mut image =
+        super::skill_hub_import_stage_tests::MountedStagingImage::with_filesystem("256m", "APFS");
+    for rollback in [false, true] {
+        let temp = tempdir().unwrap();
+        let host = temp.path();
+        let library = image.mount.join(if rollback {
+            "rollback-library"
+        } else {
+            "forward-library"
+        });
+        let path = host.join("promptdock.sqlite3");
+        let database = Database::connect_path(&path).await.unwrap();
+        let skill = index_library(&library, database.pool()).await;
+        let repo = SkillHubRepository::new(database.pool().clone());
+        let live = library.join("review");
+        let device = fs::metadata(&live).unwrap().dev();
+        assert_ne!(device, fs::metadata(host).unwrap().dev());
+        eprintln!(
+            "rollback={rollback}; central library {} device {device}; control {}",
+            library.display(),
+            host.display()
+        );
+        let original_inode = fs::metadata(&live).unwrap().ino();
+        let historical_bytes = fs::read(live.join("SKILL.md")).unwrap();
+        let history = repo
+            .get_skill(&skill)
+            .await
+            .unwrap()
+            .current_revision_id
+            .unwrap();
+        create_skill_snapshot(&repo, host, &skill, &history)
+            .await
+            .unwrap();
+        let current_bytes =
+            b"---\nname: Updated Review\ndescription: Current revision\n---\nnew body";
+        fs::write(live.join("SKILL.md"), current_bytes).unwrap();
+        SkillHubService::new(database.pool().clone())
+            .scan_library()
+            .await
+            .unwrap();
+        let preview = preview_skill_restore(&repo, host, &skill, &history)
+            .await
+            .unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let container = library.join(format!(".promptdock-restore-{operation}"));
+        let prepare = || {
+            prepare_skill_restore(
+                &repo,
+                host,
+                &skill,
+                &history,
+                &operation,
+                &preview.plan_hash,
+            )
+        };
+        let mut original_attempt_inode = None;
+        if !rollback {
+            fs::create_dir(&container).unwrap();
+            let sentinel = container.join("unrelated.txt");
+            fs::write(&sentinel, b"preserve this directory").unwrap();
+            assert!(prepare().await.is_err());
+            assert_eq!(fs::read(sentinel).unwrap(), b"preserve this directory");
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sh_skill_restore_operations")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+            fs::rename(&container, library.join(".unrelated-restore-fixture")).unwrap();
+
+            sqlx::query("CREATE TRIGGER stop_restore_prepare BEFORE INSERT ON sh_skill_restore_operations BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+                .execute(database.pool()).await.unwrap();
+            assert_eq!(prepare().await.unwrap_err().code(), "DATABASE_ERROR");
+            let receipt_path = host
+                .join("skill_hub/restores")
+                .join(format!("{operation}.json"));
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+            let temporarily_detached = receipt_path.with_extension("detached");
+            fs::rename(&receipt_path, &temporarily_detached).unwrap();
+            assert!(prepare().await.is_err());
+            assert_eq!(fs::read(live.join("SKILL.md")).unwrap(), current_bytes);
+            assert_eq!(
+                fs::read(container.join("candidate/SKILL.md")).unwrap(),
+                historical_bytes
+            );
+            fs::rename(&temporarily_detached, &receipt_path).unwrap();
+            let attempt = library.join(receipt["attempt"].as_str().unwrap());
+            original_attempt_inode = Some(fs::metadata(&container).unwrap().ino());
+            fs::rename(&container, &attempt).unwrap();
+            sqlx::query("DROP TRIGGER stop_restore_prepare")
+                .execute(database.pool())
+                .await
+                .unwrap();
+        }
+        prepare()
+            .await
+            .expect("prepare restore across control and library volumes");
+        if let Some(expected) = original_attempt_inode {
+            assert_eq!(fs::metadata(&container).unwrap().ino(), expected);
+        }
+        let private = container.join("candidate");
+        let target_inode = fs::metadata(&private).unwrap().ino();
+        assert_eq!(fs::metadata(&private).unwrap().dev(), device);
+        assert_ne!(original_inode, target_inode);
+        assert_eq!(
+            fs::read(private.join("SKILL.md")).unwrap(),
+            historical_bytes
+        );
+        assert_eq!(fs::read(live.join("SKILL.md")).unwrap(), current_bytes);
+        let intent: String =
+            sqlx::query_scalar("SELECT intent_json FROM sh_skill_restore_operations WHERE id = ?")
+                .bind(&operation)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&intent).unwrap()["version"],
+            2
+        );
+        assert_eq!(
+            fs::read(container.join("intent.json")).unwrap(),
+            intent.as_bytes()
+        );
+        sqlx::query("CREATE TRIGGER stop_restore_event BEFORE INSERT ON sh_skill_restore_events BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+            .execute(database.pool()).await.unwrap();
+        assert_eq!(
+            execute_skill_restore(&repo, host, &operation)
+                .await
+                .unwrap_err()
+                .code(),
+            "DATABASE_ERROR"
+        );
+        assert_eq!(fs::metadata(&live).unwrap().ino(), target_inode);
+        assert_eq!(fs::metadata(&private).unwrap().ino(), original_inode);
+        SkillHubService::new(database.pool().clone())
+            .scan_library()
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_skill(&skill)
+                .await
+                .unwrap()
+                .current_revision_id
+                .as_deref(),
+            Some(preview.current_revision_id.as_str())
+        );
+        drop(repo);
+        database.close().await;
+
+        let mut reopened = Database::connect_path(&path).await.unwrap();
+        if rollback {
+            let repo = SkillHubRepository::new(reopened.pool().clone());
+            assert_eq!(
+                roll_back_skill_restore(&repo, host, &operation)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "DATABASE_ERROR"
+            );
+            assert_eq!(fs::metadata(&live).unwrap().ino(), original_inode);
+            assert_eq!(fs::metadata(&private).unwrap().ino(), target_inode);
+            let requested: bool = sqlx::query_scalar(
+                "SELECT rollback_requested FROM sh_skill_restore_operations WHERE id = ?",
+            )
+            .bind(&operation)
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+            assert!(requested);
+            drop(repo);
+            reopened.close().await;
+            reopened = Database::connect_path(&path).await.unwrap();
+        }
+        let repo = SkillHubRepository::new(reopened.pool().clone());
+        sqlx::query("DROP TRIGGER stop_restore_event")
+            .execute(reopened.pool())
+            .await
+            .unwrap();
+        let results = recover_interrupted_restores(&repo, host).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, RecoveryOutcome::Completed);
+        let (state, event, revision, live_inode, other_inode, expected_bytes) = if rollback {
+            (
+                "rolled_back",
+                "SKILL_RESTORE_ROLLED_BACK",
+                preview.current_revision_id.as_str(),
+                original_inode,
+                target_inode,
+                current_bytes.as_slice(),
+            )
+        } else {
+            (
+                "committed",
+                "SKILL_RESTORE_COMMITTED",
+                history.as_str(),
+                target_inode,
+                original_inode,
+                historical_bytes.as_slice(),
+            )
+        };
+        assert_eq!(fs::metadata(&live).unwrap().ino(), live_inode);
+        assert_eq!(fs::metadata(&private).unwrap().ino(), other_inode);
+        assert_eq!(fs::read(live.join("SKILL.md")).unwrap(), expected_bytes);
+        for directory in [&live, &private] {
+            let script = directory.join("scripts/local.sh");
+            assert_eq!(fs::read(&script).unwrap(), b"#!/bin/sh\nexit 1\n");
+            assert_eq!(
+                fs::metadata(script).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        assert_eq!(
+            repo.get_skill(&skill)
+                .await
+                .unwrap()
+                .current_revision_id
+                .as_deref(),
+            Some(revision)
+        );
+        let actual: Vec<(String, String)> = sqlx::query_as("SELECT o.state, e.code FROM sh_skill_restore_operations o JOIN sh_skill_restore_events e ON e.operation_id = o.id")
+            .fetch_all(reopened.pool()).await.unwrap();
+        assert_eq!(actual, [(state.to_owned(), event.to_owned())]);
+        let skills: i64 = sqlx::query_scalar("SELECT count(*) FROM sh_skills")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        assert_eq!(skills, 1);
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(reopened.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(repo);
+        reopened.close().await;
+    }
+    assert!(image.detach());
 }
 
 #[tokio::test]

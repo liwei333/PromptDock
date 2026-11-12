@@ -356,7 +356,11 @@ fn open_source_library(row: &RevisionRow) -> Result<Dir, AppError> {
     if verified != path {
         return Err(stale());
     }
-    open_verified_root(&verified, &row.library_identity).map_err(|_| stale())
+    let library = open_verified_root(&verified, &row.library_identity).map_err(|_| stale())?;
+    if verify_stored_root(&path, &row.library_identity).map_err(|_| stale())? != verified {
+        return Err(stale());
+    }
+    Ok(library)
 }
 
 struct Artifact {

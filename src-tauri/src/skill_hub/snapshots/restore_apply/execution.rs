@@ -14,10 +14,10 @@ use crate::{
 };
 
 use super::{
-    CANDIDATE, FileStamp, INTENT_FILE, INTENT_LIMIT, Plan, RestoreIntent, SNAPSHOT_SELECT,
-    SkillHubRepository, SkillSnapshot, TreeStamps, identity, invalid, io, open_or_create_dir,
-    open_source_library, read_immutable_file, restore_root, snapshot_root, stale, sync_dir,
-    verify_artifact, verify_frozen_tree,
+    CANDIDATE, CONTROL_RESTORE_VERSION, FileStamp, INTENT_FILE, INTENT_LIMIT,
+    LIBRARY_RESTORE_VERSION, Plan, RestoreIntent, SNAPSHOT_SELECT, SkillHubRepository,
+    SkillSnapshot, TreeStamps, identity, invalid, io, open_or_create_dir, open_source_library,
+    read_immutable_file, snapshot_root, stale, sync_dir, verify_artifact, verify_frozen_tree,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -393,7 +393,11 @@ async fn load_operation(
     .await?
     .ok_or_else(conflict)?;
     let intent: RestoreIntent = serde_json::from_str(&row.intent_json).map_err(|_| invalid())?;
-    if intent.version != 1
+    if !matches!(
+        intent.version,
+        CONTROL_RESTORE_VERSION | LIBRARY_RESTORE_VERSION
+    ) || (intent.version == LIBRARY_RESTORE_VERSION
+        && intent.restores_identity != intent.library_identity)
         || intent.operation_id != operation_id
         || intent.skill_id != row.skill_id
         || intent.before.revision_id != row.before_revision_id
@@ -534,15 +538,16 @@ struct Proof {
 impl Workspace {
     fn open(&self, control: &Path) -> Result<Entries, AppError> {
         let intent = &self.intent;
-        let (control_identity, restores) = restore_root(control, false)?;
-        if control_identity != intent.control_identity
-            || identity(&restores)? != intent.restores_identity
-        {
-            return Err(conflict());
-        }
-        let operation =
-            open_or_create_dir(&restores, &intent.operation_id, false).map_err(|_| conflict())?;
         let library = open_source_library(&self.before.row)?;
+        let restores = intent
+            .open_area(control, &library)
+            .map_err(|_| conflict())?;
+        let operation_name = intent.operation_name();
+        intent
+            .verify_receipt(control, &operation_name)
+            .map_err(|_| conflict())?;
+        let operation =
+            open_or_create_dir(&restores, &operation_name, false).map_err(|_| conflict())?;
         let live = open_or_create_dir(&library, &intent.folder, false).map_err(|_| conflict())?;
         let private = open_or_create_dir(&operation, CANDIDATE, false).map_err(|_| conflict())?;
         let operation_metadata = operation.dir_metadata().map_err(|_| conflict())?;

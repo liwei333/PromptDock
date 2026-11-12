@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Artifact, FileStamp, ImmutablePublishFault, Plan, SNAPSHOT_SELECT, SkillHubRepository,
-    SkillSnapshot, TreeStamps, copy_frozen_tree, create_private_dir, create_skill_snapshot,
-    identity, invalid, io, open_control_root, open_or_create_dir, open_source_library,
-    publish_directory, publish_immutable_file, read_immutable_file,
+    Artifact, FileStamp, ImmutablePublishFault, Plan, RevisionRow, SNAPSHOT_SELECT,
+    SkillHubRepository, SkillSnapshot, TreeStamps, copy_frozen_tree, create_private_dir,
+    create_skill_snapshot, identity, invalid, io, open_control_root, open_or_create_dir,
+    open_source_library, publish_directory, publish_immutable_file, read_immutable_file,
     restore_preview::{PreviewProof, RestorePreview, verified_restore_preview},
     snapshot_root, stale, sync_dir, verify_artifact, verify_frozen_tree,
 };
@@ -17,8 +17,11 @@ use crate::domain::errors::AppError;
 const INTENT_FILE: &str = "intent.json";
 const INTENT_LIMIT: u64 = 16 * 1024;
 const CANDIDATE: &str = "candidate";
+const CONTROL_RESTORE_VERSION: u32 = 1;
+const LIBRARY_RESTORE_VERSION: u32 = 2;
+const RECEIPT_LIMIT: u64 = 2 * INTENT_LIMIT;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RestoreIntent {
     version: u32,
@@ -37,6 +40,78 @@ pub(crate) struct RestoreIntent {
     operation_identity: String,
     candidate_identity: String,
     created_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreReceipt {
+    attempt: String,
+    intent: RestoreIntent,
+}
+
+impl RestoreReceipt {
+    fn decode(bytes: &[u8], operation_id: &str) -> Result<Self, AppError> {
+        let receipt: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let prefix = format!(".promptdock-restore-attempt-{operation_id}-");
+        let id = receipt.attempt.strip_prefix(&prefix).ok_or_else(invalid)?;
+        if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+            || receipt.intent.operation_id != operation_id
+            || receipt.intent.version != LIBRARY_RESTORE_VERSION
+            || serde_json::to_vec(&receipt)? != bytes
+        {
+            return Err(invalid());
+        }
+        Ok(receipt)
+    }
+}
+
+impl RestoreIntent {
+    fn open_area(&self, control: &Path, library: &Dir) -> Result<Dir, AppError> {
+        let (control_identity, restores) = restore_area(control, library, self.version, false)?;
+        if control_identity != self.control_identity
+            || identity(&restores)? != self.restores_identity
+        {
+            return Err(invalid());
+        }
+        Ok(restores)
+    }
+
+    fn operation_name(&self) -> String {
+        operation_name(self.version, &self.operation_id)
+    }
+
+    fn verify_receipt(&self, control: &Path, entry: &str) -> Result<(), AppError> {
+        if self.version == LIBRARY_RESTORE_VERSION {
+            let receipt = read_receipt(&receipt_directory(control, false)?, &self.operation_id)?
+                .ok_or_else(invalid)?;
+            if receipt.intent != *self
+                || (entry != receipt.attempt && entry != self.operation_name())
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_receipt(directory: &Dir, operation_id: &str) -> Result<Option<RestoreReceipt>, AppError> {
+    read_immutable_file(directory, &format!("{operation_id}.json"), RECEIPT_LIMIT)
+        .map_err(|_| invalid())?
+        .map(|bytes| RestoreReceipt::decode(&bytes, operation_id))
+        .transpose()
+}
+
+fn receipt_directory(control: &Path, create: bool) -> Result<Dir, AppError> {
+    let root = open_control_root(control).map_err(|_| invalid())?;
+    control_restores(&root, create)
+}
+
+fn operation_name(version: u32, operation_id: &str) -> String {
+    if version == LIBRARY_RESTORE_VERSION {
+        format!(".promptdock-restore-{operation_id}")
+    } else {
+        operation_id.to_owned()
+    }
 }
 
 pub(crate) async fn prepare_skill_restore(
@@ -134,7 +209,7 @@ pub(crate) async fn prepare_skill_restore(
     let intent = tokio::task::spawn_blocking(move || {
         backup.recheck(&path)?;
         live_proof.recheck()?;
-        staged.recheck(&path, &staged.intent.operation_id)?;
+        staged.recheck(&path, &live_proof.live_row, &staged.intent.operation_name())?;
         Ok::<_, AppError>(staged.intent)
     })
     .await
@@ -165,7 +240,14 @@ fn prepare_directory(
         return Err(stale());
     }
 
-    let (control_identity, restores) = restore_root(control, true)?;
+    let control_root = open_control_root(control).map_err(|_| invalid())?;
+    let version = if control_root.dir_metadata().map_err(|_| io())?.dev() == source_metadata.dev() {
+        CONTROL_RESTORE_VERSION
+    } else {
+        LIBRARY_RESTORE_VERSION
+    };
+    let operation_name = operation_name(version, operation_id);
+    let (control_identity, restores) = restore_area(control, &library, version, true)?;
     if restores.dir_metadata().map_err(|_| io())?.dev() != source_metadata.dev()
         || library.dir_metadata().map_err(|_| stale())?.dev() != source_metadata.dev()
     {
@@ -178,7 +260,7 @@ fn prepare_directory(
     let live_mode = source_metadata.mode() & 0o777;
     let expected = |operation: &Dir, candidate: &Dir, created_at| {
         Ok::<_, AppError>(RestoreIntent {
-            version: 1,
+            version,
             operation_id: operation_id.to_owned(),
             skill_id: preview.skill_id.clone(),
             library_id: live.live_row.library_id.clone(),
@@ -196,71 +278,122 @@ fn prepare_directory(
             created_at,
         })
     };
-    let published = match restores.symlink_metadata(operation_id) {
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let attempt = format!(".staging-{}", Uuid::new_v4());
-            create_private_dir(&restores, &attempt)?;
-            let operation =
-                open_or_create_dir(&restores, &attempt, false).map_err(|_| invalid())?;
-            let candidate = open_or_create_dir(&operation, CANDIDATE, true).map_err(|_| io())?;
-            let (_, snapshots) = snapshot_root(control, false)?;
-            let snapshot = open_or_create_dir(&snapshots, &target.revision_id, false)
-                .map_err(|_| invalid())?;
-            let payload = open_or_create_dir(&snapshot, "files", false).map_err(|_| invalid())?;
-            if identity(&snapshot)? != live.artifact.record.directory_identity
-                || identity(&payload)? != live.artifact.record.payload_identity
-            {
-                return Err(invalid());
-            }
-            copy_frozen_tree(&payload, &candidate, &target.files)?;
-            candidate
-                .set_permissions(".", cap_std::fs::Permissions::from_mode(live_mode))
-                .map_err(|_| io())?;
-            sync_dir(&candidate).map_err(|_| io())?;
-            let intent = expected(
-                &operation,
-                &candidate,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
-            let bytes = serde_json::to_vec(&intent)?;
-            let publication = publish_immutable_file(
-                &operation,
-                INTENT_FILE,
-                ".intent-",
-                &bytes,
-                INTENT_LIMIT,
-                ImmutablePublishFault::None,
-                || Ok(()),
-            )
-            .map_err(|_| io())?;
-            if publication.bytes != bytes {
-                return Err(invalid());
-            }
-            let staged = StagedRestore::verify(&operation, &candidate, &target.files, intent)?;
-            live.recheck()?;
-            staged.recheck(control, &attempt)?;
-            let moved = publish_directory(&restores, &attempt, operation_id)?;
-            moved.then_some(staged.intent)
+    let create_attempt = |attempt: &str| {
+        create_private_dir(&restores, attempt)?;
+        let operation = open_or_create_dir(&restores, attempt, false).map_err(|_| invalid())?;
+        let candidate = open_or_create_dir(&operation, CANDIDATE, true).map_err(|_| io())?;
+        let (_, snapshots) = snapshot_root(control, false)?;
+        let snapshot =
+            open_or_create_dir(&snapshots, &target.revision_id, false).map_err(|_| invalid())?;
+        let payload = open_or_create_dir(&snapshot, "files", false).map_err(|_| invalid())?;
+        if identity(&snapshot)? != live.artifact.record.directory_identity
+            || identity(&payload)? != live.artifact.record.payload_identity
+        {
+            return Err(invalid());
         }
-        Err(_) => return Err(io()),
+        copy_frozen_tree(&payload, &candidate, &target.files)?;
+        candidate
+            .set_permissions(".", cap_std::fs::Permissions::from_mode(live_mode))
+            .map_err(|_| io())?;
+        sync_dir(&candidate).map_err(|_| io())?;
+        let intent = expected(
+            &operation,
+            &candidate,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        let bytes = serde_json::to_vec(&intent)?;
+        let publication = publish_immutable_file(
+            &operation,
+            INTENT_FILE,
+            ".intent-",
+            &bytes,
+            INTENT_LIMIT,
+            ImmutablePublishFault::None,
+            || Ok(()),
+        )
+        .map_err(|_| io())?;
+        if publication.bytes != bytes {
+            return Err(invalid());
+        }
+        StagedRestore::verify(&operation, &candidate, &target.files, intent)
+    };
+    let read_staged = |entry: &str| {
+        let operation = open_or_create_dir(&restores, entry, false).map_err(|_| invalid())?;
+        let candidate = open_or_create_dir(&operation, CANDIDATE, false).map_err(|_| invalid())?;
+        let bytes = read_immutable_file(&operation, INTENT_FILE, INTENT_LIMIT)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        let intent: RestoreIntent = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if intent.created_at < 0 || intent != expected(&operation, &candidate, intent.created_at)? {
+            return Err(invalid());
+        }
+        StagedRestore::verify(&operation, &candidate, &target.files, intent)
+    };
+    let exists = || match restores.symlink_metadata(&operation_name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(io()),
+    };
+    let publish_attempt = |attempt: &str, staged: StagedRestore| {
+        live.recheck()?;
+        staged.recheck(control, &live.live_row, attempt)?;
+        let moved = publish_directory(&restores, attempt, &operation_name)?;
+        Ok::<_, AppError>(moved.then_some(staged.intent))
     };
 
+    let published = if version == LIBRARY_RESTORE_VERSION {
+        let receipts = receipt_directory(control, true)?;
+        let receipt = match read_receipt(&receipts, operation_id)? {
+            Some(receipt) => receipt,
+            None => {
+                if exists()? {
+                    return Err(invalid());
+                }
+                let attempt = format!(
+                    ".promptdock-restore-attempt-{operation_id}-{}",
+                    Uuid::new_v4()
+                );
+                let staged = create_attempt(&attempt)?;
+                // The candidate and its name must be durable on the library volume
+                // before the control volume records ownership of the attempt.
+                sync_dir(&restores).map_err(|_| io())?;
+                let bytes = serde_json::to_vec(&RestoreReceipt {
+                    attempt,
+                    intent: staged.intent,
+                })?;
+                let stored = publish_immutable_file(
+                    &receipts,
+                    &format!("{operation_id}.json"),
+                    ".receipt-",
+                    &bytes,
+                    RECEIPT_LIMIT,
+                    ImmutablePublishFault::None,
+                    || Ok(()),
+                )
+                .map_err(|_| io())?;
+                RestoreReceipt::decode(&stored.bytes, operation_id)?
+            }
+        };
+        if !exists()? {
+            let staged = read_staged(&receipt.attempt)?;
+            if staged.intent != receipt.intent {
+                return Err(invalid());
+            }
+            publish_attempt(&receipt.attempt, staged)?;
+        }
+        Some(receipt.intent)
+    } else if !exists()? {
+        let attempt = format!(".staging-{}", Uuid::new_v4());
+        publish_attempt(&attempt, create_attempt(&attempt)?)?
+    } else {
+        None
+    };
     sync_dir(&restores).map_err(|_| io())?;
-    let operation = open_or_create_dir(&restores, operation_id, false).map_err(|_| invalid())?;
-    let candidate = open_or_create_dir(&operation, CANDIDATE, false).map_err(|_| invalid())?;
-    let bytes = read_immutable_file(&operation, INTENT_FILE, INTENT_LIMIT)
-        .map_err(|_| invalid())?
-        .ok_or_else(invalid)?;
-    let intent: RestoreIntent = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    if intent.created_at < 0
-        || published.is_some_and(|published| published != intent)
-        || intent != expected(&operation, &candidate, intent.created_at)?
-    {
+    let staged = read_staged(&operation_name)?;
+    if published.is_some_and(|intent| intent != staged.intent) {
         return Err(invalid());
     }
-    let staged = StagedRestore::verify(&operation, &candidate, &target.files, intent)?;
-    staged.recheck(control, operation_id)?;
+    staged.recheck(control, &live.live_row, &operation_name)?;
     Ok(staged)
 }
 
@@ -296,20 +429,22 @@ impl StagedRestore {
         Ok(staged)
     }
 
-    fn recheck(&self, control: &Path, entry: &str) -> Result<(), AppError> {
-        let (operation, candidate) = self.open_entry(control, entry)?;
+    fn recheck(&self, control: &Path, row: &RevisionRow, entry: &str) -> Result<(), AppError> {
+        let (operation, candidate) = self.open_entry(control, row, entry)?;
         self.recheck_entry(&operation, &candidate)?;
-        let (fresh_operation, fresh_candidate) = self.open_entry(control, entry)?;
+        let (fresh_operation, fresh_candidate) = self.open_entry(control, row, entry)?;
         self.check_identity(&fresh_operation, &fresh_candidate)
     }
 
-    fn open_entry(&self, control: &Path, entry: &str) -> Result<(Dir, Dir), AppError> {
-        let (control_identity, restores) = restore_root(control, false)?;
-        if control_identity != self.intent.control_identity
-            || identity(&restores)? != self.intent.restores_identity
-        {
-            return Err(invalid());
-        }
+    fn open_entry(
+        &self,
+        control: &Path,
+        row: &RevisionRow,
+        entry: &str,
+    ) -> Result<(Dir, Dir), AppError> {
+        let library = open_source_library(row)?;
+        let restores = self.intent.open_area(control, &library)?;
+        self.intent.verify_receipt(control, entry)?;
         let operation = open_or_create_dir(&restores, entry, false).map_err(|_| invalid())?;
         let candidate = open_or_create_dir(&operation, CANDIDATE, false).map_err(|_| invalid())?;
         Ok((operation, candidate))
@@ -360,11 +495,26 @@ impl StagedRestore {
     }
 }
 
-fn restore_root(control: &Path, create: bool) -> Result<(String, Dir), AppError> {
+fn restore_area(
+    control: &Path,
+    library: &Dir,
+    version: u32,
+    create: bool,
+) -> Result<(String, Dir), AppError> {
     let root = open_control_root(control).map_err(|_| invalid())?;
-    let hub = open_or_create_dir(&root, "skill_hub", create).map_err(|_| invalid())?;
-    let restores = open_or_create_dir(&hub, "restores", create).map_err(|_| invalid())?;
-    Ok((identity(&root)?, restores))
+    let control_identity = identity(&root)?;
+    if version == LIBRARY_RESTORE_VERSION {
+        return Ok((control_identity, library.try_clone().map_err(|_| io())?));
+    }
+    if version != CONTROL_RESTORE_VERSION {
+        return Err(invalid());
+    }
+    Ok((control_identity, control_restores(&root, create)?))
+}
+
+fn control_restores(root: &Dir, create: bool) -> Result<Dir, AppError> {
+    let hub = open_or_create_dir(root, "skill_hub", create).map_err(|_| invalid())?;
+    open_or_create_dir(&hub, "restores", create).map_err(|_| invalid())
 }
 
 pub(crate) mod execution;

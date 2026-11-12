@@ -1002,14 +1002,18 @@ async fn copy_sync_and_checkpoint_faults_never_advance_database_and_retry_safely
 }
 
 #[cfg(target_os = "macos")]
-struct MountedStagingImage {
+pub(super) struct MountedStagingImage {
     backing: Option<tempfile::TempDir>,
-    mount: PathBuf,
+    pub(super) mount: PathBuf,
 }
 
 #[cfg(target_os = "macos")]
 impl MountedStagingImage {
     fn create() -> Self {
+        Self::with_filesystem("32m", "HFS+")
+    }
+
+    pub(super) fn with_filesystem(size: &str, filesystem: &str) -> Self {
         use std::process::Command;
 
         let backing = tempdir().unwrap();
@@ -1020,9 +1024,9 @@ impl MountedStagingImage {
             .args([
                 "create",
                 "-size",
-                "32m",
+                size,
                 "-fs",
-                "HFS+",
+                filesystem,
                 "-volname",
                 "PromptDockStagingTest",
             ])
@@ -1051,7 +1055,7 @@ impl MountedStagingImage {
         }
     }
 
-    fn detach(&mut self) -> bool {
+    pub(super) fn detach(&mut self) -> bool {
         if self.backing.is_none() {
             return true;
         }
