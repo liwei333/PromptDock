@@ -60,6 +60,7 @@ const hasBlockingSurface = computed(
 const importing = ref(false);
 const importError = ref("");
 const saving = ref(false);
+const deleting = ref(false);
 const saveError = ref("");
 const switchingMode = ref(false);
 const copyingId = ref<string | null>(null);
@@ -309,20 +310,26 @@ async function savePrompt(input: PromptInput, id?: string): Promise<void> {
 }
 
 async function removePrompt(prompt: Prompt): Promise<void> {
-  if (
-    !(await confirm(`确定删除「${prompt.title}」吗？此操作不可撤销。`, {
-      title: "删除提示词？",
-      kind: "warning",
-    }))
-  )
-    return;
+  if (deleting.value) return;
+  deleting.value = true;
   try {
+    const confirmed = await confirm(
+      `确定删除「${prompt.title}」吗？此操作不可撤销。`,
+      {
+        title: "删除提示词？",
+        kind: "warning",
+        okLabel: "删除",
+        cancelLabel: "取消",
+      },
+    );
+    if (!confirmed) return;
     await store.remove(prompt.id);
-    editing.value = undefined;
-    selectedId.value = null;
+    if (editing.value?.id === prompt.id) editing.value = undefined;
     notify("提示词已删除");
   } catch (reason) {
     notify(reason instanceof Error ? reason.message : "删除失败", "error");
+  } finally {
+    deleting.value = false;
   }
 }
 
@@ -553,8 +560,10 @@ onBeforeUnmount(() => {
         <PromptDetailPane
           :prompt="selected"
           :variable-mode="variableMode"
+          :deleting="deleting"
           @copy="copy"
           @edit="editing = $event"
+          @delete="removePrompt"
           @new="editing = null"
           @export="exportBackup"
           @cancel-variables="variableMode = false"

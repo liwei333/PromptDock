@@ -322,7 +322,7 @@ describe("category and raw-copy regressions", () => {
     expect(wrapper.emitted("edit")).toEqual([[invalidTemplatePrompt]]);
     expect(wrapper.emitted("new")).toEqual([[]]);
     expect(wrapper.emitted("export")).toEqual([[]]);
-    expect(wrapper.findAll(".v3-detail-actions svg").length).toBe(4);
+    expect(wrapper.findAll(".v3-detail-actions svg").length).toBe(5);
     expect(wrapper.get(".v3-detail-actions").text()).not.toMatch(/[▣✎＋⇩]/u);
   });
 

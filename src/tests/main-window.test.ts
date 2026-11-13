@@ -7,6 +7,7 @@ import type { CopyResult } from "@/services/clipboard";
 const {
   backupApi,
   categoryApi,
+  confirmDialog,
   copyPromptText,
   listen,
   pinnedPrompt,
@@ -53,6 +54,7 @@ const {
       delete: vi.fn(),
     },
     copyPromptText: vi.fn(),
+    confirmDialog: vi.fn(),
     listen: vi.fn(),
     promptApi: {
       list: vi.fn(),
@@ -83,6 +85,8 @@ vi.mock("@/api/commands", () => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: confirmDialog }));
 
 vi.mock("@/services/clipboard", () => ({ copyPromptText }));
 
@@ -416,6 +420,82 @@ describe("MainWindow V3 workbench", () => {
 
     expect(wrapper.find(".palette-overlay").exists()).toBe(true);
     wrapper.unmount();
+  });
+
+  it("confirms deletion from the detail pane and refreshes the list, selection, and count", async () => {
+    promptApi.list.mockResolvedValueOnce({
+      items: [pinnedPrompt, secondPrompt],
+      total: 2,
+    });
+    const stats = { todayCopies: 0, favorites: 0, pinned: 0, templates: 0 };
+    promptApi.stats.mockResolvedValueOnce({ ...stats, total: 2 });
+    confirmDialog.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    promptApi.delete.mockResolvedValueOnce({ deleted: true });
+    const wrapper = await mountMainWindow();
+
+    try {
+      const button = wrapper.get('[data-test="detail-delete"]');
+      expect(button.text()).toBe("删除");
+      await button.trigger("click");
+      await flushPromises();
+
+      expect(confirmDialog).toHaveBeenCalledWith(
+        "确定删除「固定提示词」吗？此操作不可撤销。",
+        expect.objectContaining({ kind: "warning" }),
+      );
+      expect(promptApi.delete).not.toHaveBeenCalled();
+      expect(wrapper.findAll(".v3-prompt-row")).toHaveLength(2);
+
+      promptApi.list.mockResolvedValueOnce({ items: [secondPrompt], total: 1 });
+      promptApi.stats.mockResolvedValueOnce({ ...stats, total: 1 });
+      await button.trigger("click");
+      await flushPromises();
+
+      expect(promptApi.delete).toHaveBeenCalledExactlyOnceWith(pinnedPrompt.id);
+      expect(wrapper.findAll(".v3-prompt-row")).toHaveLength(1);
+      expect(wrapper.get(".prompt-detail-pane h2").text()).toBe(
+        secondPrompt.title,
+      );
+      expect(wrapper.get('[data-test="stat-total"] strong').text()).toBe("1");
+      expect(wrapper.get('[data-test="main-live-region"]').text()).toBe(
+        "提示词已删除",
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("blocks repeat deletes and keeps the selected prompt when deletion fails", async () => {
+    promptApi.list.mockResolvedValue({ items: [pinnedPrompt], total: 1 });
+    const pendingDelete = deferred<{ deleted: true }>();
+    confirmDialog.mockResolvedValueOnce(true);
+    promptApi.delete.mockReturnValueOnce(pendingDelete.promise);
+    const wrapper = await mountMainWindow();
+
+    try {
+      const button = wrapper.get<HTMLButtonElement>(
+        '[data-test="detail-delete"]',
+      );
+      await button.trigger("click");
+      await flushPromises();
+      expect(button.element.disabled).toBe(true);
+      await button.trigger("click");
+      expect(confirmDialog).toHaveBeenCalledOnce();
+      expect(promptApi.delete).toHaveBeenCalledOnce();
+
+      pendingDelete.reject(new Error("删除失败，请重试"));
+      await flushPromises();
+
+      expect(button.element.disabled).toBe(false);
+      expect(wrapper.get(".prompt-detail-pane h2").text()).toBe(
+        pinnedPrompt.title,
+      );
+      expect(wrapper.get('[data-test="main-live-region"]').text()).toBe(
+        "删除失败，请重试",
+      );
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it("does not retarget an open editor with Cmd/Ctrl+N, then opens new after close", async () => {

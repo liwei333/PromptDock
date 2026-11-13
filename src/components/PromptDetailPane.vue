@@ -9,6 +9,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Trash2,
   TriangleAlert,
 } from "lucide-vue-next";
 import { computed } from "vue";
@@ -20,10 +21,15 @@ import PdStatusMessage from "@/components/ui/PdStatusMessage.vue";
 import { inspectTemplateVariables } from "@/composables/useTemplateVariables";
 import type { Prompt } from "@/types/prompt";
 
-const props = defineProps<{ prompt: Prompt | null; variableMode?: boolean }>();
+const props = defineProps<{
+  prompt: Prompt | null;
+  variableMode?: boolean;
+  deleting?: boolean;
+}>();
 const emit = defineEmits<{
   copy: [prompt: Prompt];
   edit: [prompt: Prompt];
+  delete: [prompt: Prompt];
   new: [];
   export: [];
   copied: [];
@@ -125,6 +131,15 @@ const updatedLabel = computed(() =>
         >
           <template #leading><Download aria-hidden="true" /></template>
           导出
+        </PdButton>
+        <PdButton
+          variant="danger"
+          data-test="detail-delete"
+          :disabled="deleting"
+          @click="emit('delete', prompt!)"
+        >
+          <template #leading><Trash2 aria-hidden="true" /></template>
+          删除
         </PdButton>
       </div>
       <section v-if="hasVariables" class="v3-template-summary">

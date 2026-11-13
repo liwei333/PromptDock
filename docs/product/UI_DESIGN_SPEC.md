@@ -76,7 +76,7 @@
 | 工作台图标栏 | `WorkbenchIconRail.vue` | 工作台、收藏、分类管理、快捷便签、设置与运行信息五项入口 |
 | 搜索/筛选区 | `WorkbenchFilters.vue` | 关键词、分类、标签、收藏、置顶、最近使用、变量模板及排序 |
 | 统计区 | `DashboardStatCards.vue` | 工作台统计卡 |
-| 列表/详情区 | `PromptListPane.vue` + `PromptDetailPane.vue` | 选择、全文、标签、复制及编辑入口 |
+| 列表/详情区 | `PromptListPane.vue` + `PromptDetailPane.vue` | 选择、全文、标签、复制、编辑及删除入口 |
 | 管理置顶 | `StickyManagerDialog.vue` | 五槽位人工排序、移除和添加 |
 | `.modal`（编辑） | `PromptEditorDialog.vue` | 新建编辑、规则校验、未保存变更防护 |
 | 分类管理 | `CategoryManagerDialog.vue` + `CategoryDeleteDialog.vue` | 查看、内联新建/重命名与安全删除分类 |
@@ -122,7 +122,7 @@
 - 编辑则回填全部字段并保留原始正文的所有换行和缩进；提交完成刷新列表和常驻详情面板。
 - 表单 `保存` 禁止空标题/空正文，超过长度时报错，不静默切片。
 - 有未保存内容时按关闭/外部遮罩/Esc，弹「放弃修改？」；选择继续编辑后保留原输入。
-- 删除入口在编辑弹窗底部左侧，需二次确认，不采用悬浮式小叉号误触删除。
+- 常驻详情面板的操作区提供「删除」，编辑弹窗底部左侧提供「删除提示词」。两个入口均需二次确认，确认框显示目标提示词标题。
 
 ## 6. 快捷浮窗详细 UX（正式 App 的补充页面）
 
