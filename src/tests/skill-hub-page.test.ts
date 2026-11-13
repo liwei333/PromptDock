@@ -31,6 +31,7 @@ const {
     }),
     skillHubApi: {
       listCodexRoots: vi.fn(),
+      verifyCodexInstallation: vi.fn(),
       registerCodexRoot: vi.fn(),
       registerCodexWorkspace: vi.fn(),
       associateCodexRoot: vi.fn(),
@@ -280,6 +281,7 @@ describe("Skill Hub A1 page", () => {
     skillHubApi.getLibrary.mockResolvedValueOnce(null);
     skillHubApi.listCodexRoots.mockResolvedValue({
       registrationSupported: true,
+      installations: [],
       workspaces: [{ id: "global", canonicalPath: null, identity: null }],
       roots: [],
     });
@@ -317,6 +319,7 @@ describe("Skill Hub A1 page", () => {
     };
     skillHubApi.listCodexRoots.mockResolvedValue({
       registrationSupported: true,
+      installations: [],
       workspaces: [{ id: "global", canonicalPath: null, identity: null }],
       roots: [root],
     });
@@ -329,6 +332,41 @@ describe("Skill Hub A1 page", () => {
     expect(wrapper.text()).toContain(root.canonicalPath);
     expect(wrapper.text()).toContain("实际加载");
     expect(wrapper.text()).toContain("未知");
+
+    const verify = wrapper.get('[data-test="codex-installation-verify"]');
+    const savedCheck = {
+      agentId: root.agentId,
+      selectedPath: "/Applications/ChatGPT.app",
+      canonicalPath: "/Applications/ChatGPT.app",
+      status: "supported",
+      evidence: "apple_developer_id:com.openai.codex:2DC432GLL2",
+      version: "26.1106.51428",
+      versionEvidence: "signed_info_plist:CFBundleShortVersionString",
+      verifiedAt: 1_700_000_000_000,
+      adapterVersion: 1,
+    };
+    skillHubApi.verifyCodexInstallation.mockResolvedValueOnce(savedCheck);
+    await verify.trigger("click");
+    await flushPromises();
+    expect(skillHubApi.verifyCodexInstallation).toHaveBeenCalledWith(
+      root.agentId,
+    );
+    expect(wrapper.text()).toContain(savedCheck.version);
+    skillHubApi.verifyCodexInstallation.mockResolvedValueOnce(null);
+    await verify.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain(savedCheck.version);
+    skillHubApi.verifyCodexInstallation.mockResolvedValueOnce({
+      ...savedCheck,
+      status: "failed",
+      evidence: "signature_validation:-67061",
+      version: null,
+      versionEvidence: null,
+    });
+    await verify.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("探测失败");
+    expect(wrapper.text()).not.toContain(savedCheck.version);
 
     await wrapper.get('[data-test="skill-hub-library"]').trigger("click");
     expect(wrapper.text()).toContain("尚未选择中央 Skill 库");
@@ -361,6 +399,7 @@ describe("Skill Hub A1 page", () => {
     };
     const registry = {
       registrationSupported: true,
+      installations: [],
       workspaces: [global],
       roots: [root],
     };

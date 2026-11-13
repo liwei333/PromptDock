@@ -10,6 +10,7 @@ use crate::{
 };
 
 use super::{
+    codex_installation::{self, CodexInstallation},
     codex_registry::{self, CodexRoot, CodexWorkspace},
     domain::{
         ImportClassification, ImportPreviewPlanCore, RelocationPlan, RelocationStatus, Settlement,
@@ -157,6 +158,7 @@ pub struct CodexRegistry {
     registration_supported: bool,
     roots: Vec<CodexRoot>,
     workspaces: Vec<CodexWorkspace>,
+    installations: Vec<CodexInstallation>,
 }
 
 fn require_agent_registry_main(window: &WebviewWindow) -> CommandResult<()> {
@@ -178,6 +180,7 @@ pub async fn skill_hub_list_codex_roots(
         registration_supported: cfg!(target_os = "macos"),
         roots: codex_registry::list(state.database.pool()).await?,
         workspaces: codex_registry::list_workspaces(state.database.pool()).await?,
+        installations: codex_installation::list_installations(state.database.pool()).await?,
     })
 }
 
@@ -243,6 +246,46 @@ pub async fn skill_hub_associate_codex_root(
         Err(AppError::skill_hub(
             "AGENT_REGISTRY_UNSUPPORTED",
             "当前仅可在 macOS 关联 Codex 工作区",
+        )
+        .into())
+    }
+}
+
+#[tauri::command]
+pub async fn skill_hub_verify_codex_installation(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> CommandResult<Option<CodexInstallation>> {
+    require_agent_registry_main(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_dialog::DialogExt;
+
+        let (send, receive) = tokio::sync::oneshot::channel();
+        window
+            .dialog()
+            .file()
+            .set_title("选择 Codex 桌面应用（.app）")
+            .set_can_create_directories(false)
+            .add_filter("macOS 应用", &["app"])
+            .pick_file(move |selected| {
+                let _ = send.send(selected);
+            });
+        let path = receive
+            .await
+            .map_err(|_| AppError::skill_hub("AGENT_PICKER_FAILED", "应用选择器未返回结果"))?
+            .map(|selection| selection.into_path())
+            .transpose()
+            .map_err(|_| AppError::skill_hub("AGENT_PICKER_FAILED", "请选择本机应用"))?;
+        Ok(codex_installation::verify_selection(state.database.pool(), &agent_id, path).await?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, agent_id);
+        Err(AppError::skill_hub(
+            "AGENT_REGISTRY_UNSUPPORTED",
+            "当前仅可验证 macOS Codex 桌面应用",
         )
         .into())
     }

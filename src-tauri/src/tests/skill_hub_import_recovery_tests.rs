@@ -308,7 +308,7 @@ async fn migration_0005_preserves_real_v4_skill_hub_history_and_reopens_cleanly(
             .fetch_one(database.pool())
             .await
             .expect("migration count"),
-        16
+        17
     );
     println!(
         "sqlite_evidence path={} integrity={} foreign_key_failures={} categories=1 prompts=1 libraries=1 skills=1 revisions=1 files=1 operations=2 logs=2 import_operations=0 import_events=0",
@@ -326,7 +326,7 @@ async fn migration_0005_preserves_real_v4_skill_hub_history_and_reopens_cleanly(
             .fetch_one(reopened.pool())
             .await
             .expect("migration not repeated"),
-        16
+        17
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sh_operation_logs")
@@ -422,7 +422,7 @@ async fn migration_0006_preserves_v5_import_facts_constraints_checksums_and_reop
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        (1..=16).collect::<Vec<_>>()
+        (1..=17).collect::<Vec<_>>()
     );
     assert_eq!(&v6_history[..5], v5_history.as_slice());
 
@@ -797,7 +797,7 @@ async fn fresh_database_has_only_six_default_categories_and_no_import_facts() {
             .into_iter()
             .map(|(version, _)| version)
             .collect::<Vec<_>>(),
-        (1..=16).collect::<Vec<_>>()
+        (1..=17).collect::<Vec<_>>()
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")

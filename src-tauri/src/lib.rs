@@ -222,6 +222,7 @@ pub fn run() {
             skill_hub_commands::skill_hub_register_codex_root,
             skill_hub_commands::skill_hub_register_codex_workspace,
             skill_hub_commands::skill_hub_associate_codex_root,
+            skill_hub_commands::skill_hub_verify_codex_installation,
             skill_hub_commands::skill_hub_configure_library,
             skill_hub_commands::skill_hub_scan_library,
             skill_hub_commands::skill_hub_library_relocation_status,

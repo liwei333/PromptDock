@@ -3,6 +3,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import type {
+  CodexInstallation,
   CodexRegistry,
   CodexRoot,
   CodexWorkspace,
@@ -24,6 +25,10 @@ import type {
 } from "./types";
 
 export const skillHubApi = {
+  verifyCodexInstallation: (agentId: string) =>
+    invoke<CodexInstallation | null>("skill_hub_verify_codex_installation", {
+      agentId,
+    }),
   listCodexRoots: () => invoke<CodexRegistry>("skill_hub_list_codex_roots"),
   registerCodexRoot: () =>
     invoke<CodexRoot | null>("skill_hub_register_codex_root"),

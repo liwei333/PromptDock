@@ -290,8 +290,23 @@ export interface CodexWorkspace {
   identity: string | null;
 }
 
+export interface CodexInstallation {
+  agentId: string;
+  selectedPath: string;
+  canonicalPath: string | null;
+  bundleIdentity: string | null;
+  executableIdentity: string | null;
+  status: "supported" | "unsupported" | "failed";
+  evidence: string;
+  version: string | null;
+  versionEvidence: string | null;
+  adapterVersion: number;
+  verifiedAt: number;
+}
+
 export interface CodexRegistry {
   registrationSupported: boolean;
   roots: CodexRoot[];
   workspaces: CodexWorkspace[];
+  installations: CodexInstallation[];
 }

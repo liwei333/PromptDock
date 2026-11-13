@@ -4,17 +4,43 @@ import { computed, onActivated, ref } from "vue";
 
 import PdButton from "@/components/ui/PdButton.vue";
 import { skillHubApi, toSkillHubError } from "../api";
-import type { CodexRegistry, SkillHubError } from "../types";
+import type { CodexInstallation, CodexRegistry, SkillHubError } from "../types";
 
 const registry = ref<CodexRegistry | null>(null);
 const loading = ref(false);
-const pending = ref<"root" | "workspace" | "association" | null>(null);
+const pending = ref<
+  "root" | "workspace" | "association" | "installation" | null
+>(null);
+const verifyingAgent = ref<string | null>(null);
 const selectedRoots = ref<Record<string, string>>({});
 
 const globalRoots = computed(
   () =>
     registry.value?.roots.filter((root) => root.workspaceId === "global") ?? [],
 );
+const installations = computed(
+  () =>
+    new Map(
+      registry.value?.installations.map((check) => [check.agentId, check]),
+    ),
+);
+const installationStatuses = {
+  supported: "已验证",
+  unsupported: "来源不受支持",
+  failed: "探测失败",
+};
+
+function installationEvidence(check: CodexInstallation): string {
+  if (check.status === "supported") {
+    return "Apple Developer ID 签名 · com.openai.codex · 团队 2DC432GLL2";
+  }
+  if (check.evidence === "app_bundle_required") return "请选择 macOS 应用包";
+  if (check.evidence.startsWith("signature_source:")) {
+    return `签名未匹配受支持的 Codex 发布者（${check.evidence.split(":")[1]}）`;
+  }
+  return check.evidence;
+}
+
 const loadError = ref<SkillHubError | null>(null);
 const registrationError = ref<SkillHubError | null>(null);
 const feedback = ref("");
@@ -80,6 +106,25 @@ function associate(workspaceId: string): Promise<void> {
   });
 }
 
+function verifyInstallation(agentId: string): Promise<void> {
+  return save("installation", async () => {
+    verifyingAgent.value = agentId;
+    try {
+      const check = await skillHubApi.verifyCodexInstallation(agentId);
+      if (!check || !registry.value) return;
+      registry.value.installations = [
+        ...registry.value.installations.filter(
+          (entry) => entry.agentId !== agentId,
+        ),
+        check,
+      ];
+      return "已保存最近一次安装验证结果。";
+    } finally {
+      verifyingAgent.value = null;
+    }
+  });
+}
+
 onActivated(load);
 </script>
 
@@ -125,7 +170,7 @@ onActivated(load);
 
     <template v-if="registry">
       <p v-if="!registry.registrationSupported">
-        当前仅支持在 macOS 登记 Codex 候选目录和项目工作区。
+        当前仅支持在 macOS 登记 Codex 工作区、候选目录和验证桌面应用。
       </p>
       <section
         v-for="workspace in registry.workspaces"
@@ -212,14 +257,6 @@ onActivated(load);
                 <dd>{{ root.adapterVersion }}</dd>
               </div>
               <div>
-                <dt>安装</dt>
-                <dd>未知</dd>
-              </div>
-              <div>
-                <dt>版本</dt>
-                <dd>未知</dd>
-              </div>
-              <div>
                 <dt>实际加载</dt>
                 <dd>未知</dd>
               </div>
@@ -228,6 +265,72 @@ onActivated(load);
                 <dd>未知</dd>
               </div>
             </dl>
+            <div
+              v-for="check in [installations.get(root.agentId)]"
+              :key="root.agentId"
+              class="installation"
+            >
+              <div class="registry-actions">
+                <h4>安装与版本</h4>
+                <PdButton
+                  v-if="
+                    registry.registrationSupported && workspace.id === 'global'
+                  "
+                  size="sm"
+                  data-test="codex-installation-verify"
+                  :loading="verifyingAgent === root.agentId"
+                  :disabled="loading || pending !== null"
+                  @click="verifyInstallation(root.agentId)"
+                >
+                  {{ check ? "重新选择并验证" : "选择应用并验证" }}
+                </PdButton>
+              </div>
+              <dl>
+                <div>
+                  <dt>安装</dt>
+                  <dd>
+                    {{ check ? installationStatuses[check.status] : "未知" }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>版本</dt>
+                  <dd>{{ check?.version ?? "未知" }}</dd>
+                </div>
+                <div v-if="check">
+                  <dt>最近验证</dt>
+                  <dd>{{ new Date(check.verifiedAt).toLocaleString() }}</dd>
+                </div>
+                <div v-if="check">
+                  <dt>安装适配器版本</dt>
+                  <dd>{{ check.adapterVersion }}</dd>
+                </div>
+              </dl>
+              <template v-if="check">
+                <p class="agent-root-path">所选应用 {{ check.selectedPath }}</p>
+                <p
+                  v-if="
+                    check.canonicalPath &&
+                    check.canonicalPath !== check.selectedPath
+                  "
+                  class="agent-root-path"
+                >
+                  规范路径 {{ check.canonicalPath }}
+                </p>
+                <p>安装证据 {{ installationEvidence(check) }}</p>
+                <p v-if="check.bundleIdentity">
+                  应用包身份 {{ check.bundleIdentity }} · 可执行文件身份
+                  {{ check.executableIdentity }}
+                </p>
+                <p v-if="check.versionEvidence">
+                  版本证据
+                  {{
+                    check.version
+                      ? "已签名 Info.plist 的 CFBundleShortVersionString"
+                      : "已签名 Info.plist 缺少可读取的 CFBundleShortVersionString"
+                  }}
+                </p>
+              </template>
+            </div>
           </li>
         </ul>
       </section>
@@ -319,6 +422,10 @@ dl {
 dl > div {
   display: flex;
   gap: 6px;
+}
+.installation {
+  margin-top: 12px;
+  border-top: 1px solid var(--pd-border);
 }
 dd {
   margin: 0;

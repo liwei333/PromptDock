@@ -284,6 +284,114 @@ async fn migrates_0015_candidate_to_global_and_preserves_prompt_skill_and_checks
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(upgraded_checksums.len(), 16);
+    assert_eq!(upgraded_checksums.len(), 17);
     assert_eq!(&upgraded_checksums[..15], &checksums);
+}
+
+#[tokio::test]
+async fn codex_installation_selection_records_latest_attempt_and_cancel_preserves_it() {
+    use crate::skill_hub::codex_installation::{list_installations, verify_selection};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("promptdock.sqlite3");
+    let database = Database::connect_path(&path).await.unwrap();
+    let pool = database.pool();
+    let root = register_selection(pool, Some(temp.path().to_path_buf()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(list_installations(pool).await.unwrap().is_empty());
+
+    let unsupported = temp.path().join("wrong.txt");
+    fs::write(&unsupported, "not an app").unwrap();
+    let first = verify_selection(pool, &root.agent_id, Some(unsupported))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, "unsupported");
+    assert!(first.version.is_none());
+    assert!(
+        verify_selection(pool, &root.agent_id, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(list_installations(pool).await.unwrap(), vec![first]);
+
+    let missing = temp.path().join("missing.app");
+    let failed = verify_selection(pool, &root.agent_id, Some(missing.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.agent_id, root.agent_id);
+    assert_eq!(failed.selected_path, missing.to_str().unwrap());
+    assert!(failed.version.is_none());
+
+    database.close().await;
+    let reopened = Database::connect_path(&path).await.unwrap();
+    assert_eq!(
+        list_installations(reopened.pool()).await.unwrap(),
+        vec![failed]
+    );
+    assert_eq!(list(reopened.pool()).await.unwrap(), vec![root]);
+}
+
+#[tokio::test]
+async fn installation_migration_preserves_0016_shared_registration() {
+    use crate::skill_hub::codex_installation::list_installations;
+    use crate::skill_hub::codex_registry::{associate, list_workspaces, register_workspace};
+    use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("promptdock.sqlite3");
+    let legacy_migrations = temp.path().join("migrations");
+    let candidate = temp.path().join("candidate");
+    let project = temp.path().join("project");
+    for dir in [&legacy_migrations, &candidate, &project] {
+        fs::create_dir(dir).unwrap();
+    }
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_str().unwrap().split('_').next().unwrap() <= "0016" {
+            fs::copy(entry.path(), legacy_migrations.join(name)).unwrap();
+        }
+    }
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    Migrator::new(legacy_migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let root = register_selection(&pool, Some(candidate))
+        .await
+        .unwrap()
+        .unwrap();
+    let project = register_workspace(&pool, Some(project))
+        .await
+        .unwrap()
+        .unwrap();
+    associate(&pool, &project.id, &root.id).await.unwrap();
+    let roots = list(&pool).await.unwrap();
+    let workspaces = list_workspaces(&pool).await.unwrap();
+    assert_eq!(roots.len(), 2);
+    pool.close().await;
+
+    let upgraded = Database::connect_path(&path).await.unwrap();
+    assert_eq!(list(upgraded.pool()).await.unwrap(), roots);
+    assert_eq!(list_workspaces(upgraded.pool()).await.unwrap(), workspaces);
+    assert!(
+        list_installations(upgraded.pool())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
