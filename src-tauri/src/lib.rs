@@ -218,6 +218,8 @@ pub fn run() {
             windows::set_sticky_settings,
             windows::get_runtime_info,
             skill_hub_commands::skill_hub_get_library,
+            skill_hub_commands::skill_hub_list_codex_roots,
+            skill_hub_commands::skill_hub_register_codex_root,
             skill_hub_commands::skill_hub_configure_library,
             skill_hub_commands::skill_hub_scan_library,
             skill_hub_commands::skill_hub_library_relocation_status,

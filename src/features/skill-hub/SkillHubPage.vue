@@ -20,6 +20,7 @@ import {
   chooseSkillLibraryDirectory,
   copySkillLibraryPath,
 } from "./api";
+import SkillAgentRegistry from "./components/SkillAgentRegistry.vue";
 import SkillImportPreviewDialog from "./components/SkillImportPreviewDialog.vue";
 import SkillLibraryRelocation from "./components/SkillLibraryRelocation.vue";
 import SkillMigrationDialog from "./components/SkillMigrationDialog.vue";
@@ -30,6 +31,7 @@ import { useSkillHubStore } from "./store";
 import type { SkillHubChangeEvent, SkillStatus } from "./types";
 
 const store = useSkillHubStore();
+const activePage = ref<"library" | "agents">("library");
 function matchesSnapshotSelection(
   selection: { skillId: string; revisionId: string } | null,
 ): boolean {
@@ -261,20 +263,40 @@ onBeforeUnmount(() => {
     </header>
 
     <nav class="skill-hub-nav" aria-label="Skill Hub 功能">
-      <button type="button" class="active" aria-current="page">Skill 库</button>
+      <button
+        type="button"
+        data-test="skill-hub-library"
+        :class="{ active: activePage === 'library' }"
+        :aria-current="activePage === 'library' ? 'page' : undefined"
+        @click="activePage = 'library'"
+      >
+        Skill 库
+      </button>
       <button data-test="skill-hub-future-usage" type="button" disabled>
         使用分析 <small>后续阶段</small>
       </button>
-      <button data-test="skill-hub-future-agent" type="button" disabled>
-        Agent 与部署 <small>后续阶段</small>
+      <button
+        type="button"
+        data-test="skill-hub-agent"
+        :class="{ active: activePage === 'agents' }"
+        :aria-current="activePage === 'agents' ? 'page' : undefined"
+        @click="activePage = 'agents'"
+      >
+        Agent 与部署
       </button>
       <button data-test="skill-hub-future-sync" type="button" disabled>
         同步与冲突 <small>后续阶段</small>
       </button>
     </nav>
 
+    <KeepAlive>
+      <SkillAgentRegistry v-if="activePage === 'agents'" />
+    </KeepAlive>
+
+    <template v-if="activePage === 'agents'" />
+
     <section
-      v-if="store.initialLoading && !store.hasSnapshot"
+      v-else-if="store.initialLoading && !store.hasSnapshot"
       class="skill-page-state"
       aria-live="polite"
       aria-busy="true"

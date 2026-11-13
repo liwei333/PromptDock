@@ -30,6 +30,8 @@ const {
       return unlisten;
     }),
     skillHubApi: {
+      listCodexRoots: vi.fn(),
+      registerCodexRoot: vi.fn(),
       getLibrary: vi.fn(),
       configureLibrary: vi.fn(),
       relocationStatus: vi.fn(),
@@ -270,6 +272,66 @@ describe("Skill Hub A1 page", () => {
 
   afterEach(() => {
     document.body.replaceChildren();
+  });
+
+  it("registers a candidate from the Agent page and reads it back on re-entry", async () => {
+    skillHubApi.getLibrary.mockResolvedValueOnce(null);
+    skillHubApi.listCodexRoots.mockResolvedValue({
+      registrationSupported: true,
+      roots: [],
+    });
+    const wrapper = await mountPage();
+    await wrapper.get('[data-test="skill-hub-agent"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("尚未登记 Codex 候选目录");
+
+    const register = wrapper.get('[data-test="codex-register"]');
+    skillHubApi.registerCodexRoot.mockResolvedValueOnce(null);
+    await register.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("尚未登记 Codex 候选目录");
+
+    skillHubApi.registerCodexRoot.mockRejectedValueOnce({
+      code: "PERMISSION_DENIED",
+      message: "没有权限读取候选目录",
+    });
+    await register.trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      "没有权限读取候选目录",
+    );
+
+    const root = {
+      agentId: "codex-1",
+      canonicalPath: "/private/tmp/candidate",
+      rootIdentity: "42:27",
+      status: "candidate",
+      evidence: "directory_readable",
+      adapterVersion: 1,
+      verifiedAt: 1_700_000_000_000,
+    };
+    skillHubApi.registerCodexRoot.mockResolvedValue(root);
+    await register.trigger("click");
+    await flushPromises();
+    await register.trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="codex-root"]')).toHaveLength(1);
+    expect(wrapper.text()).toContain(root.canonicalPath);
+    expect(wrapper.text()).toContain("实际加载");
+    expect(wrapper.text()).toContain("未知");
+
+    skillHubApi.listCodexRoots.mockResolvedValue({
+      registrationSupported: true,
+      roots: [root],
+    });
+    await wrapper.get('[data-test="skill-hub-library"]').trigger("click");
+    expect(wrapper.text()).toContain("尚未选择中央 Skill 库");
+    await wrapper.get('[data-test="skill-hub-agent"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-test="codex-root"]').text()).toContain(
+      root.canonicalPath,
+    );
+    wrapper.unmount();
   });
 
   it("renders an honest unconfigured state and neutral picker cancellation", async () => {
@@ -708,10 +770,10 @@ describe("Skill Hub A1 page", () => {
     wrapper.unmount();
   });
 
-  it("marks three future navigation entries disabled and refreshes from event hints", async () => {
+  it("marks two future navigation entries disabled and refreshes from event hints", async () => {
     const wrapper = await mountPage();
     const futureTabs = wrapper.findAll('[data-test^="skill-hub-future-"]');
-    expect(futureTabs).toHaveLength(3);
+    expect(futureTabs).toHaveLength(2);
     for (const tab of futureTabs) {
       expect(tab.attributes()).toHaveProperty("disabled");
       expect(tab.text()).toContain("后续阶段");

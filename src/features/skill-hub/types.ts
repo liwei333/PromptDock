@@ -271,3 +271,18 @@ export interface SkillRelocationStatus {
   pending:
     (SkillRelocationPlan & { id: string; rollbackRequested: boolean }) | null;
 }
+
+export interface CodexRoot {
+  agentId: string;
+  canonicalPath: string;
+  rootIdentity: string;
+  status: "candidate";
+  evidence: "directory_readable";
+  adapterVersion: number;
+  verifiedAt: number;
+}
+
+export interface CodexRegistry {
+  registrationSupported: boolean;
+  roots: CodexRoot[];
+}

@@ -3,6 +3,8 @@ mod menu_tests;
 mod native_window_tests;
 mod platform_tests;
 mod repository_tests;
+#[cfg(target_os = "macos")]
+mod skill_hub_codex_registry_tests;
 mod skill_hub_import_backup_tests;
 mod skill_hub_import_preflight_tests;
 mod skill_hub_import_prepare_tests;

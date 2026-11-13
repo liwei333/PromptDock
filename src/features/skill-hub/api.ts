@@ -3,6 +3,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import type {
+  CodexRegistry,
+  CodexRoot,
   ConfirmSkillImportResult,
   SkillDetail,
   SkillFilePreview,
@@ -21,6 +23,9 @@ import type {
 } from "./types";
 
 export const skillHubApi = {
+  listCodexRoots: () => invoke<CodexRegistry>("skill_hub_list_codex_roots"),
+  registerCodexRoot: () =>
+    invoke<CodexRoot | null>("skill_hub_register_codex_root"),
   getLibrary: () => invoke<SkillLibrary | null>("skill_hub_get_library"),
   configureLibrary: (path: string) =>
     invoke<SkillLibrary>("skill_hub_configure_library", { path }),

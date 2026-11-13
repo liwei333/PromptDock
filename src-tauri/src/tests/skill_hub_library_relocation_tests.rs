@@ -390,21 +390,21 @@ async fn relocation_preserves_a_previously_configured_nested_library() {
 }
 
 #[tokio::test]
-async fn relocation_migration_preserves_existing_v12_index_and_checksums() {
+async fn skill_hub_upgrade_preserves_existing_v14_index_and_checksums() {
     use sqlx::{
         migrate::Migrator,
         sqlite::{SqliteConnectOptions, SqlitePoolOptions},
     };
 
     let temp = tempdir().unwrap();
-    let migrations = temp.path().join("v12");
+    let migrations = temp.path().join("v14");
     fs::create_dir(&migrations).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     for entry in fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
         let (version, _) = name.to_str().unwrap().split_once('_').unwrap();
-        if version.parse::<u32>().unwrap() > 12 {
+        if version.parse::<u32>().unwrap() > 14 {
             continue;
         }
         fs::copy(entry.path(), migrations.join(name)).unwrap();
@@ -429,12 +429,28 @@ async fn relocation_migration_preserves_existing_v12_index_and_checksums() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(before.last().unwrap().0, 12);
+    assert_eq!(before.last().unwrap().0, 14);
     sqlx::query("INSERT INTO sh_libraries (id, display_path, canonical_path, identity, active, status, validated_at, created_at, updated_at)
-        VALUES ('v12-library', '/tmp/v12-library', '/tmp/v12-library', 'v12-identity', 1, 'ready', 1, 1, 1)")
+        VALUES ('v14-library', '/tmp/v14-library', '/tmp/v14-library', 'v14-identity', 1, 'ready', 1, 1, 1)")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO sh_skills (id, library_id, folder, status, error_code, error_message, first_seen_at, last_seen_at, updated_at)
-        VALUES ('v12-skill', 'v12-library', 'review', 'invalid', 'invalid', 'invalid', 1, 1, 1)")
+        VALUES ('v14-skill', 'v14-library', 'review', 'invalid', 'invalid', 'invalid', 1, 1, 1)")
+        .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO categories (id, name, created_at, updated_at)
+        VALUES ('fixture-category', 'A2 category', 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO prompts (id, title, body, category_id, created_at, updated_at)
+        VALUES ('fixture-prompt', 'A2 prompt', 'A2 prompt body', 'fixture-category', 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO app_settings (key, value_json, updated_at) VALUES ('fixture_setting', 'true', 1)")
         .execute(&pool).await.unwrap();
     pool.close().await;
     let database = Database::connect_path(path).await.unwrap();
@@ -444,10 +460,26 @@ async fn relocation_migration_preserves_existing_v12_index_and_checksums() {
             .await
             .unwrap();
     assert_eq!(&after[..before.len()], &before);
-    assert_eq!(after.last().unwrap().0, 14);
+    assert!(after.iter().any(|migration| migration.0 == 15));
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sh_agent_roots")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(registrations, 0);
     let repo = SkillHubRepository::new(database.pool().clone());
-    assert_eq!(repo.get_library().await.unwrap().unwrap().id, "v12-library");
-    assert_eq!(repo.get_skill("v12-skill").await.unwrap().folder, "review");
+    assert_eq!(repo.get_library().await.unwrap().unwrap().id, "v14-library");
+    assert_eq!(repo.get_skill("v14-skill").await.unwrap().folder, "review");
+    let setting: String =
+        sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = 'fixture_setting'")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+    assert_eq!(setting, "true");
+    let body: String = sqlx::query_scalar("SELECT body FROM prompts WHERE id = 'fixture-prompt'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(body, "A2 prompt body");
     assert!(pending(&repo).await.unwrap().is_none());
 }
 

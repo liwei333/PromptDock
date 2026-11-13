@@ -69,6 +69,13 @@ pub fn safe_io_error(error: &std::io::Error, context: &'static str) -> AppError 
 }
 
 pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppError> {
+    validate_directory_root(display_path, "中央库目录")
+}
+
+pub(super) fn validate_directory_root(
+    display_path: String,
+    context: &'static str,
+) -> Result<ValidatedRoot, AppError> {
     let path = PathBuf::from(&display_path);
     if display_path.trim().is_empty() || !path.is_absolute() {
         return Err(AppError::skill_hub(
@@ -76,12 +83,11 @@ pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppE
             "请选择有效的绝对目录路径",
         ));
     }
-    let metadata =
-        fs::symlink_metadata(&path).map_err(|error| safe_io_error(&error, "中央库目录"))?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| safe_io_error(&error, context))?;
     if is_link_like(&metadata) {
         return Err(AppError::skill_hub(
             "SYMLINK_UNSUPPORTED",
-            "中央库根目录不能是符号链接",
+            format!("{context}不能是符号链接"),
         ));
     }
     if !metadata.is_dir() {
@@ -90,13 +96,18 @@ pub fn validate_library_root(display_path: String) -> Result<ValidatedRoot, AppE
     let identity = directory_path_identity(&path, &metadata)?;
     let canonical_path = path
         .canonicalize()
-        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
-    let directory = open_verified_root(&canonical_path, &identity)?;
+        .map_err(|error| safe_io_error(&error, context))?;
+    let directory = open_verified_root(&canonical_path, &identity).map_err(|error| {
+        AppError::skill_hub(
+            error.code(),
+            format!("无法确认{context}的目录身份，请重新选择"),
+        )
+    })?;
     let mut entries = directory
         .entries()
-        .map_err(|error| safe_io_error(&error, "中央库目录"))?;
+        .map_err(|error| safe_io_error(&error, context))?;
     if let Some(entry) = entries.next() {
-        entry.map_err(|error| safe_io_error(&error, "中央库目录"))?;
+        entry.map_err(|error| safe_io_error(&error, context))?;
     }
     Ok(ValidatedRoot {
         display_path,
