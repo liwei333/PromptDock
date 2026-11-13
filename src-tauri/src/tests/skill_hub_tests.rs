@@ -1254,7 +1254,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        (1..=15).collect::<Vec<_>>()
+        (1..=16).collect::<Vec<_>>()
     );
     assert_eq!(&v7_migrations[..3], v3_migrations.as_slice());
     assert_eq!(
@@ -1274,7 +1274,7 @@ async fn migrates_real_v3_history_without_losing_existing_records() {
             .fetch_one(reopened.pool())
             .await
             .expect("no duplicate migrations"),
-        15
+        16
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM categories")
@@ -2311,6 +2311,8 @@ fn command_boundary_types_and_registered_command_names_are_stable() {
         "skill_hub_get_library",
         "skill_hub_list_codex_roots",
         "skill_hub_register_codex_root",
+        "skill_hub_register_codex_workspace",
+        "skill_hub_associate_codex_root",
         "skill_hub_configure_library",
         "skill_hub_scan_library",
         "skill_hub_list_skills",

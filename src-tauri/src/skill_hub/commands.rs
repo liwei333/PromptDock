@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::{
-    codex_registry::{self, CodexRoot},
+    codex_registry::{self, CodexRoot, CodexWorkspace},
     domain::{
         ImportClassification, ImportPreviewPlanCore, RelocationPlan, RelocationStatus, Settlement,
         SkillDetail, SkillFilePreview, SkillLibrary, SkillListQuery, SkillScanReport, SkillSummary,
@@ -156,6 +156,7 @@ fn report_startup_recovery(
 pub struct CodexRegistry {
     registration_supported: bool,
     roots: Vec<CodexRoot>,
+    workspaces: Vec<CodexWorkspace>,
 }
 
 fn require_agent_registry_main(window: &WebviewWindow) -> CommandResult<()> {
@@ -176,6 +177,7 @@ pub async fn skill_hub_list_codex_roots(
     Ok(CodexRegistry {
         registration_supported: cfg!(target_os = "macos"),
         roots: codex_registry::list(state.database.pool()).await?,
+        workspaces: codex_registry::list_workspaces(state.database.pool()).await?,
     })
 }
 
@@ -196,27 +198,78 @@ pub async fn skill_hub_register_codex_root(
     }
     #[cfg(target_os = "macos")]
     {
-        use tauri_plugin_dialog::DialogExt;
-
-        let (send, receive) = tokio::sync::oneshot::channel();
-        window
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("选择 Codex 候选 Skill 根目录")
-            .set_can_create_directories(false)
-            .pick_folder(move |selected| {
-                let _ = send.send(selected);
-            });
-        let selected = receive
-            .await
-            .map_err(|_| AppError::skill_hub("AGENT_PICKER_FAILED", "目录选择器未返回结果"))?;
-        let path = selected
-            .map(|selection| selection.into_path())
-            .transpose()
-            .map_err(|_| AppError::skill_hub("ROOT_UNVERIFIED", "请选择本机目录"))?;
+        let path = pick_codex_directory(&window, "选择 Codex 候选 Skill 根目录").await?;
         Ok(codex_registry::register_selection(state.database.pool(), path).await?)
     }
+}
+
+#[tauri::command]
+pub async fn skill_hub_register_codex_workspace(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> CommandResult<Option<CodexWorkspace>> {
+    require_agent_registry_main(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        let path = pick_codex_directory(&window, "选择 Codex 项目工作区").await?;
+        Ok(codex_registry::register_workspace(state.database.pool(), path).await?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Err(AppError::skill_hub(
+            "AGENT_REGISTRY_UNSUPPORTED",
+            "当前仅可在 macOS 登记 Codex 工作区",
+        )
+        .into())
+    }
+}
+
+#[tauri::command]
+pub async fn skill_hub_associate_codex_root(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    root_id: String,
+) -> CommandResult<()> {
+    require_agent_registry_main(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(codex_registry::associate(state.database.pool(), &workspace_id, &root_id).await?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, workspace_id, root_id);
+        Err(AppError::skill_hub(
+            "AGENT_REGISTRY_UNSUPPORTED",
+            "当前仅可在 macOS 关联 Codex 工作区",
+        )
+        .into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn pick_codex_directory(
+    window: &WebviewWindow,
+    title: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_can_create_directories(false)
+        .pick_folder(move |selected| {
+            let _ = send.send(selected);
+        });
+    receive
+        .await
+        .map_err(|_| AppError::skill_hub("AGENT_PICKER_FAILED", "目录选择器未返回结果"))?
+        .map(|selection| selection.into_path())
+        .transpose()
+        .map_err(|_| AppError::skill_hub("ROOT_UNVERIFIED", "请选择本机目录"))
 }
 
 #[tauri::command]

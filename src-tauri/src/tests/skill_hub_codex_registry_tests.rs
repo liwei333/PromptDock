@@ -92,3 +92,198 @@ async fn codex_registry_cancel_and_rejected_paths_write_no_records() {
         .unwrap();
     assert_eq!(agents, 0);
 }
+
+#[tokio::test]
+async fn codex_workspace_associations_share_one_candidate_and_survive_reopen() {
+    use crate::skill_hub::codex_registry::{associate, list_workspaces, register_workspace};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("promptdock.sqlite3");
+    let database = Database::connect_path(&path).await.unwrap();
+    let pool = database.pool();
+    let candidate = temp.path().join("candidate");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    for dir in [&candidate, &first, &second] {
+        fs::create_dir(dir).unwrap();
+    }
+
+    assert!(register_workspace(pool, None).await.unwrap().is_none());
+    for invalid in [temp.path().join("missing"), path.clone()] {
+        assert!(register_workspace(pool, Some(invalid)).await.is_err());
+    }
+    let blocked = temp.path().join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = register_workspace(pool, Some(blocked.clone())).await;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap_err().code(), "PERMISSION_DENIED");
+    }
+    assert_eq!(list_workspaces(pool).await.unwrap().len(), 1);
+
+    let root = register_selection(pool, Some(candidate.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.workspace_id, "global");
+    let first_workspace = register_workspace(pool, Some(first.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let duplicate = register_workspace(pool, Some(first.canonicalize().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicate.id, first_workspace.id);
+    let second_workspace = register_workspace(pool, Some(second.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first_workspace.identity, second_workspace.identity);
+    assert_ne!(
+        first_workspace.identity.as_deref(),
+        Some(root.root_identity.as_str())
+    );
+    assert_eq!(
+        first_workspace.canonical_path.as_deref(),
+        first.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(
+        second_workspace.canonical_path.as_deref(),
+        second.canonicalize().unwrap().to_str()
+    );
+
+    for (workspace_id, root_id) in [
+        ("missing", root.id.as_str()),
+        (&first_workspace.id, "missing"),
+    ] {
+        assert!(associate(pool, workspace_id, root_id).await.is_err());
+    }
+    for workspace in [&first_workspace, &first_workspace, &second_workspace] {
+        associate(pool, &workspace.id, &root.id).await.unwrap();
+    }
+    assert_eq!(list_workspaces(pool).await.unwrap().len(), 3);
+    let roots = list(pool).await.unwrap();
+    assert_eq!(roots.len(), 3);
+    for workspace_id in ["global", &first_workspace.id, &second_workspace.id] {
+        let saved = roots
+            .iter()
+            .find(|item| item.workspace_id == workspace_id)
+            .unwrap();
+        assert_eq!(saved.id, root.id);
+        assert_eq!(saved.agent_id, root.agent_id);
+        assert_eq!(saved.root_identity, root.root_identity);
+    }
+    for table in ["sh_agents", "sh_agent_roots"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    for dir in [candidate, first, second] {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+    let workspaces = list_workspaces(pool).await.unwrap();
+    database.close().await;
+    let reopened = Database::connect_path(&path).await.unwrap();
+    assert_eq!(list_workspaces(reopened.pool()).await.unwrap(), workspaces);
+    assert_eq!(list(reopened.pool()).await.unwrap(), roots);
+}
+
+#[tokio::test]
+async fn migrates_0015_candidate_to_global_and_preserves_prompt_skill_and_checksums() {
+    use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("promptdock.sqlite3");
+    let legacy_migrations = temp.path().join("migrations");
+    fs::create_dir(&legacy_migrations).unwrap();
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_str().unwrap().split('_').next().unwrap() <= "0015" {
+            fs::copy(entry.path(), legacy_migrations.join(name)).unwrap();
+        }
+    }
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    Migrator::new(legacy_migrations.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("
+        INSERT INTO categories (id, name, created_at, updated_at) VALUES ('cat', 'Existing', 1, 1);
+        INSERT INTO prompts (id, title, body, category_id, created_at, updated_at)
+          VALUES ('prompt', 'Existing prompt', 'Prompt body', 'cat', 1, 1);
+        INSERT INTO sh_libraries (id, display_path, canonical_path, identity, active, status, validated_at, created_at, updated_at)
+          VALUES ('library', '/library', '/library', '2:4', 1, 'ready', 1, 1, 1);
+        INSERT INTO sh_skills (id, library_id, folder, name, status, first_seen_at, last_seen_at, updated_at)
+          VALUES ('skill', 'library', 'skill', 'Existing Skill', 'valid', 1, 1, 1);
+        INSERT INTO sh_agents (id, kind, platform, detection_status) VALUES ('agent', 'codex', 'macos', 'unknown');
+        INSERT INTO sh_agent_roots VALUES ('root', 'agent', '/display', '/canonical', '2:6', 'manual', 'candidate', 'directory_readable', 1, 77);
+    ").execute(&pool).await.unwrap();
+    let checksums: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(checksums.len(), 15);
+    pool.close().await;
+
+    let upgraded = Database::connect_path(&path).await.unwrap();
+    let pool = upgraded.pool();
+    let roots = list(pool).await.unwrap();
+    assert_eq!(roots.len(), 1);
+    let root = &roots[0];
+    assert_eq!(root.workspace_id, "global");
+    assert_eq!(root.id, "root");
+    assert_eq!(root.agent_id, "agent");
+    assert_eq!(root.canonical_path, "/canonical");
+    assert_eq!(root.root_identity, "2:6");
+    assert_eq!(root.status, "candidate");
+    assert_eq!(root.evidence, "directory_readable");
+    assert_eq!(root.adapter_version, 1);
+    assert_eq!(root.verified_at, 77);
+    for (query, expected) in [
+        (
+            "SELECT display_path FROM sh_agent_roots WHERE id = 'root'",
+            "/display",
+        ),
+        (
+            "SELECT source FROM sh_agent_roots WHERE id = 'root'",
+            "manual",
+        ),
+        (
+            "SELECT body FROM prompts WHERE id = 'prompt'",
+            "Prompt body",
+        ),
+        (
+            "SELECT name FROM sh_skills WHERE id = 'skill'",
+            "Existing Skill",
+        ),
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(query)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let upgraded_checksums: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(upgraded_checksums.len(), 16);
+    assert_eq!(&upgraded_checksums[..15], &checksums);
+}

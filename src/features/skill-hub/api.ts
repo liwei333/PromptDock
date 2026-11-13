@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   CodexRegistry,
   CodexRoot,
+  CodexWorkspace,
   ConfirmSkillImportResult,
   SkillDetail,
   SkillFilePreview,
@@ -26,6 +27,10 @@ export const skillHubApi = {
   listCodexRoots: () => invoke<CodexRegistry>("skill_hub_list_codex_roots"),
   registerCodexRoot: () =>
     invoke<CodexRoot | null>("skill_hub_register_codex_root"),
+  registerCodexWorkspace: () =>
+    invoke<CodexWorkspace | null>("skill_hub_register_codex_workspace"),
+  associateCodexRoot: (workspaceId: string, rootId: string) =>
+    invoke<void>("skill_hub_associate_codex_root", { workspaceId, rootId }),
   getLibrary: () => invoke<SkillLibrary | null>("skill_hub_get_library"),
   configureLibrary: (path: string) =>
     invoke<SkillLibrary>("skill_hub_configure_library", { path }),

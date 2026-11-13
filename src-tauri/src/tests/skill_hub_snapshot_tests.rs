@@ -674,7 +674,7 @@ async fn assert_snapshot_upgrade(version: u32) {
     assert_eq!(&migrated[..version as usize], version_checksums);
     assert_eq!(
         migrated.iter().map(|row| row.0).collect::<Vec<_>>(),
-        (1..=15).collect::<Vec<_>>()
+        (1..=16).collect::<Vec<_>>()
     );
     let body: String = sqlx::query_scalar("SELECT body FROM prompts WHERE id = 'legacy-prompt'")
         .fetch_one(pool)

@@ -273,6 +273,8 @@ export interface SkillRelocationStatus {
 }
 
 export interface CodexRoot {
+  id: string;
+  workspaceId: string;
   agentId: string;
   canonicalPath: string;
   rootIdentity: string;
@@ -282,7 +284,14 @@ export interface CodexRoot {
   verifiedAt: number;
 }
 
+export interface CodexWorkspace {
+  id: string;
+  canonicalPath: string | null;
+  identity: string | null;
+}
+
 export interface CodexRegistry {
   registrationSupported: boolean;
   roots: CodexRoot[];
+  workspaces: CodexWorkspace[];
 }

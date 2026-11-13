@@ -32,6 +32,8 @@ const {
     skillHubApi: {
       listCodexRoots: vi.fn(),
       registerCodexRoot: vi.fn(),
+      registerCodexWorkspace: vi.fn(),
+      associateCodexRoot: vi.fn(),
       getLibrary: vi.fn(),
       configureLibrary: vi.fn(),
       relocationStatus: vi.fn(),
@@ -278,6 +280,7 @@ describe("Skill Hub A1 page", () => {
     skillHubApi.getLibrary.mockResolvedValueOnce(null);
     skillHubApi.listCodexRoots.mockResolvedValue({
       registrationSupported: true,
+      workspaces: [{ id: "global", canonicalPath: null, identity: null }],
       roots: [],
     });
     const wrapper = await mountPage();
@@ -302,6 +305,8 @@ describe("Skill Hub A1 page", () => {
     );
 
     const root = {
+      id: "root-1",
+      workspaceId: "global",
       agentId: "codex-1",
       canonicalPath: "/private/tmp/candidate",
       rootIdentity: "42:27",
@@ -310,6 +315,11 @@ describe("Skill Hub A1 page", () => {
       adapterVersion: 1,
       verifiedAt: 1_700_000_000_000,
     };
+    skillHubApi.listCodexRoots.mockResolvedValue({
+      registrationSupported: true,
+      workspaces: [{ id: "global", canonicalPath: null, identity: null }],
+      roots: [root],
+    });
     skillHubApi.registerCodexRoot.mockResolvedValue(root);
     await register.trigger("click");
     await flushPromises();
@@ -320,10 +330,6 @@ describe("Skill Hub A1 page", () => {
     expect(wrapper.text()).toContain("实际加载");
     expect(wrapper.text()).toContain("未知");
 
-    skillHubApi.listCodexRoots.mockResolvedValue({
-      registrationSupported: true,
-      roots: [root],
-    });
     await wrapper.get('[data-test="skill-hub-library"]').trigger("click");
     expect(wrapper.text()).toContain("尚未选择中央 Skill 库");
     await wrapper.get('[data-test="skill-hub-agent"]').trigger("click");
@@ -331,6 +337,71 @@ describe("Skill Hub A1 page", () => {
     expect(wrapper.get('[data-test="codex-root"]').text()).toContain(
       root.canonicalPath,
     );
+    wrapper.unmount();
+  });
+
+  it("registers a project and displays the same candidate under both owners", async () => {
+    skillHubApi.getLibrary.mockResolvedValueOnce(null);
+    const global = { id: "global", canonicalPath: null, identity: null };
+    const project = {
+      id: "project-1",
+      canonicalPath: "/private/tmp/Project",
+      identity: "42:36",
+    };
+    const root = {
+      id: "root-1",
+      workspaceId: global.id,
+      agentId: "codex-1",
+      canonicalPath: "/private/tmp/candidate",
+      rootIdentity: "42:27",
+      status: "candidate",
+      evidence: "directory_readable",
+      adapterVersion: 1,
+      verifiedAt: 1_700_000_000_000,
+    };
+    const registry = {
+      registrationSupported: true,
+      workspaces: [global],
+      roots: [root],
+    };
+    skillHubApi.listCodexRoots.mockResolvedValue(registry);
+    const wrapper = await mountPage();
+    await wrapper.get('[data-test="skill-hub-agent"]').trigger("click");
+    await flushPromises();
+
+    const register = wrapper.get('[data-test="codex-workspace-register"]');
+    skillHubApi.registerCodexWorkspace.mockResolvedValueOnce(null);
+    await register.trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="codex-workspace"]')).toHaveLength(1);
+
+    skillHubApi.registerCodexWorkspace.mockResolvedValue(project);
+    skillHubApi.listCodexRoots.mockResolvedValue({
+      ...registry,
+      workspaces: [global, project],
+    });
+    await register.trigger("click");
+    await flushPromises();
+    const workspace = wrapper.findAll('[data-test="codex-workspace"]')[1]!;
+    expect(workspace.text()).toContain(project.canonicalPath);
+
+    skillHubApi.associateCodexRoot.mockResolvedValue(undefined);
+    skillHubApi.listCodexRoots.mockResolvedValue({
+      ...registry,
+      workspaces: [global, project],
+      roots: [root, { ...root, workspaceId: project.id }],
+    });
+    await workspace.get("select").setValue(root.id);
+    await workspace.get('[data-test="codex-associate"]').trigger("click");
+    await flushPromises();
+    expect(skillHubApi.associateCodexRoot).toHaveBeenCalledWith(
+      project.id,
+      root.id,
+    );
+    expect(workspace.get('[data-test="codex-root"]').text()).toContain(
+      root.canonicalPath,
+    );
+    expect(wrapper.findAll('[data-test="codex-root"]')).toHaveLength(2);
     wrapper.unmount();
   });
 
