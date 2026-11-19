@@ -704,3 +704,98 @@ async fn empty_dashboard_stats_are_zero_and_settings_round_trip_as_json() {
         Some(value)
     );
 }
+
+// The in-place-upgrade release applied this immutable migration before the
+// prompt-library layout release. Keep a historical fixture independent of the
+// current migration list so accidentally dropping it reproduces startup failure.
+#[tokio::test]
+async fn reopens_in_place_upgraded_v19_database_without_changing_history_or_prompts() {
+    use sha2::{Digest, Sha384};
+    use sqlx::migrate::Migrator;
+    use std::fs;
+
+    const HISTORICAL_SQL: &str = "CREATE TABLE legacy_upgrade_migration_history (\n    version INTEGER PRIMARY KEY,\n    description TEXT NOT NULL,\n    installed_on TIMESTAMP NOT NULL,\n    success BOOLEAN NOT NULL,\n    checksum BLOB NOT NULL,\n    execution_time BIGINT NOT NULL\n);\n\nCREATE TABLE legacy_upgrade_pin_order (\n    prompt_id TEXT PRIMARY KEY,\n    pin_order INTEGER\n);\n";
+    let directory = tempdir().unwrap();
+    let migration_dir = directory.path().join("historical_migrations");
+    fs::create_dir(&migration_dir).unwrap();
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let version: i64 = name.split('_').next().unwrap().parse().unwrap();
+        if version <= 17 {
+            fs::copy(entry.path(), migration_dir.join(name)).unwrap();
+        }
+    }
+    fs::write(
+        migration_dir.join("0019_legacy_in_place_upgrade_history.sql"),
+        HISTORICAL_SQL,
+    )
+    .unwrap();
+    let path = directory.path().join("promptdock.sqlite3");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    Migrator::new(migration_dir.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO categories (id, name, icon, color, sort_order, created_at, updated_at) VALUES ('old-category', '旧分类', 'folder', '#000000', 0, 1, 1)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO prompts (id, title, description, body, category_id, tags_json, is_favorite, is_pinned, copy_count, last_copied_at, created_at, updated_at, pin_order) VALUES ('old-prompt', '旧提示词', '', '第一行\n  第二行', 'old-category', '[]', 1, 1, 26, 2, 1, 2, 1)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO app_settings (key, value_json, updated_at) VALUES ('sticky_legacy_backfill_v1', 'true', 1)").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO legacy_upgrade_pin_order (prompt_id, pin_order) VALUES ('old-prompt', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before.last().unwrap().0, 19);
+    assert_eq!(
+        before.last().unwrap().1,
+        Sha384::digest(HISTORICAL_SQL.as_bytes()).to_vec()
+    );
+    pool.close().await;
+
+    for _ in 0..2 {
+        let database = Database::connect_path(&path)
+            .await
+            .expect("previously upgraded database must reopen");
+        let after: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(after, before, "never rewrite applied migration history");
+        let prompt: (String, i64, i64, i64) = sqlx::query_as(
+            "SELECT body, copy_count, is_favorite, pin_order FROM prompts WHERE id = 'old-prompt'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(prompt, ("第一行\n  第二行".into(), 26, 1, 1));
+        let old_pin: i64 = sqlx::query_scalar(
+            "SELECT pin_order FROM legacy_upgrade_pin_order WHERE prompt_id = 'old-prompt'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(old_pin, 1);
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        database.close().await;
+    }
+}
