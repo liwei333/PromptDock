@@ -57,9 +57,10 @@ describe("PromptListPane", () => {
         total: 1,
       },
     });
-    expect(wrapper.get("[data-test='list-copy']").text()).toContain(
-      "填写并复制",
-    );
+    expect(wrapper.get("[data-test='list-copy']").text()).toBe("");
+    expect(
+      wrapper.get("[data-test='list-copy']").attributes("aria-label"),
+    ).toBe("填写变量并复制提示词");
   });
 
   it("opens the delete menu from the keyboard without expanding or deleting immediately", async () => {
@@ -86,6 +87,32 @@ describe("PromptListPane", () => {
       await flushPromises();
       expect(wrapper.emitted("delete")).toEqual([[prompt]]);
       expect(wrapper.emitted("select")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps the visible more-action tooltip short while retaining its accessible row context", async () => {
+    const longPrompt = { ...prompt, title: "长标题".repeat(100) };
+    const wrapper = mount(PromptListPane, {
+      attachTo: document.body,
+      global: { stubs: { Teleport: false } },
+      props: { prompts: [longPrompt], selectedId: null, total: 1 },
+    });
+    try {
+      const more = wrapper.get("[data-test='list-more']");
+      expect(more.attributes("aria-label")).toBe(
+        `更多操作：${longPrompt.title}`,
+      );
+      await more.trigger("focus");
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(
+          "更多操作",
+        ),
+      );
+      await more.trigger("keydown", { key: "Escape" });
+      await flushPromises();
+      expect(document.querySelector('[role="tooltip"]')).toBeNull();
     } finally {
       wrapper.unmount();
     }
@@ -169,6 +196,8 @@ describe("PromptListPane", () => {
     const applicationControls = [favorite, pin, copy];
 
     expect(copy.attributes("aria-label")).toBe("复制提示词");
+    expect(copy.text()).toBe("");
+    expect(copy.classes()).toContain("pd-icon-button");
     expect(copy.element.tabIndex).toBe(0);
     expect(
       applicationControls.every((control) => control.find("svg").exists()),

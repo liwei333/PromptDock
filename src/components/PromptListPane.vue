@@ -233,36 +233,22 @@ const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
               :icon="Pencil"
               @click="$emit('edit', prompt)"
             />
-            <PdButton
-              class="copy-action"
-              size="sm"
+            <PdIconButton
+              class="prompt-row-action copy-action"
               data-test="list-copy"
-              :aria-label="copyLabel(prompt)"
+              :label="copyLabel(prompt)"
+              :icon="copiedId === prompt.id ? Check : Copy"
               :disabled="copyingId === prompt.id"
               :aria-busy="copyingId === prompt.id || undefined"
               @click="$emit('copy', prompt)"
-            >
-              <template #leading
-                ><Check v-if="copiedId === prompt.id" aria-hidden="true" /><Copy
-                  v-else
-                  aria-hidden="true"
-              /></template>
-              {{
-                copiedId === prompt.id
-                  ? "已复制"
-                  : copyingId === prompt.id
-                    ? "复制中"
-                    : hasTemplate(prompt)
-                      ? "填写并复制"
-                      : "复制"
-              }}
-            </PdButton>
+            />
             <DropdownMenuRoot>
               <DropdownMenuTrigger as-child>
                 <PdIconButton
                   class="prompt-row-action"
                   data-test="list-more"
                   :label="`更多操作：${prompt.title}`"
+                  tooltip="更多操作"
                   :icon="MoreHorizontal"
                 />
               </DropdownMenuTrigger>

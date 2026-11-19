@@ -69,6 +69,22 @@ select {
 
 /* Shared Reka interaction wrappers. These selectors are global because their
    popover and dialog content is teleported outside the component subtree. */
+.pd-tooltip-content {
+  z-index: 1000;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 6px 8px;
+  color: white;
+  border-radius: 6px;
+  background: rgba(31, 36, 48, 0.94);
+  box-shadow: var(--pd-shadow-popover);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+}
 .pd-select-trigger {
   display: inline-flex;
   align-items: center;
@@ -1241,8 +1257,9 @@ kbd {
   opacity: 1;
 }
 .prompt-row-action.pd-icon-button {
-  width: 28px;
-  height: 28px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
 }
 .favorite-action[aria-pressed="true"] svg {
   fill: currentColor;
@@ -1294,11 +1311,8 @@ kbd {
 .prompt-inline-preview .pd-status-message {
   margin-bottom: 12px;
 }
-.prompt-row-actions .copy-action {
-  min-width: 80px;
+.prompt-row-actions .copy-action:not([aria-label="已复制"]) {
   color: var(--pd-accent-foreground);
-  border-color: var(--pd-border);
-  font-weight: 500;
 }
 .prompt-row-menu {
   z-index: 60;

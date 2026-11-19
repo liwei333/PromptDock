@@ -304,7 +304,8 @@ describe("category and raw-copy regressions", () => {
 
     const detailCopy = wrapper.get("[data-test='list-copy']");
     expect(detailCopy.attributes("disabled")).toBeUndefined();
-    expect(detailCopy.text()).toContain("复制");
+    expect(detailCopy.text()).toBe("");
+    expect(detailCopy.attributes("aria-label")).toContain("复制");
     wrapper.unmount();
   });
 
