@@ -2,6 +2,10 @@
 import {
   Check,
   ChevronDown,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+  TriangleAlert,
   Code2,
   Copy,
   FileText,
@@ -11,7 +15,15 @@ import {
   Settings,
   Star,
 } from "lucide-vue-next";
-import { computed } from "vue";
+import { computed, useId } from "vue";
+import {
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "reka-ui";
+import PdStatusMessage from "@/components/ui/PdStatusMessage.vue";
 
 import { inspectTemplateVariables } from "@/composables/useTemplateVariables";
 import PdBadge from "@/components/ui/PdBadge.vue";
@@ -27,6 +39,7 @@ const props = defineProps<{
   error?: string | null;
   copyingId?: string | null;
   copiedId?: string | null;
+  deleting?: boolean;
 }>();
 const emit = defineEmits<{
   select: [prompt: Prompt];
@@ -36,8 +49,18 @@ const emit = defineEmits<{
   "manage-categories": [];
   new: [];
   retry: [];
+  edit: [prompt: Prompt];
+  delete: [prompt: Prompt];
 }>();
 
+const regionId = useId();
+const bodyId = (id: string) => `${regionId}-body-${id}`;
+const templateError = (prompt: Prompt) =>
+  inspectTemplateVariables(prompt.body).error;
+const updatedLabel = (prompt: Prompt) =>
+  new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium" }).format(
+    new Date(prompt.updatedAt),
+  );
 const countLabel = computed(() => `提示词列表 (${props.total})`);
 const hasTemplate = (prompt: Prompt) => {
   const result = inspectTemplateVariables(prompt.body);
@@ -46,7 +69,7 @@ const hasTemplate = (prompt: Prompt) => {
 const copyLabel = (prompt: Prompt) => {
   if (props.copiedId === prompt.id) return "已复制";
   if (props.copyingId === prompt.id) return "正在复制提示词";
-  return "复制提示词";
+  return hasTemplate(prompt) ? "填写变量并复制提示词" : "复制提示词";
 };
 const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
   if (event.key !== "Enter" && event.key !== " ") return;
@@ -60,9 +83,7 @@ const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
     <header>
       <div>
         <h2 id="prompt-list-title">{{ countLabel }}</h2>
-        <span class="prompt-list-sort"
-          >最近使用<ChevronDown aria-hidden="true"
-        /></span>
+        <span class="prompt-list-hint">点击标题展开全文</span>
       </div>
       <div>
         <PdButton
@@ -97,7 +118,6 @@ const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
     <div v-else-if="!prompts.length" class="v3-pane-state">
       <strong>没有符合条件的提示词</strong>
       <p>调整筛选条件，或创建一条新的提示词。</p>
-      <PdButton variant="primary" @click="$emit('new')">新建提示词</PdButton>
     </div>
     <div v-else class="v3-prompt-list-region">
       <div
@@ -145,25 +165,49 @@ const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
               class="prompt-row-copy prompt-row-select"
               data-test="prompt-row-select"
               :aria-label="`选择提示词：${prompt.title}`"
+              :aria-expanded="selectedId === prompt.id"
+              :aria-controls="bodyId(prompt.id)"
               @click.stop="$emit('select', prompt)"
               @keydown="selectFromKeyboard($event, prompt)"
             >
               <span class="prompt-row-title">
-                <strong>{{ prompt.title }}</strong>
+                <strong>{{ prompt.title }}</strong
+                ><ChevronDown class="prompt-expand-icon" aria-hidden="true" />
               </span>
               <span class="prompt-row-description">
                 {{ prompt.description || prompt.body }}
               </span>
-              <span class="prompt-row-tags">
-                <PdBadge v-for="tag in prompt.tags.slice(0, 3)" :key="tag">
-                  {{ tag }}
-                </PdBadge>
-                <PdBadge class="category" tone="accent">
-                  {{ prompt.categoryName }}
-                </PdBadge>
+              <span class="prompt-row-meta"
+                ><span class="prompt-row-tags">
+                  <PdBadge v-for="tag in prompt.tags.slice(0, 3)" :key="tag">
+                    {{ tag }}
+                  </PdBadge>
+                  <PdBadge class="category" tone="accent">
+                    {{ prompt.categoryName }}
+                  </PdBadge>
+                </span>
+                <small
+                  >复制 {{ prompt.copyCount }} 次<span aria-hidden="true">
+                    · </span
+                  >更新于 {{ updatedLabel(prompt) }}</small
+                >
               </span>
-              <small>复制 {{ prompt.copyCount }} 次</small>
             </button>
+            <section
+              v-if="selectedId === prompt.id"
+              :id="bodyId(prompt.id)"
+              class="prompt-inline-preview"
+              :aria-label="`${prompt.title}全文`"
+              @click.stop
+            >
+              <PdStatusMessage
+                v-if="templateError(prompt)"
+                tone="danger"
+                :icon="TriangleAlert"
+                :message="`${templateError(prompt)!.message}。复制时将保留原始占位符。`"
+              />
+              <pre data-test="prompt-inline-body">{{ prompt.body }}</pre>
+            </section>
           </div>
           <div class="prompt-row-actions" role="cell" @click.stop>
             <PdIconButton
@@ -183,14 +227,63 @@ const selectFromKeyboard = (event: KeyboardEvent, prompt: Prompt) => {
               @click="$emit('pin', prompt)"
             />
             <PdIconButton
-              class="prompt-row-action copy-action"
+              class="prompt-row-action"
+              data-test="list-edit"
+              label="编辑提示词"
+              :icon="Pencil"
+              @click="$emit('edit', prompt)"
+            />
+            <PdButton
+              class="copy-action"
+              size="sm"
               data-test="list-copy"
-              :label="copyLabel(prompt)"
-              :icon="copiedId === prompt.id ? Check : Copy"
+              :aria-label="copyLabel(prompt)"
               :disabled="copyingId === prompt.id"
               :aria-busy="copyingId === prompt.id || undefined"
               @click="$emit('copy', prompt)"
-            />
+            >
+              <template #leading
+                ><Check v-if="copiedId === prompt.id" aria-hidden="true" /><Copy
+                  v-else
+                  aria-hidden="true"
+              /></template>
+              {{
+                copiedId === prompt.id
+                  ? "已复制"
+                  : copyingId === prompt.id
+                    ? "复制中"
+                    : hasTemplate(prompt)
+                      ? "填写并复制"
+                      : "复制"
+              }}
+            </PdButton>
+            <DropdownMenuRoot>
+              <DropdownMenuTrigger as-child>
+                <PdIconButton
+                  class="prompt-row-action"
+                  data-test="list-more"
+                  :label="`更多操作：${prompt.title}`"
+                  :icon="MoreHorizontal"
+                />
+              </DropdownMenuTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuContent
+                  class="prompt-row-menu"
+                  align="end"
+                  :side-offset="4"
+                  :collision-padding="12"
+                >
+                  <DropdownMenuItem
+                    class="prompt-row-menu-item danger"
+                    data-test="list-delete"
+                    :disabled="deleting"
+                    @select="$emit('delete', prompt)"
+                  >
+                    <Trash2 aria-hidden="true" />删除提示词
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenuPortal>
+            </DropdownMenuRoot>
           </div>
         </article>
       </div>

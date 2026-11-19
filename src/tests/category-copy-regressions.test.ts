@@ -3,7 +3,6 @@ import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Category, Prompt } from "@/types/prompt";
-import PromptDetailPane from "@/components/PromptDetailPane.vue";
 
 const GENERAL_CATEGORY_ID = "10000000-0000-4000-8000-000000000006";
 const CUSTOM_CATEGORY_ID = "dff11ee5-155c-4942-a598-6ffa9b50bc9c";
@@ -292,56 +291,21 @@ describe("category and raw-copy regressions", () => {
       text: invalidTemplatePrompt.body,
     });
 
+    await wrapper.get("[data-test='prompt-row-select']").trigger("click");
     const invalidFeedback = wrapper.get(
-      ".prompt-detail-pane .pd-status-message",
+      ".prompt-inline-preview .pd-status-message",
     );
     expect(invalidFeedback.attributes("role")).toBe("alert");
     expect(invalidFeedback.text()).toContain("复制时将保留原始占位符");
     expect(invalidFeedback.find("svg").exists()).toBe(true);
-    const promptBody = wrapper.get(".v3-body-preview pre");
+    const promptBody = wrapper.get("[data-test='prompt-inline-body']");
     expect(promptBody.text()).toBe(invalidTemplatePrompt.body);
     expect(promptBody.find("strong").exists()).toBe(false);
 
-    const detailCopy = wrapper.get("[data-test='detail-copy']");
+    const detailCopy = wrapper.get("[data-test='list-copy']");
     expect(detailCopy.attributes("disabled")).toBeUndefined();
     expect(detailCopy.text()).toContain("复制");
     wrapper.unmount();
-  });
-
-  it("keeps detail copy, edit, new, and export event payloads unchanged", async () => {
-    const wrapper = mount(PromptDetailPane, {
-      props: { prompt: invalidTemplatePrompt },
-    });
-
-    await wrapper.get("[data-test='detail-copy']").trigger("click");
-    await wrapper.get("[data-test='detail-edit']").trigger("click");
-    await wrapper.get("[data-test='detail-new']").trigger("click");
-    await wrapper.get("[data-test='detail-export']").trigger("click");
-
-    expect(wrapper.emitted("copy")).toEqual([[invalidTemplatePrompt]]);
-    expect(wrapper.emitted("edit")).toEqual([[invalidTemplatePrompt]]);
-    expect(wrapper.emitted("new")).toEqual([[]]);
-    expect(wrapper.emitted("export")).toEqual([[]]);
-    expect(wrapper.findAll(".v3-detail-actions svg").length).toBe(5);
-    expect(wrapper.get(".v3-detail-actions").text()).not.toMatch(/[▣✎＋⇩]/u);
-  });
-
-  it("exposes the detail pin state as a labelled image", async () => {
-    const wrapper = mount(PromptDetailPane, {
-      props: { prompt: invalidTemplatePrompt },
-    });
-
-    const pinState = wrapper.get(".detail-pin");
-    expect(pinState.attributes("role")).toBe("img");
-    expect(pinState.attributes("aria-label")).toBe("已加入便签");
-    expect(pinState.get("svg").attributes("aria-hidden")).toBe("true");
-
-    await wrapper.setProps({
-      prompt: { ...invalidTemplatePrompt, isPinned: false, pinOrder: null },
-    });
-    expect(wrapper.get(".detail-pin").attributes("aria-label")).toBe(
-      "未加入便签",
-    );
   });
 
   it("copies an invalid template from sticky mode as original text", async () => {

@@ -90,6 +90,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: confirmDialog }));
 
 vi.mock("@/services/clipboard", () => ({ copyPromptText }));
 
+import TemplateVariablesPanel from "@/components/TemplateVariablesPanel.vue";
 import MainWindow from "@/windows/MainWindow.vue";
 import CategoryManagerDialog from "@/components/CategoryManagerDialog.vue";
 import DashboardStatCards from "@/components/DashboardStatCards.vue";
@@ -314,7 +315,7 @@ describe("MainWindow V3 workbench", () => {
     wrapper.unmount();
   });
 
-  it("keeps all real statistic values noninteractive and shows five pin-capacity segments", () => {
+  it("keeps real statistic values compact and noninteractive", () => {
     const cards = mount(DashboardStatCards, {
       props: {
         stats: {
@@ -332,27 +333,92 @@ describe("MainWindow V3 workbench", () => {
       expect(cards.get('[data-test="stat-today"]').text()).toContain("8");
       expect(cards.get('[data-test="stat-favorites"]').text()).toContain("11");
       expect(cards.get('[data-test="stat-pinned"]').text()).toContain("3/5");
-      expect(cards.findAll("article svg")).toHaveLength(4);
+      expect(cards.findAll("article svg")).toHaveLength(0);
       expect(cards.find("article button").exists()).toBe(false);
       expect(
         cards.get('[data-test="stat-pinned"] strong').attributes("aria-label"),
       ).toContain("3/5");
       expect(cards.findAll('[data-test="pin-capacity-segment"]')).toHaveLength(
-        5,
+        0,
       );
     } finally {
       cards.unmount();
     }
   });
 
-  it("renders the V3 rail, four real stats, filters, and split workbench", async () => {
+  it("expands and collapses full text inline while copying leaves the preview unchanged", async () => {
+    promptApi.list.mockResolvedValue({ items: [pinnedPrompt], total: 1 });
+    const wrapper = await mountMainWindow();
+    try {
+      expect(wrapper.find("[data-test='prompt-inline-body']").exists()).toBe(
+        false,
+      );
+      await wrapper.get("[data-test='prompt-row-select']").trigger("click");
+      expect(wrapper.get("[data-test='prompt-inline-body']").text()).toBe(
+        pinnedPrompt.body,
+      );
+      await wrapper.get("[data-test='list-copy']").trigger("click");
+      await flushPromises();
+      expect(wrapper.get("[data-test='prompt-inline-body']").text()).toBe(
+        pinnedPrompt.body,
+      );
+      await wrapper.get("[data-test='prompt-row-select']").trigger("click");
+      expect(wrapper.find("[data-test='prompt-inline-body']").exists()).toBe(
+        false,
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("opens variables on demand, clears cancelled values, and copies only the rendered full text", async () => {
+    const template = { ...pinnedPrompt, body: "请分析 {{主题}}" };
+    promptApi.list.mockResolvedValue({ items: [template], total: 1 });
+    const wrapper = await mountMainWindow(true, {
+      ...mainWindowStubs,
+      Teleport: false,
+    });
+    try {
+      expect(wrapper.findComponent(TemplateVariablesPanel).exists()).toBe(
+        false,
+      );
+      await wrapper.get("[data-test='list-copy']").trigger("click");
+      await flushPromises();
+      expect(copyPromptText).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(document.querySelector(".variable-panel")).not.toBeNull(),
+      );
+      let panel = wrapper.getComponent(TemplateVariablesPanel);
+      await panel.get("input").setValue("旧内容");
+      panel.vm.$emit("cancel");
+      await flushPromises();
+      await wrapper.get("[data-test='list-copy']").trigger("click");
+      await flushPromises();
+      panel = wrapper.getComponent(TemplateVariablesPanel);
+      expect(panel.get<HTMLInputElement>("input").element.value).toBe("");
+      await panel.get("input").setValue("行业研究");
+      await panel.get("[data-test='copy-template']").trigger("click");
+      await flushPromises();
+      expect(copyPromptText).toHaveBeenCalledExactlyOnceWith({
+        id: template.id,
+        text: "请分析 行业研究",
+      });
+      expect(wrapper.findComponent(TemplateVariablesPanel).exists()).toBe(
+        false,
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("renders the V3 rail, four real stats, filters, and a full-width prompt library", async () => {
     const wrapper = await mountMainWindow();
 
     expect(wrapper.find(".workbench-rail").exists()).toBe(true);
     expect(wrapper.findAll(".dashboard-stat-grid article")).toHaveLength(4);
     expect(wrapper.find("[data-test='filter-category']").exists()).toBe(true);
     expect(wrapper.find(".prompt-list-pane").exists()).toBe(true);
-    expect(wrapper.find(".prompt-detail-pane").exists()).toBe(true);
+    expect(wrapper.find(".prompt-detail-pane").exists()).toBe(false);
     expect(wrapper.get("[data-test='stat-today']").text()).toContain(
       "今日复制次数",
     );
@@ -422,7 +488,7 @@ describe("MainWindow V3 workbench", () => {
     wrapper.unmount();
   });
 
-  it("confirms deletion from the detail pane and refreshes the list, selection, and count", async () => {
+  it("confirms row deletion and refreshes the list and count", async () => {
     promptApi.list.mockResolvedValueOnce({
       items: [pinnedPrompt, secondPrompt],
       total: 2,
@@ -434,9 +500,9 @@ describe("MainWindow V3 workbench", () => {
     const wrapper = await mountMainWindow();
 
     try {
-      const button = wrapper.get('[data-test="detail-delete"]');
-      expect(button.text()).toBe("删除");
-      await button.trigger("click");
+      const requestDelete = () =>
+        wrapper.findComponent(PromptListPane).vm.$emit("delete", pinnedPrompt);
+      requestDelete();
       await flushPromises();
 
       expect(confirmDialog).toHaveBeenCalledWith(
@@ -448,14 +514,12 @@ describe("MainWindow V3 workbench", () => {
 
       promptApi.list.mockResolvedValueOnce({ items: [secondPrompt], total: 1 });
       promptApi.stats.mockResolvedValueOnce({ ...stats, total: 1 });
-      await button.trigger("click");
+      requestDelete();
       await flushPromises();
 
       expect(promptApi.delete).toHaveBeenCalledExactlyOnceWith(pinnedPrompt.id);
       expect(wrapper.findAll(".v3-prompt-row")).toHaveLength(1);
-      expect(wrapper.get(".prompt-detail-pane h2").text()).toBe(
-        secondPrompt.title,
-      );
+      expect(wrapper.get(".prompt-row-title").text()).toBe(secondPrompt.title);
       expect(wrapper.get('[data-test="stat-total"] strong').text()).toBe("1");
       expect(wrapper.get('[data-test="main-live-region"]').text()).toBe(
         "提示词已删除",
@@ -473,23 +537,19 @@ describe("MainWindow V3 workbench", () => {
     const wrapper = await mountMainWindow();
 
     try {
-      const button = wrapper.get<HTMLButtonElement>(
-        '[data-test="detail-delete"]',
-      );
-      await button.trigger("click");
+      const list = wrapper.findComponent(PromptListPane);
+      list.vm.$emit("delete", pinnedPrompt);
       await flushPromises();
-      expect(button.element.disabled).toBe(true);
-      await button.trigger("click");
+      expect(list.props("deleting")).toBe(true);
+      list.vm.$emit("delete", pinnedPrompt);
       expect(confirmDialog).toHaveBeenCalledOnce();
       expect(promptApi.delete).toHaveBeenCalledOnce();
 
       pendingDelete.reject(new Error("删除失败，请重试"));
       await flushPromises();
 
-      expect(button.element.disabled).toBe(false);
-      expect(wrapper.get(".prompt-detail-pane h2").text()).toBe(
-        pinnedPrompt.title,
-      );
+      expect(list.props("deleting")).toBe(false);
+      expect(wrapper.get(".prompt-row-title").text()).toBe(pinnedPrompt.title);
       expect(wrapper.get('[data-test="main-live-region"]').text()).toBe(
         "删除失败，请重试",
       );
@@ -503,7 +563,7 @@ describe("MainWindow V3 workbench", () => {
     const wrapper = await mountMainWindow(true);
 
     try {
-      await wrapper.get("[data-test='detail-edit']").trigger("click");
+      await wrapper.get("[data-test='list-edit']").trigger("click");
       await flushPromises();
       const editor = wrapper.findComponent(PromptEditorDialog);
       expect(editor.exists()).toBe(true);
@@ -512,7 +572,7 @@ describe("MainWindow V3 workbench", () => {
       );
 
       const focusedButton = wrapper.get<HTMLButtonElement>(
-        "[data-test='detail-edit']",
+        "[data-test='list-edit']",
       );
       focusedButton.element.focus();
       focusedButton.element.dispatchEvent(
@@ -881,7 +941,7 @@ describe("MainWindow V3 workbench", () => {
 
     try {
       await wrapper.get("[data-test='list-copy']").trigger("click");
-      await wrapper.get("[data-test='detail-copy']").trigger("click");
+      wrapper.findComponent(PromptListPane).vm.$emit("copy", pinnedPrompt);
       expect(copyPromptText).toHaveBeenCalledTimes(2);
 
       olderCopy.reject(new Error("stale same-prompt failure"));
@@ -914,7 +974,7 @@ describe("MainWindow V3 workbench", () => {
 
     try {
       await wrapper.get("[data-test='list-copy']").trigger("click");
-      await wrapper.get("[data-test='detail-copy']").trigger("click");
+      wrapper.findComponent(PromptListPane).vm.$emit("copy", pinnedPrompt);
 
       newerCopy.resolve(successfulCopyResult(2));
       await flushPromises();
@@ -1552,7 +1612,7 @@ describe("MainWindow V3 workbench", () => {
     });
     await flushPromises();
 
-    await wrapper.get("[data-test='detail-edit']").trigger("click");
+    await wrapper.get("[data-test='list-edit']").trigger("click");
     window.dispatchEvent(new Event("focus"));
     await flushPromises();
 
@@ -1585,7 +1645,7 @@ describe("MainWindow V3 workbench", () => {
     });
     await flushPromises();
 
-    await wrapper.get("[data-test='detail-edit']").trigger("click");
+    await wrapper.get("[data-test='list-edit']").trigger("click");
     window.dispatchEvent(new Event("focus"));
     await flushPromises();
     window.dispatchEvent(new Event("focus"));
@@ -1612,7 +1672,7 @@ describe("MainWindow V3 workbench", () => {
     {
       name: "editor",
       open: async (wrapper: VueWrapper) => {
-        await wrapper.get("[data-test='detail-edit']").trigger("click");
+        await wrapper.get("[data-test='list-edit']").trigger("click");
       },
       exists: (wrapper: VueWrapper) =>
         wrapper.findComponent(PromptEditorDialog).exists(),
@@ -1804,7 +1864,7 @@ describe("MainWindow V3 workbench", () => {
     promptApi.list.mockResolvedValue({ items: [pinnedPrompt], total: 1 });
     const wrapper = await mountMainWindow();
 
-    await wrapper.get("[data-test='detail-edit']").trigger("click");
+    await wrapper.get("[data-test='list-edit']").trigger("click");
     await wrapper.get("[data-test='manage-sticky']").trigger("click");
     await flushPromises();
 

@@ -14,7 +14,8 @@ import { backupApi, categoryApi, windowApi } from "@/api/commands";
 import CategoryManagerDialog from "@/components/CategoryManagerDialog.vue";
 import DashboardStatCards from "@/components/DashboardStatCards.vue";
 import ImportPreviewDialog from "@/components/ImportPreviewDialog.vue";
-import PromptDetailPane from "@/components/PromptDetailPane.vue";
+import TemplateVariablesPanel from "@/components/TemplateVariablesPanel.vue";
+import PdDialog from "@/components/ui/PdDialog.vue";
 import PromptEditorDialog from "@/components/PromptEditorDialog.vue";
 import PromptListPane from "@/components/PromptListPane.vue";
 import QuickPalette from "@/components/QuickPalette.vue";
@@ -55,7 +56,8 @@ const hasBlockingSurface = computed(
     previewingImport.value ||
     importPreview.value !== null ||
     runtimeOpen.value ||
-    categoryManagerOpen.value,
+    categoryManagerOpen.value ||
+    variableMode.value,
 );
 const importing = ref(false);
 const importError = ref("");
@@ -83,7 +85,7 @@ watch(
       return;
     }
     if (!store.prompts.some((prompt) => prompt.id === selectedId.value)) {
-      selectedId.value = store.prompts[0].id;
+      selectedId.value = null;
       variableMode.value = false;
     }
   },
@@ -178,8 +180,7 @@ async function startPromptsListener(): Promise<void> {
 }
 
 function selectPrompt(prompt: Prompt): void {
-  selectedId.value = prompt.id;
-  variableMode.value = false;
+  selectedId.value = selectedId.value === prompt.id ? null : prompt.id;
 }
 
 function markCopied(promptId: string): void {
@@ -549,6 +550,9 @@ onBeforeUnmount(() => {
           :error="store.error"
           :copying-id="copyingId"
           :copied-id="copiedId"
+          :deleting="deleting"
+          @edit="editing = $event"
+          @delete="removePrompt"
           @select="selectPrompt"
           @copy="copy"
           @favorite="toggleFavorite"
@@ -556,22 +560,6 @@ onBeforeUnmount(() => {
           @manage-categories="categoryManagerOpen = true"
           @new="editing = null"
           @retry="store.load()"
-        />
-        <PromptDetailPane
-          :prompt="selected"
-          :variable-mode="variableMode"
-          :deleting="deleting"
-          @copy="copy"
-          @edit="editing = $event"
-          @delete="removePrompt"
-          @new="editing = null"
-          @export="exportBackup"
-          @cancel-variables="variableMode = false"
-          @copied="
-            notify('替换后的全文已复制');
-            variableMode = false;
-            store.load();
-          "
         />
       </section>
       <footer class="v3-statusbar">
@@ -610,6 +598,26 @@ onBeforeUnmount(() => {
     </main>
     <SkillHubPage v-if="activeModule === 'skill-hub'" />
 
+    <PdDialog
+      v-if="variableMode && selected"
+      :open="true"
+      title="填写变量"
+      :description="selected.title"
+      class="prompt-variables-dialog"
+      @dismiss="variableMode = false"
+    >
+      <TemplateVariablesPanel
+        :key="selected.id"
+        :prompt="selected"
+        @cancel="variableMode = false"
+        @copied="
+          notify('替换后的全文已复制');
+          markCopied(selected!.id);
+          variableMode = false;
+          store.load();
+        "
+      />
+    </PdDialog>
     <PromptEditorDialog
       v-if="editing !== undefined"
       :key="editing ? `editor:${editing.id}` : 'editor:new'"

@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 // @ts-expect-error -- Vitest executes this test with Node, while the app tsconfig intentionally excludes Node globals.
 import { resolve } from "node:path";
 
-import { mount } from "@vue/test-utils";
-import { describe, expect, it } from "vitest";
+import { flushPromises, mount } from "@vue/test-utils";
+import { describe, expect, it, vi } from "vitest";
 
 import PromptListPane from "@/components/PromptListPane.vue";
 import type { Prompt } from "@/types/prompt";
@@ -29,6 +29,68 @@ const prompt: Prompt = {
 };
 
 describe("PromptListPane", () => {
+  it("reveals the full body in place and exposes one copy entry per prompt", async () => {
+    const wrapper = mount(PromptListPane, {
+      props: { prompts: [prompt], selectedId: null, total: 1 },
+    });
+    const toggle = wrapper.get("[data-test='prompt-row-select']");
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+    expect(wrapper.find("[data-test='prompt-inline-body']").exists()).toBe(
+      false,
+    );
+    await wrapper.setProps({ selectedId: prompt.id });
+    expect(toggle.attributes("aria-expanded")).toBe("true");
+    expect(wrapper.get("[data-test='prompt-inline-body']").text()).toBe(
+      prompt.body,
+    );
+    expect(wrapper.findAll("[data-test='list-copy']")).toHaveLength(1);
+    await wrapper.get("[data-test='list-edit']").trigger("click");
+    expect(wrapper.emitted("edit")).toEqual([[prompt]]);
+    expect(wrapper.emitted("select")).toBeUndefined();
+  });
+
+  it("labels variable copies before opening the form", () => {
+    const wrapper = mount(PromptListPane, {
+      props: {
+        prompts: [{ ...prompt, body: "请分析 {{主题}}" }],
+        selectedId: null,
+        total: 1,
+      },
+    });
+    expect(wrapper.get("[data-test='list-copy']").text()).toContain(
+      "填写并复制",
+    );
+  });
+
+  it("opens the delete menu from the keyboard without expanding or deleting immediately", async () => {
+    const wrapper = mount(PromptListPane, {
+      attachTo: document.body,
+      global: { stubs: { Teleport: false } },
+      props: { prompts: [prompt], selectedId: null, total: 1 },
+    });
+    try {
+      const more = wrapper.get("[data-test='list-more']");
+      await more.trigger("keydown", { key: "ArrowDown", code: "ArrowDown" });
+      await flushPromises();
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector("[data-test='list-delete']"),
+        ).not.toBeNull(),
+      );
+      const item = document.querySelector<HTMLElement>(
+        "[data-test='list-delete']",
+      )!;
+      expect(item.getAttribute("role")).toBe("menuitem");
+      expect(wrapper.emitted("delete")).toBeUndefined();
+      item.click();
+      await flushPromises();
+      expect(wrapper.emitted("delete")).toEqual([[prompt]]);
+      expect(wrapper.emitted("select")).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("uses the specified two-pixel selected-row indicator", () => {
     expect(globalCss).toMatch(
       /\.v3-prompt-row\.selected\s*\{[^}]*box-shadow:\s*inset 2px 0 var\(--pd-accent\)/s,
@@ -45,9 +107,7 @@ describe("PromptListPane", () => {
     expect(globalCss).not.toMatch(
       /\.prompt-list-pane\s*>\s*header\s+span\s*\{/,
     );
-    expect(globalCss).toMatch(
-      /\.prompt-list-sort\s*\{[^}]*color:\s*var\(--pd-text-tertiary\);[^}]*font-size:\s*9px;/s,
-    );
+    expect(wrapper.text()).toContain("点击标题展开全文");
   });
 
   it("uses table selection semantics with an independent row selection button", async () => {

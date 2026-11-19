@@ -90,7 +90,7 @@ promptdock/
 │   │   ├── WorkbenchFilters.vue
 │   │   ├── DashboardStatCards.vue
 │   │   ├── PromptListPane.vue
-│   │   ├── PromptDetailPane.vue
+│   │   ├── TemplateVariablesPanel.vue  # 主窗变量对话框与快捷面板复用
 │   │   ├── PromptEditorDialog.vue
 │   │   ├── CategoryManagerDialog.vue
 │   │   ├── CategoryDeleteDialog.vue
@@ -274,7 +274,7 @@ export const promptApi = {
 
 ## 7. 一键复制服务及失败策略
 
-推荐写成独立 TS 服务，所有入口（主列表行、常驻详情面板、快捷窗口、便签窗口）**调用同一个流程**：
+推荐写成独立 TS 服务，所有入口（主列表行、变量对话框、快捷窗口、便签窗口）**调用同一个流程**：
 
 ```ts
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -466,7 +466,7 @@ pnpm tauri build
 ### 13.1 前端测试
 
 - `useTemplateVariables`：多个变量、重复变量、空值、Unicode、花括号、`$&`、反斜杠、字面值替换。
-- `PromptListPane` / `PromptDetailPane`：行选择与行内收藏/置顶/普通复制事件隔离，普通复制保持当前详情，模板复制进入变量表单。
+- `PromptListPane`：单栏宽列表，标题控制原位全文展开，行尾收藏/置顶/编辑/复制/更多删除事件隔离，普通复制保持展开状态。`MainWindow` 按需使用 `PdDialog` + `TemplateVariablesPanel` 填写变量；关闭销毁表单，沿用统一剪贴板流程。
 - `QuickPalette`：中文搜索、12 条截断、上下箭头切换、Enter 和 Esc。
 - `PromptEditorDialog`：空标题、超长正文、编辑未保存退出确认。
 - `clipboard service`：writeText 成功/失败；成功才调用复制计数。
