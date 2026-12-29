@@ -103,8 +103,11 @@ pub async fn record_successful_copy(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    source: String,
 ) -> CommandResult<CopyStats> {
-    let stats = repository(&state).record_successful_copy(&id).await?;
+    let stats = repository(&state)
+        .record_at(&id, &source, chrono::Local::now())
+        .await?;
     emit_change(&app, "copied", Some(id));
     Ok(stats)
 }

@@ -1,6 +1,5 @@
 use std::{path::PathBuf, time::Duration};
 
-use chrono::Utc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -83,7 +82,12 @@ pub async fn preview_import_backup(
         });
     };
     let path = json_path(source_path)?;
-    let bytes = std::fs::read(path).map_err(AppError::from)?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(AppError::from)?;
+    let mut bytes = Vec::new();
+    file.take(crate::services::backup_service::MAX_BACKUP_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(AppError::from)?;
     let document = parse_backup_bytes(&bytes)?;
     let summary = preview_summary(state.database.pool(), &document).await?;
     let token = Uuid::new_v4().to_string();
@@ -129,10 +133,7 @@ pub async fn commit_import_backup(
             .parent()
             .ok_or_else(|| AppError::Validation("应用数据目录无效".to_string()))?
             .join("safety-backups");
-        let path = directory.join(format!(
-            "PromptDock_before_replace_{}.json",
-            Utc::now().format("%Y-%m-%d_%H-%M-%S")
-        ));
+        let path = directory.join(format!("PromptDock_before_replace_{}.json", Uuid::new_v4()));
         commit_replace_with_safety_backup(state.database.pool(), &pending.document, &path).await?
     } else {
         commit_import(state.database.pool(), &pending.document, mode).await?

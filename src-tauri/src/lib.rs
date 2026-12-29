@@ -7,6 +7,7 @@ pub mod services;
 pub mod skill_hub;
 pub mod state;
 pub mod window_mode;
+pub mod workspace;
 
 use commands::{backup, categories, prompts, windows};
 use db::Database;
@@ -187,6 +188,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            workspace::usage_report,
+            workspace::list_rules,
+            workspace::set_rule,
+            workspace::list_terms,
+            workspace::save_term,
             prompts::list_prompts,
             prompts::get_prompt,
             prompts::create_prompt,

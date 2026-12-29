@@ -15,6 +15,7 @@ use crate::skill_hub::import_plans::ImportPlanStore;
 #[serde(rename_all = "kebab-case")]
 pub enum MainIntent {
     ManageSticky,
+    Usage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

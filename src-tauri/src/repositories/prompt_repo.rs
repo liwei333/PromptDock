@@ -27,6 +27,7 @@ struct PromptRow {
     category_id: String,
     category_name: String,
     tags_json: String,
+    rules_json: String,
     is_favorite: bool,
     is_pinned: bool,
     pin_order: Option<i64>,
@@ -47,6 +48,7 @@ impl TryFrom<PromptRow> for Prompt {
             body: row.body,
             category_id: row.category_id,
             category_name: row.category_name,
+            rules: serde_json::from_str(&row.rules_json)?,
             tags: serde_json::from_str(&row.tags_json)?,
             is_favorite: row.is_favorite,
             is_pinned: row.is_pinned,
@@ -117,7 +119,7 @@ impl PromptRepository {
                 .await?;
         let (was_pinned, old_pin_order) = existing.ok_or(AppError::NotFound("提示词"))?;
         let pin_order = match (was_pinned, input.is_pinned) {
-            (true, true) => old_pin_order.or(Some(next_pin_order(&mut transaction).await?)),
+            (true, true) => old_pin_order,
             (false, true) => Some(next_pin_order(&mut transaction).await?),
             (_, false) => None,
         };
@@ -214,7 +216,7 @@ impl PromptRepository {
 
     pub async fn list_sticky(&self) -> Result<Vec<Prompt>, AppError> {
         let rows = sqlx::query_as::<_, PromptRow>(&prompt_select(
-            "WHERE p.is_pinned = 1 AND p.pin_order BETWEEN 1 AND 5 ORDER BY p.pin_order ASC",
+            "WHERE p.is_pinned = 1 AND p.pin_order IS NOT NULL ORDER BY p.pin_order ASC",
         ))
         .fetch_all(&self.pool)
         .await?;
@@ -222,17 +224,15 @@ impl PromptRepository {
     }
 
     pub async fn reorder_sticky(&self, ordered_ids: &[String]) -> Result<Vec<Prompt>, AppError> {
-        if ordered_ids.len() > 5
-            || ordered_ids.iter().collect::<HashSet<_>>().len() != ordered_ids.len()
-        {
-            return Err(AppError::Conflict("置顶顺序包含重复或过多条目".to_string()));
+        if ordered_ids.iter().collect::<HashSet<_>>().len() != ordered_ids.len() {
+            return Err(AppError::Conflict("置顶顺序包含重复条目".to_string()));
         }
         for id in ordered_ids {
             validate_uuid(id, "提示词 ID")?;
         }
         let mut transaction = self.pool.begin().await?;
         let current_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM prompts WHERE is_pinned = 1 AND pin_order BETWEEN 1 AND 5 ORDER BY pin_order ASC",
+            "SELECT id FROM prompts WHERE is_pinned = 1 AND pin_order IS NOT NULL ORDER BY pin_order ASC",
         )
         .fetch_all(&mut *transaction)
         .await?;
@@ -258,9 +258,18 @@ impl PromptRepository {
     }
 
     pub async fn record_successful_copy(&self, id: &str) -> Result<CopyStats, AppError> {
+        self.record_at(id, "main", Local::now()).await
+    }
+
+    pub async fn record_at(
+        &self,
+        id: &str,
+        source: &str,
+        time: chrono::DateTime<Local>,
+    ) -> Result<CopyStats, AppError> {
         validate_uuid(id, "提示词 ID")?;
-        let now = Utc::now().timestamp_millis();
-        let copy_date = Local::now().format("%Y-%m-%d").to_string();
+        let now = time.timestamp_millis();
+        let copy_date = time.format("%Y-%m-%d").to_string();
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(
             "UPDATE prompts SET copy_count = copy_count + 1, last_copied_at = ? WHERE id = ?",
@@ -275,7 +284,17 @@ impl PromptRepository {
         sqlx::query(
             "INSERT INTO daily_copy_stats (copy_date, copy_count) VALUES (?, 1) ON CONFLICT(copy_date) DO UPDATE SET copy_count = copy_count + 1",
         )
+        .bind(&copy_date)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO copy_events(id,prompt_id,copied_at,copy_date,source) VALUES(?,?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(id)
+        .bind(now)
         .bind(copy_date)
+        .bind(source)
         .execute(&mut *transaction)
         .await?;
         let copy_count: i64 = sqlx::query_scalar("SELECT copy_count FROM prompts WHERE id = ?")
@@ -298,7 +317,10 @@ impl PromptRepository {
             .fetch_one(&self.pool)
             .await?;
 
-        let mut item_builder = filtered_query("SELECT p.*, c.name AS category_name", &query);
+        let mut item_builder = filtered_query(
+            "SELECT p.*, c.name AS category_name, (SELECT json_group_array(rule ORDER BY rowid) FROM prompt_rules WHERE prompt_id=p.id) AS rules_json",
+            &query,
+        );
         item_builder.push(match (query.view, query.sort) {
             (PromptView::Recent, _) => " ORDER BY p.last_copied_at DESC, p.updated_at DESC",
             (_, PromptSort::Popular) => " ORDER BY p.copy_count DESC, p.updated_at DESC",
@@ -334,7 +356,7 @@ impl PromptRepository {
         let today_copies: i64 = sqlx::query_scalar(
             "SELECT COALESCE((SELECT copy_count FROM daily_copy_stats WHERE copy_date = ?), 0)",
         )
-        .bind(copy_date)
+        .bind(&copy_date)
         .fetch_one(&self.pool)
         .await?;
         Ok(DashboardStats {
@@ -358,7 +380,7 @@ impl PromptRepository {
 
 fn prompt_select(suffix: &str) -> String {
     format!(
-        "SELECT p.*, c.name AS category_name FROM prompts p JOIN categories c ON c.id = p.category_id {suffix}"
+        "SELECT p.*, c.name AS category_name, (SELECT json_group_array(rule ORDER BY rowid) FROM prompt_rules WHERE prompt_id=p.id) AS rules_json FROM prompts p JOIN categories c ON c.id = p.category_id {suffix}"
     )
 }
 
@@ -452,14 +474,6 @@ async fn ensure_category(
 }
 
 async fn next_pin_order(transaction: &mut Transaction<'_, Sqlite>) -> Result<i64, AppError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM prompts WHERE is_pinned = 1 AND pin_order BETWEEN 1 AND 5",
-    )
-    .fetch_one(&mut **transaction)
-    .await?;
-    if count >= 5 {
-        return Err(AppError::PinLimitReached);
-    }
     let next: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(pin_order), 0) + 1 FROM prompts WHERE pin_order IS NOT NULL",
     )

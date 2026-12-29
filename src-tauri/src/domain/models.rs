@@ -9,6 +9,7 @@ pub struct Prompt {
     pub body: String,
     pub category_id: String,
     pub category_name: String,
+    pub rules: Vec<String>,
     pub tags: Vec<String>,
     pub is_favorite: bool,
     pub is_pinned: bool,

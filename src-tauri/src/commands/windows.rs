@@ -163,9 +163,13 @@ pub fn hide_quick_window(app: AppHandle) -> CommandResult<HiddenResult> {
 pub async fn enter_sticky_mode(
     app: AppHandle,
     state: State<'_, AppState>,
+    prompt_id: Option<String>,
 ) -> CommandResult<ModeResult> {
-    let runtime = TauriWindowModeRuntime::new(app, state.inner().clone());
+    let runtime = TauriWindowModeRuntime::new(app.clone(), state.inner().clone());
     transition_to(&runtime, &state.mode_transition, WindowMode::Sticky).await?;
+    if let Some(id) = prompt_id {
+        let _ = app.emit_to("sticky", "sticky-target", id);
+    }
     Ok(ModeResult {
         mode: WindowMode::Sticky,
     })

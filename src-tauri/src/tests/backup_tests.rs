@@ -206,6 +206,50 @@ async fn current_format_round_trip_preserves_all_prompt_fields() {
 }
 
 #[tokio::test]
+async fn backup_import_preserves_all_pins_in_manual_order() {
+    let directory = tempdir().expect("directory");
+    let database = Database::connect_path(directory.path().join("restore.sqlite3"))
+        .await
+        .expect("database");
+    let prompts: Vec<_> = (1..=7)
+        .rev()
+        .map(|index| {
+            json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "title": format!("置顶 {index}"),
+                "description": "",
+                "body": "正文",
+                "categoryId": "10000000-0000-4000-8000-000000000006",
+                "tags": [],
+                "isFavorite": false,
+                "isPinned": true,
+                "pinOrder": if index == 7 { None } else { Some(index) },
+                "copyCount": 0,
+                "createdAt": 1,
+                "updatedAt": 1
+            })
+        })
+        .collect();
+    let document = parse_backup_bytes(&current_backup(json!(prompts))).expect("parse seven pins");
+    commit_import(database.pool(), &document, ImportMode::Replace)
+        .await
+        .expect("restore all pins");
+    let exported = export_document(database.pool()).await.expect("export pins");
+    let serialized = serde_json::to_vec(&exported).expect("serialize pins");
+    let parsed = parse_backup_bytes(&serialized).expect("validate exported pins");
+    assert_eq!(parsed.prompts.len(), 7);
+
+    let repository = PromptRepository::new(database.pool().clone());
+    let pins = repository.list_sticky().await.expect("list restored pins");
+    assert_eq!(
+        pins.into_iter().map(|pin| pin.title).collect::<Vec<_>>(),
+        (1..=7)
+            .map(|index| format!("置顶 {index}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn failed_import_rolls_back_categories_and_prompts() {
     let directory = tempdir().expect("directory");
     let database = Database::connect_path(directory.path().join("rollback.sqlite3"))
@@ -215,6 +259,7 @@ async fn failed_import_rolls_back_categories_and_prompts() {
     let document = BackupDocument {
         app: "PromptDock".to_string(),
         version: 2,
+        workspace: None,
         exported_at: "2026-10-13T12:00:00Z".to_string(),
         categories: vec![BackupCategory {
             id: category_id.clone(),
@@ -286,4 +331,114 @@ async fn replace_aborts_without_changes_when_safety_backup_cannot_be_written() {
             .body,
         "安全备份失败时不能清库"
     );
+}
+
+#[tokio::test]
+async fn workspace_history_is_atomic_local_and_idempotent_across_roundtrips() {
+    use crate::workspace::{self, Term};
+    use chrono::{Local, TimeZone};
+    let dir = tempdir().unwrap();
+    let db = Database::connect_path(dir.path().join("source.sqlite3"))
+        .await
+        .unwrap();
+    let pool = db.pool();
+    let repo = PromptRepository::new(pool.clone());
+    let legacy = include_bytes!("../../../docs/product/reference/sample_import_v1.json");
+    let old = parse_backup_bytes(legacy).unwrap();
+    commit_import(pool, &old, ImportMode::Merge).await.unwrap();
+    let p = &old.prompts[0];
+    assert_eq!(repo.get(&p.id).await.unwrap().copy_count, p.copy_count);
+    let t = Local
+        .with_ymd_and_hms(2026, 1, 31, 23, 59, 59)
+        .single()
+        .unwrap();
+    let next = t + chrono::Duration::seconds(1);
+    sqlx::query("INSERT INTO daily_copy_stats VALUES('2026-01-31',9)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for source in ["main", "main", "quick"] {
+        repo.record_at(&p.id, source, t).await.unwrap();
+    }
+    repo.record_at(&p.id, "sticky", next).await.unwrap();
+    assert!(repo.record_at(&p.id, "invalid-source", next).await.is_err());
+    let term = Term {
+        id: "builtin-0".into(),
+        name: "乐观锁".into(),
+        en: "Optimistic locking".into(),
+        role: "后端".into(),
+        keys: "同时修改".into(),
+        def: "概念".into(),
+        diff: "边界".into(),
+        line: "我的例句".into(),
+        fav: true,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    workspace::store_term(&mut tx, &term).await.unwrap();
+    workspace::change_rule(&mut tx, &p.id, "检查边界", true)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let data = export_document(pool).await.unwrap();
+    let bytes = serde_json::to_vec(&data).unwrap();
+    let parsed = parse_backup_bytes(&bytes).unwrap();
+    let w = parsed.workspace.as_ref().unwrap();
+    assert_eq!(w.history.events.len(), 4);
+    assert_eq!(w.history.events[0].source, "sticky");
+    assert_eq!(
+        w.history.daily,
+        [
+            ("2026-01-31".to_string(), 12),
+            ("2026-02-01".to_string(), 1)
+        ]
+    );
+    assert_eq!(w.terms, [term]);
+    assert_eq!(w.links, [(p.id.clone(), "检查边界".to_string())]);
+    assert_eq!(repo.get(&p.id).await.unwrap().copy_count, p.copy_count + 4);
+    let fields: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('copy_events')")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        fields,
+        ["id", "prompt_id", "copied_at", "copy_date", "source"]
+    );
+    let target = Database::connect_path(dir.path().join("target.sqlite3"))
+        .await
+        .unwrap();
+    let pool = target.pool();
+    for mode in [
+        ImportMode::Merge,
+        ImportMode::Merge,
+        ImportMode::Replace,
+        ImportMode::Merge,
+    ] {
+        commit_import(pool, &parsed, mode).await.unwrap();
+        let restored = export_document(pool).await.unwrap();
+        assert_eq!(restored.workspace, data.workspace);
+        assert_eq!(
+            serde_json::to_value(restored.prompts).unwrap(),
+            serde_json::to_value(&parsed.prompts).unwrap()
+        );
+    }
+    let second = PromptRepository::new(pool.clone());
+    second.record_at(&p.id, "quick", next).await.unwrap();
+    repo.record_at(&p.id, "main", next).await.unwrap();
+    let other = export_document(db.pool()).await.unwrap();
+    for _ in 0..2 {
+        commit_import(pool, &other, ImportMode::Merge)
+            .await
+            .unwrap();
+    }
+    let after = export_document(pool).await.unwrap().workspace.unwrap();
+    assert_eq!(after.history.events.len(), 6);
+    assert_eq!(after.history.daily[1].1, 3);
+    assert_eq!(
+        second.get(&p.id).await.unwrap().copy_count,
+        p.copy_count + 6
+    );
+    let mut broken = parsed.clone();
+    broken.workspace.as_mut().unwrap().history.daily.clear();
+    assert!(parse_backup_bytes(&serde_json::to_vec(&broken).unwrap()).is_err());
 }

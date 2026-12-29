@@ -548,7 +548,7 @@ async fn category_delete_rejects_the_final_category() {
 }
 
 #[tokio::test]
-async fn sticky_slots_reject_a_sixth_prompt_and_keep_stable_manual_order() {
+async fn sticky_pins_accept_more_than_five_and_keep_stable_manual_order() {
     let directory = tempdir().expect("temporary directory");
     let database = Database::connect_path(directory.path().join("promptdock.sqlite3"))
         .await
@@ -564,22 +564,15 @@ async fn sticky_slots_reject_a_sixth_prompt_and_keep_stable_manual_order() {
                 .expect("create prompt"),
         );
     }
-    for prompt in prompts.iter().take(5) {
+    for prompt in &prompts {
         repository
             .set_pinned(&prompt.id, true)
             .await
             .expect("pin prompt");
     }
 
-    let sixth_error = repository
-        .set_pinned(&prompts[5].id, true)
-        .await
-        .expect_err("sixth pin rejected");
-    assert_eq!(sixth_error.code(), "PIN_LIMIT_REACHED");
-
     let reversed_ids: Vec<String> = prompts
         .iter()
-        .take(5)
         .rev()
         .map(|prompt| prompt.id.clone())
         .collect();
@@ -617,12 +610,12 @@ async fn sticky_slots_reject_a_sixth_prompt_and_keep_stable_manual_order() {
             .iter()
             .map(|prompt| prompt.pin_order)
             .collect::<Vec<_>>(),
-        vec![Some(1), Some(2), Some(3), Some(4)]
+        vec![Some(1), Some(2), Some(3), Some(4), Some(5)]
     );
 }
 
 #[tokio::test]
-async fn migration_backfills_only_five_legacy_pins_without_deleting_overflow() {
+async fn migration_backfills_all_legacy_pins() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("legacy.sqlite3");
     let pool = SqlitePoolOptions::new()
@@ -673,9 +666,73 @@ async fn migration_backfills_only_five_legacy_pins_without_deleting_overflow() {
         .await
         .expect("highest-use prompt assigned first");
 
-    assert_eq!(positioned, 5);
+    assert_eq!(positioned, 6);
     assert_eq!(pinned, 6);
     assert_eq!(first_title, "旧置顶 5");
+}
+
+#[tokio::test]
+async fn migration_keeps_saved_pin_order_and_appends_legacy_overflow() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("promptdock.sqlite3");
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("v1.1 database");
+    let mut old_migrations = sqlx::migrate!("./migrations");
+    old_migrations
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version <= 3);
+    old_migrations.run(&pool).await.expect("v1.1 schema");
+    sqlx::query(
+        "INSERT INTO categories (id, name, created_at, updated_at) VALUES (?, '旧分类', 1, 1)",
+    )
+    .bind(GENERAL_CATEGORY_ID)
+    .execute(&pool)
+    .await
+    .expect("old category");
+    for (index, order) in [Some(2), Some(1), Some(3), Some(4), Some(5), None, None]
+        .into_iter()
+        .enumerate()
+    {
+        sqlx::query("INSERT INTO prompts (id, title, body, category_id, is_pinned, pin_order, copy_count, created_at, updated_at) VALUES (?, ?, '旧正文', ?, 1, ?, ?, 1, 1)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(format!("旧置顶 {index}"))
+            .bind(GENERAL_CATEGORY_ID)
+            .bind(order)
+            .bind(index as i64)
+            .execute(&pool)
+            .await
+            .expect("old prompt");
+    }
+    pool.close().await;
+
+    let database = Database::connect_path(&path)
+        .await
+        .expect("upgrade database");
+    let repository = PromptRepository::new(database.pool().clone());
+    let pins = repository.list_sticky().await.expect("list upgraded pins");
+    assert_eq!(
+        pins.iter()
+            .map(|pin| pin.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "旧置顶 1",
+            "旧置顶 0",
+            "旧置顶 2",
+            "旧置顶 3",
+            "旧置顶 4",
+            "旧置顶 6",
+            "旧置顶 5"
+        ]
+    );
+    assert!(pins.iter().all(|pin| pin.body == "旧正文"));
 }
 
 #[tokio::test]
@@ -776,7 +833,11 @@ async fn reopens_in_place_upgraded_v19_database_without_changing_history_or_prom
                 .fetch_all(database.pool())
                 .await
                 .unwrap();
-        assert_eq!(after, before, "never rewrite applied migration history");
+        assert_eq!(
+            &after[..before.len()],
+            &before,
+            "never rewrite applied migration history"
+        );
         let prompt: (String, i64, i64, i64) = sqlx::query_as(
             "SELECT body, copy_count, is_favorite, pin_order FROM prompts WHERE id = 'old-prompt'",
         )
@@ -797,5 +858,208 @@ async fn reopens_in_place_upgraded_v19_database_without_changing_history_or_prom
             .unwrap();
         assert_eq!(integrity, "ok");
         database.close().await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_upgrade_keeps_every_field_and_backs_up_before_migration() {
+    for legacy in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("promptdock.sqlite3");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations
+            .to_mut()
+            .retain(|m| m.version <= if legacy { 4 } else { 19 });
+        if legacy {
+            old.migrations.to_mut().push(sqlx::migrate::Migration::new(
+                7,
+                "unlimited sticky pins".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../db/legacy_0007_unlimited_sticky_pins.sql").into(),
+                false,
+            ));
+        }
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO categories(id,name,created_at,updated_at) VALUES(?,'合成类别',1,2)",
+        )
+        .bind(GENERAL_CATEGORY_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO daily_copy_stats VALUES('2025-10-02',57)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO app_settings VALUES('user-test','true',9)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 1..=12 {
+            let id = Uuid::new_v4().to_string();
+            let order = if legacy || i <= 5 { Some(i) } else { None };
+            sqlx::query("INSERT INTO prompts VALUES(?,?,'说明',?,?,'[\"多行\",\"旧标签\"]',1,1,?,101,31,71,?)")
+                .bind(&id).bind(format!("旧模板{i}")).bind(format!("保留 {i}\n  第二行  ")).bind(GENERAL_CATEGORY_ID).bind(50-i).bind(order).execute(&pool).await.unwrap();
+        }
+        let fields = "SELECT json_array(id,title,description,body,category_id,tags_json,is_favorite,is_pinned,copy_count,last_copied_at,created_at,updated_at) FROM prompts ORDER BY id";
+        let original: Vec<String> = sqlx::query_scalar(fields).fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        let db = Database::connect_path(&path).await.unwrap();
+        let repo = PromptRepository::new(db.pool().clone());
+        let mut pins = repo.list_sticky().await.unwrap();
+        assert_eq!(pins.len(), 12);
+        for (i, p) in pins.iter().enumerate() {
+            assert_eq!(p.title, format!("旧模板{}", i + 1));
+            assert_eq!(p.pin_order, Some(i as i64 + 1));
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(fields)
+                .fetch_all(db.pool())
+                .await
+                .unwrap(),
+            original
+        );
+        let mut files = std::fs::read_dir(dir.path().join("backups")).unwrap();
+        let backup = files.next().unwrap().unwrap().path();
+        let copy = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(backup).read_only(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(fields)
+                .fetch_all(&copy)
+                .await
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+                .fetch_one(&copy)
+                .await
+                .unwrap(),
+            if legacy { 7 } else { 19 }
+        );
+        copy.close().await;
+        pins.swap(4, 11);
+        let ids = pins.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert!(repo.reorder_sticky(&ids[..11]).await.is_err());
+        repo.reorder_sticky(&ids).await.unwrap();
+        repo.set_pinned(&ids[6], false).await.unwrap();
+        repo.set_pinned(&ids[6], true).await.unwrap();
+        let mut expected = ids.clone();
+        let moved = expected.remove(6);
+        expected.push(moved);
+        db.close().await;
+        let db = Database::connect_path(&path).await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("backups"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            PromptRepository::new(db.pool().clone())
+                .list_sticky()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT copy_count FROM daily_copy_stats WHERE copy_date='2025-10-02'"
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            57
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT value_json FROM app_settings WHERE key='user-test'"
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            "true"
+        );
+        if legacy {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM legacy_upgrade_migration_history WHERE version=7"
+                )
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+                1
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn workspace_failure_rolls_back_ddl_and_restores_from_snapshot() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("promptdock.sqlite3");
+    let pool = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    let mut old = sqlx::migrate!("./migrations");
+    old.migrations.to_mut().retain(|m| m.version <= 3);
+    old.run(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO daily_copy_stats VALUES('2025-01-01',41);CREATE TABLE glossary(sentinel TEXT);").execute(&pool).await.unwrap();
+    pool.close().await;
+    std::fs::write(dir.path().join("backups"), "occupied").unwrap();
+    assert!(Database::connect_path(&path).await.is_err());
+    std::fs::rename(dir.path().join("backups"), dir.path().join("marker")).unwrap();
+    assert!(Database::connect_path(&path).await.is_err());
+    let backup = std::fs::read_dir(dir.path().join("backups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let restored = dir.path().join("restored.sqlite3");
+    std::fs::copy(backup, &restored).unwrap();
+    for file in [&path, &restored] {
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(file))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT max(version) FROM _sqlx_migrations")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT copy_count FROM daily_copy_stats")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            41
+        );
+        sqlx::query("ALTER TABLE glossary RENAME TO original_glossary")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert!(Database::connect_path(file).await.is_ok());
     }
 }

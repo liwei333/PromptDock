@@ -17,8 +17,6 @@ pub enum AppError {
     CategoryNotFound,
     #[error("分类名称已经存在")]
     CategoryExists,
-    #[error("便签已满，请先移除一条")]
-    PinLimitReached,
     #[error("{0}")]
     Conflict(String),
     #[error("数据格式无效")]
@@ -61,7 +59,6 @@ impl AppError {
             Self::NotFound(_) => "NOT_FOUND",
             Self::CategoryNotFound => "CATEGORY_NOT_FOUND",
             Self::CategoryExists => "CATEGORY_EXISTS",
-            Self::PinLimitReached => "PIN_LIMIT_REACHED",
             Self::Conflict(_) => "CONFLICT",
             Self::Serialization(_) => "SERIALIZATION_ERROR",
             Self::Native(_) => "NATIVE_ERROR",

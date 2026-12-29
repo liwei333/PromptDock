@@ -284,7 +284,7 @@ async fn migrates_0015_candidate_to_global_and_preserves_prompt_skill_and_checks
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(upgraded_checksums.len(), 18);
+    assert_eq!(upgraded_checksums.len(), 19);
     assert_eq!(&upgraded_checksums[..15], &checksums);
 }
 
