@@ -1,5 +1,7 @@
 # PromptDock · macOS / Windows 本地提示词管理 App — 开发交付包
 
+> Workspace V2 已更新工作台、便签、术语和使用统计。下文保留 V1 历史资料。新开发请参阅 [当前 PRD](PRD.md)、[确认原型](PromptDock-Workspace-V2.html) 和 [升级与恢复](WORKSPACE_V2_RECOVERY.md)。常用列表不再限制五条。
+
 **版本：V1.1（2026-10-13；跨平台修订 2026-10-14）** 　|　**平台：macOS 13+ / Windows 10/11 x64，个人单机离线使用**
 
 ## 包内文件与阅读顺序

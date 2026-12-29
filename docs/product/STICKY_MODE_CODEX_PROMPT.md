@@ -1,5 +1,7 @@
 # PromptDock V1.1 · 便签模式 Codex 增量开发指令
 
+> Workspace V2 已更新工作台、便签、术语和使用统计。下文保留 V1 历史资料。新开发请参阅 [当前 PRD](PRD.md)、[确认原型](PromptDock-Workspace-V2.html) 和 [升级与恢复](WORKSPACE_V2_RECOVERY.md)。常用列表不再限制五条。
+
 你是 PromptDock macOS 本地工具的技术负责人，请先核查当前仓库真实状态、已实现阶段和现有 SQLite migration。
 
 ## 前提材料

@@ -1,5 +1,7 @@
 # PromptDock — Codex 开发启动提示词与分阶段执行任务书
 
+> Workspace V2 已更新工作台、便签、术语和使用统计。下文保留 V1 历史资料。新开发请参阅 [当前 PRD](PRD.md)、[确认原型](PromptDock-Workspace-V2.html) 和 [升级与恢复](WORKSPACE_V2_RECOVERY.md)。常用列表不再限制五条。
+
 > **状态（2026-10-16）**：本文的 Prompt 主功能阶段 0、1、2、3、3B、4 已作为现有 V1.1.2 代码/发布历史完成，以下内容保留为 legacy 追溯与回归基线，不再作为新功能开工清单。不要重新初始化工程或重复执行“第一轮”。
 >
 > Skill Hub 使用独立任务书 [`CODEX_SKILL_HUB_TASKS.md`](CODEX_SKILL_HUB_TASKS.md)。当前 `feat/skill-hub-a1-registry` 只执行其中 Phase 0 + A1；A2 及以后仍需独立分支和明确授权。本文件出现的旧 macOS-only 文案受 `PRD.md` 的 2026-10-14 跨平台修订覆盖。

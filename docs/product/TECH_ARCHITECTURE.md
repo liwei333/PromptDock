@@ -1,5 +1,15 @@
 # PromptDock — 单机版技术架构与实施方案 V1.1
 
+## Workspace V2 增量合同
+
+保留 com.promptdock.local 与 app_data_dir/promptdock.sqlite3。已存在旧库在迁移前校验完整性并用 VACUUM INTO 创建独立快照。只识别已知 checksum 的旧分支 0007，原账本行另存至 legacy_upgrade_migration_history，正式 0007 与后续迁移在同一外层事务执行。历史脚本不可改。
+
+系统剪贴板成功后，以同一个本地时刻在事务内更新单条、daily_copy_stats 与 copy_events。事件只含 UUID、提示词 ID、毫秒时间、本地日期及 main / quick / sticky。usage_start 记录明细起点。内置词为离线资源，glossary 保存覆盖和自建词，rules 与 prompt_rules 保存复用关系。
+
+正式 JSON 写 version 3，读 version 1、2、3。备份在同一事务读取，替换须先写安全备份。合并时按事件 UUID 去重，同一稳定 ID 和日期的未知历史基数取较大值，已知事件取并集，禁止累加两个重叠快照。旧格式无逐次明细，不展开历史。
+
+下文既有主列表与图标栏合同继续适用于「提示词库」管理视图。入口及冲突交互以本节与更新的便签条款为准。
+
 > **V1.1.1 跨平台修订（2026-10-14）**：桌面发行目标扩展为 macOS 13+
 > （Apple Silicon / Intel）与 Windows 10/11 x64。共享 Vue、Rust、SQLite 与 Tauri
 > command 实现；平台专用原生代码必须使用条件编译隔离，并由各自原生 runner 构建验证。
@@ -35,7 +45,7 @@
 ```text
 ┌────────────────────────── macOS / Windows Desktop ─────────────────────────┐
 │  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐          │
-│  │ main（主工作台）  │  │ quick（快捷搜索） │  │ sticky（五槽便签）│          │
+│  │ main（主工作台）  │  │ quick（快捷搜索） │  │ sticky（滚动便签）│          │
 │  │ 搜索/列表/编辑/复制│  │ 平台全局热键/复制 │  │ 双密度/排序/复制   │          │
 │  └────────┬─────────┘  └────────┬─────────┘  └────────┬─────────┘          │
 │           └─────────────────────┼─────────────────────┘                    │
@@ -323,7 +333,7 @@ LIMIT :limit OFFSET :offset;
 - 传入前先对用户字符串转义 `\`、`%`、`_`，再包装成 `%escaped%`；使用 `.bind`，不要直接拼接 SQL 条件。
 - SQL 示例中 `:search_empty` 仅为语义展示；落地可用 SQLx 支持的 SQLite 占位符形式 `?`/绑定，多条件分支应有单元/集成测试。
 - 组合收藏/置顶/最近使用/分类过滤，分别构建预定义 SQL 条件/QueryBuilder，只从安全的枚举选择 ORDER BY；别把用户传入的 `sort` 当原始 SQL。
-- 主列表分页默认 100 条，可在前端追加加载；`quick` 最多 12 条和 `sticky` 最多 5 条分别使用受控独立查询。主工作台不存在单独的前三条置顶面板。
+- 主列表分页默认 100 条，可在前端追加加载；`quick` 最多 12 条和 `sticky` 不限条数分别使用受控独立查询。主工作台不存在单独的前三条置顶面板。
 - 中国语料无法仅依赖 SQLite FTS5 unicode61 实现自然中文分词；**V1 采用子串匹配**，数据量大时再考虑分词或 FTS 索引。标签的 `tags_json` 搜索可能匹配 JSON 转义文本，首版可接受，但测试中必须覆盖中文。
 
 ## 9. 主窗口、快捷搜索窗口与便签窗口、快捷键和单实例
@@ -334,7 +344,7 @@ LIMIT :limit OFFSET :offset;
 
 **`quick`**：Tauri 预创建、初始隐藏、约 680×520 的轻量窗口，渲染 `QuickWindow.vue`。对 `main` / `quick` / `sticky` 采用明确路由或 URL 查询参数标识，不复制应用与数据库。quick 只需查询、模板变量、复制与关闭能力。
 
-**`sticky`**：Tauri 预创建、初始隐藏的五槽位独立窗口，渲染 `StickyWindow.vue`。默认舒适模式为 420×695 逻辑像素，精简模式为 340×270 逻辑像素；只允许在两档间切换，`resizable=false`，不接受任意缩放。它与 `main`、`quick` 共享 Rust IPC 和同一个 `SqlitePool`，详细契约见第 17 章。
+**`sticky`**：Tauri 预创建、初始隐藏的滚动独立窗口，渲染 `StickyWindow.vue`。默认舒适模式为 420×695 逻辑像素，精简模式为 340×270 逻辑像素；只允许在两档间切换，`resizable=false`，不接受任意缩放。它与 `main`、`quick` 共享 Rust IPC 和同一个 `SqlitePool`，详细契约见第 17 章。
 
 快捷窗出场：Rust shortcut handler 收到平台全局热键（macOS `Option+Space`；Windows `Ctrl+Alt+Space`）后显示并聚焦已有 `quick` 窗口；携带 prompt ID 的显示请求可发送 `quick-select-prompt` 让 Vue 读取指定提示词。当前没有通用 reopen/focus 重载监听，也不应把重新显示误记为已完成全量刷新。前台激活必须分别依照 Tauri 当前 macOS/Windows API 实测并采用最少的原生调整；**不得未经验证假定失焦背景时 set_focus 必然成功**。
 
@@ -386,7 +396,7 @@ LIMIT :limit OFFSET :offset;
 - Rust 原生文件对话框选择目录和文件名，用户取消直接返回 `{cancelled:true}`。
 - 同一个数据库事务/一致性只读快照获取全部 prompt + category 数据，构建 UTF-8 JSON。
 - 写到用户选择目录下的 `.tmp` 文件，写入完成/同步后原子 rename（注意跨磁盘或覆盖已存在文件的差异）；遇错误清理临时文件，保留旧文件。
-- **绝不**直接在 WAL 运行中 `cp promptdock.sqlite3` 当备份。如果未来需要 SQLite 文件级备份，使用 SQLite Online Backup API 或 `VACUUM INTO`，并经测试验证恢复。
+- **绝不**直接在 WAL 运行中 `cp promptdock.sqlite3` 当备份。V2 升级前使用 `VACUUM INTO` 并校验快照，恢复流程见 [本机升级与恢复](WORKSPACE_V2_RECOVERY.md)。
 
 ### 10.3 导入安全链路
 
@@ -542,7 +552,7 @@ pnpm tauri build
 ```text
 main (普通管理窗口，1360×860) ──────────────┐
 quick (全局快捷搜索，680×520，默认隐藏) ──┼── Rust IPC ── 单例 SqlitePool ── promptdock.sqlite3
-sticky (五槽位便签，舒适 420×695 / 精简 340×270，默认隐藏) ──┘
+sticky (滚动便签，舒适 420×695 / 精简 340×270，默认隐藏) ──┘
                    │
                    └─ copy service ── OS Clipboard (macOS / Windows)
 ```
@@ -551,26 +561,26 @@ sticky (五槽位便签，舒适 420×695 / 精简 340×270，默认隐藏) ─�
 
 应用生命周期：`sticky` 点击 × 只执行 `hide()`；macOS Dock/应用菜单与 Windows 应用菜单提供「打开/隐藏便签」「打开主窗口」「退出」。主窗口关闭但便签还显示时，不能使进程终止。首次运行便签隐藏，后续恢复用户明确选择的可见状态；异常启动应有可靠的主窗口入口。
 
-**按钮/拖动**：窗口顶部不含按钮的区域使用 Tauri 官方 `data-tauri-drag-region` 或 `getCurrentWindow().startDragging()`，依项目权限控制，不能用 HTML 模拟拖动当成 native。标题栏操作固定为密度直接切换、通用完整窗口动作、收起；底部固定为「排序」和「始终置顶」，不实现通用底部管理入口或便签设置齿轮/对话框。始终置顶通过受控 Rust IPC 调用原生窗口能力。确保 `sticky` 仅拥有必要的 window/clipboard/IPC 权限，不开放文件系统或任意 SQL 权限。
+**按钮/拖动**　标题栏非按钮区域负责拖动，页签切换常用、全部和术语。底部提供管理、主窗排序、统计与原生置顶。权限不含任意 SQL 或文件系统。
 
 **位置契约与实现状态（截至 2026-10-15）**：PRD 的目标契约是在拖动结束（或经合理节流）持久化逻辑坐标与显示器/缩放信息，恢复时按显示器工作区 `workArea` 夹紧，原显示器被移除时显式回退到主显示器的安全位置，不遮挡 macOS 菜单栏/Dock 或 Windows 任务栏。
 
 当前实现仍有一项本 UI 控件任务未交付的既有 P1 差距：Rust handler 在每个 `WindowEvent::Moved` 上都启动一次持久化，没有节流或移动结束判定；采集的是 `outer_position()` 物理坐标。configure/restore 路径优先匹配已保存显示器，否则使用 `current_monitor()`，没有显式主显示器回退；夹紧基于 monitor 的完整 `position()` / `size()` 边界，而非 `workArea`。`get_sticky_settings` 只返回已持久化并反序列化的原始坐标、密度与置顶字段，不夹紧、移动或改写窗口状态。因此 AT-23 的位置恢复/多屏原生行为必须分别标为 `UNVERIFIED_MACOS_RUNTIME` / `UNVERIFIED_WINDOWS_RUNTIME`，未经对应平台实测不得记为 PASS。
 
-### 17.2 SQLite migration 002 — 顺序在库内，而不是使用次数
+### 17.2 SQLite 0020 与历史 0002
 
-**维持现有 `reference/schema.sql` 作为 migration 001 的基线，再应用 `reference/002_sticky_mode.sql`**；不要将已经含 pin_order 的全新表同时执行 ALTER，避免重复列错误。
+已发布的 0002 保持不动，0020 在事务中更新约束，最终顺序列与索引如下。
 
 ```sql
 ALTER TABLE prompts ADD COLUMN pin_order INTEGER
-  CHECK (pin_order IS NULL OR pin_order BETWEEN 1 AND 5);
+  CHECK (pin_order IS NULL OR pin_order > 0);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_prompts_pin_order_unique
   ON prompts(pin_order) WHERE pin_order IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_prompts_mini_list
   ON prompts(is_pinned, pin_order);
 ```
 
-已有置顶（如果是 V1.0 数据库）第一次升级时按原逻辑 `copy_count DESC, updated_at DESC, id ASC` **只生成一次**初始顺序；前五条设 `pin_order = 1..5`，其他旧版置顶保持原记录与 `is_pinned`，但 `pin_order = NULL`，须可从主库「待整理旧置顶」清单手动处理；无论如何不得删除正文。
+原有非空序号保持不动。已置顶而缺少序号的记录按原有使用次数、更新时间和 ID 一次性补在末尾。恢复 0019 归档的溢出项。
 
 Rust 不允许从 UI 直接执行字符串形式 SQL；实现 transaction `BEGIN IMMEDIATE` 语义完成 `pin_order` 排序、置顶、取消置顶。因为有部分唯一索引，交换两条顺序必须先将受影响序号清空，再依次赋新序号，统一事务提交；任何一步失败整笔回滚。
 
@@ -578,14 +588,14 @@ Rust 不允许从 UI 直接执行字符串形式 SQL；实现 transaction `BEGIN
 
 | 命令 | 参数 | 返回 | 规则 |
 |---|---|---|---|
-| `list_sticky_prompts` | 无 | `Prompt[]` | SQL `WHERE is_pinned=1 AND pin_order BETWEEN 1 AND 5 ORDER BY pin_order ASC`；返回完整提示词，最多五条 |
-| `set_pinned` | `{id,value:boolean}` | `Prompt` | 与第 6 章共用同一命令；置顶时单事务验证 <5 位空余并分配有序位置，取消时清空并紧凑编号 |
-| `reorder_sticky_prompts` | `{orderedIds:string[]}` | `Prompt[]` | 验证与当前置顶 ID 集合完全一致，无重复且 0..5 个；单事务重编 1..N |
+| `list_sticky_prompts` | 无 | `Prompt[]` | SQL `WHERE is_pinned=1 AND pin_order > 0 ORDER BY pin_order ASC`；返回完整提示词，不限条数 |
+| `set_pinned` | `{id,value:boolean}` | `Prompt` | 与第 6 章共用同一命令；置顶时单事务按最大序号追加，取消时清空并紧凑编号 |
+| `reorder_sticky_prompts` | `{orderedIds:string[]}` | `Prompt[]` | 验证与当前置顶 ID 集合完全一致，无重复；单事务重编 1..N |
 | `get_sticky_settings` | 无 | `{visible,alwaysOnTop,density,x,y,monitorName,scaleFactor}` | 返回持久化后反序列化的原始位置、密度与置顶字段；`density` 为 `"comfortable" \| "compact"`，旧设置缺失时默认 `"comfortable"`；getter 不移动窗口或夹紧坐标 |
 | `set_sticky_settings` | `{settings:{alwaysOnTop?,density?}}` | `StickySettings` | 只接受白名单字段；`density` 仅允许 `"comfortable"` / `"compact"`，原生尺寸应用成功后持久化 |
 | `enter_sticky_mode` | 无 | `{mode:"sticky"}` | 配置并显示既有 `sticky` 窗口，不重复创建 |
-| `enter_main_mode` | `{intent?:"manage-sticky"}` | `{mode:"main"}` | 无 intent 时仅执行通用完整窗口切换；排序入口携带类型化 intent |
-| `peek_main_intent` | 无 | `{id:number,intent:"manage-sticky"} \| null` | 非破坏性读取，读取或 IPC 响应失败不清除 |
+| `enter_main_mode` | `{intent?:"manage-sticky" \| "usage"}` | `{mode:"main"}` | 无 intent 时仅执行通用完整窗口切换；排序入口携带类型化 intent |
+| `peek_main_intent` | 无 | `{id:number,intent:"manage-sticky" \| "usage"} \| null` | 非破坏性读取，读取或 IPC 响应失败不清除 |
 | `ack_main_intent` | `{id:number}` | `{acknowledged:boolean}` | 只清除 ID 与当前槽位匹配的 intent；旧 ID 不得清除新请求 |
 | `hide_sticky_window` | 无 | `{hidden:true}` | 仅收起，无退出进程 |
 
@@ -597,9 +607,9 @@ Rust 不允许从 UI 直接执行字符串形式 SQL；实现 transaction `BEGIN
 
 `MainWindow` 在 mount 与每次 focus 时都先发起 intent 检查，不等待提示词 store 加载；检查采用 single-flight 加一次排队重查，避免并发 focus 丢失请求。收到 `manage-sticky` 后，若无冲突就幂等打开既有 `StickyManagerDialog`；若已有编辑、快捷面板、运行信息、分类管理、导入文件选择/预览等工作，则保留现有界面并排队，在阻塞界面关闭后打开。对话框已经打开时重复意图不叠加第二层；对话框须能接收稍后完成的置顶提示词 hydration。该机制不宣称或实现持久化导航状态。
 
-既有 `set_pinned` 命令负责置顶/取消置顶并保持向后兼容（以前无 `pin_order` 的调用不能出现两个不同真值源）。不要两边分别维护一套 pin 状态 API。管理排序、取消置顶、编辑删除后，Rust 发轻量 `prompts-changed` 事件；`main` 和 `sticky` 当前监听它并重新查询 SQLite，事件只传变更类型和 ID，不广播正文。`quick` 目前未监听该事件，也没有通用 reopen/focus 刷新；如验收要求跨窗口变更立即出现在 quick，这是既有实现差距。
+既有 `set_pinned` 命令负责置顶/取消置顶并保持向后兼容（以前无 `pin_order` 的调用不能出现两个不同真值源）。不要两边分别维护一套 pin 状态 API。管理排序、取消置顶、编辑删除后，Rust 发轻量 `prompts-changed` 事件；`main` 和 `sticky` 当前监听它并重新查询 SQLite，事件只传变更类型和 ID，不广播正文。`quick` 同样监听该事件并刷新。
 
-`sticky` 直接按 `list_sticky_prompts` 的 `pin_order` 顺序展示最多五条。主工作台不额外截取或展示“前三条”置顶面板，复制次数不会改变五条手工顺序。
+`sticky` 直接按 `list_sticky_prompts` 的 `pin_order` 顺序展示全部常用项。主工作台不额外截取或展示“前三条”置顶面板，复制次数不会改变手工顺序。
 
 ### 17.4 复制与模板复用
 
@@ -609,7 +619,7 @@ sticky row click(id)
   ├─ no {{variables}} → Tauri clipboard.writeText(fullBody)
   │      ├─ success → record_successful_copy → toast/check; sticky stays open
   │      └─ fail → error banner; no count change; sticky stays open
-  └─ has {{variables}} → open existing QuickWindow variable form
+  └─ has {{variables}} → open sticky variable form
             ├─ incomplete → no write clipboard
             └─ completed → literal replacement → clipboard.writeText → count
 ```
@@ -619,7 +629,7 @@ sticky row click(id)
 ### 17.5 测试与发布门槛
 
 - Rust：0/1/5 置顶、添加第 6 条、重复置顶、删除中间位置、重排并发、rollback、migration 001→002、旧版 >5 条迁移保留正文；密度默认值/白名单/原生尺寸回滚；intent 的非破坏 peek、匹配/过期 ack、转换失败回滚与固定锁顺序。
-- Vue：两档都固定五槽位、舒适/精简行内容差异、目标态按钮文案/图标、设置就绪保护、少于 5 个空位、超长标题截断、模板入口、成功/失败 Toast、读屏名称；排序 intent 在主窗口直接打开或模态安全排队，并兼容置顶数据稍后加载；ack 响应丢失后在下一次 focus 重试 peek，覆盖同一信封幂等重开/重 ack 与槽位已空两种结果。
+- Vue：两档都支持滚动、舒适/精简行内容差异、目标态按钮文案/图标、设置就绪保护、空列表引导、超长标题截断、模板入口、成功/失败 Toast、读屏名称；排序 intent 在主窗口直接打开或模态安全排队，并兼容置顶数据稍后加载；ack 响应丢失后在下一次 focus 重试 peek，覆盖同一信封幂等重开/重 ack 与槽位已空两种结果。
 - macOS / Windows 原生：两平台分别验证窗口独立于 main、关闭 main 不杀 sticky、420×695 / 340×270 精确切换且不可任意缩放、密度跨重启恢复、置顶开关，以及 Safari/VS Code 或 Edge/VS Code 的手工粘贴。AT-23 的逻辑坐标、`workArea` 夹紧、显式主屏回退与多屏断开恢复当前为 P1 实现差距；未测平台分别记为 `UNVERIFIED_MACOS_RUNTIME` / `UNVERIFIED_WINDOWS_RUNTIME`，不得 PASS。
 - 录制/截图可遮挡个人提示词正文。HTML 原型只能证明视觉与 JS 模拟，不能代替上述系统级验收。
 
@@ -731,7 +741,7 @@ A1 使用独立且窄的 command；名称可以在实现时按现有 snake_case 
 
 - 复制已验证 library path 直接调用系统 clipboard `writeText(path)`。它不是“使用 Prompt”，不得调用 `record_successful_copy`、修改 daily stats 或写 usage 事件；失败返回可见错误并保留只读可选择路径。
 - 既有 JSON backup v2 的 schema 和导入/替换含义保持 Prompt/Category 领域。A1 明确**不**把外部 Skill 文件或可重建 `sh_*` registry index 混入该 JSON，也不悄悄改变 backup 版本。
-- `commit_import_backup` 的 replace 只替换既有 Prompt/Category 范围；不得 `DROP`/`DELETE sh_*`、更改中央目录或删除 Skill 文件。后续 A2 如提供 Skill Hub 备份/导入，必须设计独立格式、preview/commit/rollback 和用户确认。
+- `commit_import_backup` 的 replace 替换 Prompt、Category 及相应的工作台历史和关联，V3 还原术语与规则；不得 `DROP`/`DELETE sh_*`、更改中央目录或删除 Skill 文件。后续 A2 如提供 Skill Hub 备份/导入，必须设计独立格式、preview/commit/rollback 和用户确认。
 - Skill Hub 扫描失败不能影响 Prompt CRUD、复制、quick、sticky 或 backup；Prompt replace 失败也不能损坏 `sh_*` 索引。
 
 ### 18.7 后续架构门禁
