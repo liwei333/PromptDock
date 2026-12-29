@@ -2,6 +2,11 @@
 
 All notable changes to PromptDock are documented in this file.
 
+## [2.0.1]
+
+- Added 28 design glossary entries for precise UI feedback, with English terms,
+  colloquial search phrases, distinctions, and reusable examples.
+
 ## [1.1.2] - 2026-10-16
 
 ### Added

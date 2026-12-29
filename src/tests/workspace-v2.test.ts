@@ -5,7 +5,7 @@ import { usePromptStore } from "@/stores/promptStore";
 import Workspace from "@/features/workspace/Workspace.vue";
 import Stats from "@/features/workspace/Stats.vue";
 import StickyWindow from "@/windows/StickyWindow.vue";
-import { lookup } from "@/features/workspace/model";
+import { lookup, readTerms } from "@/features/workspace/model";
 import terms from "@/features/workspace/terms.json";
 import { summarize, type Usage } from "@/features/workspace/usage";
 import type { Prompt } from "@/types/prompt";
@@ -56,8 +56,9 @@ beforeEach(() => {
     throw Error(cmd);
   });
 });
-it("ships exactly 32 separate unstarred terms, matching Chinese, English and colloquial queries", () => {
-  expect(terms).toHaveLength(32);
+it("ships 60 separate unstarred terms, matching Chinese, English and colloquial queries", () => {
+  expect(terms).toHaveLength(60);
+  expect(new Set(terms.map((x) => x.id)).size).toBe(60);
   expect(terms.some((x) => x.fav)).toBe(false);
   expect(new Set(terms.map((x) => x.role)).size).toBe(4);
   expect(
@@ -67,6 +68,34 @@ it("ships exactly 32 separate unstarred terms, matching Chinese, English and col
   ).toEqual(["乐观锁", "并发冲突"]);
   expect(lookup(terms, "optimistic locking", "全部")[0].name).toBe("乐观锁");
   expect(lookup(terms, "微服务", "全部")[0].name).toBe("微服务");
+});
+it("finds UI design terms from English, symptoms, and colloquial feedback", () => {
+  const designTerms = lookup(terms, "", "设计");
+  expect(designTerms).toHaveLength(36);
+  for (const [query, match] of [
+    ["明明居中却看着偏", "光学对齐"],
+    ["文字贴边", "内边距"],
+    ["窗口一窄就挤", "响应式断点"],
+    ["Tab看不出选到哪", "键盘焦点"],
+    ["加载后页面跳一下", "布局偏移"],
+    ["Tabular Numerals", "等宽数字"],
+  ]) {
+    expect(lookup(terms, query, "设计")[0]?.name, query).toBe(match);
+  }
+});
+it("keeps a saved example and favorite for a pre-existing design term", async () => {
+  const saved = {
+    ...terms.find((term) => term.id === "builtin-16")!,
+    line: "我的视觉层级例句",
+    fav: true,
+  };
+  invoke.mockResolvedValueOnce([saved]);
+  const catalog = await readTerms();
+  expect(catalog).toHaveLength(60);
+  expect(lookup(catalog, "视觉层级", "收藏")).toEqual([saved]);
+  expect(lookup(catalog, "内边距", "设计")[0]?.id).toBe(
+    "builtin-design-padding",
+  );
 });
 it("assembles the visible text once, inserts and removes an edited term, and counts only complete copies", async () => {
   const w = mount(Workspace);
