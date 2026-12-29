@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod domain;
+pub mod glossary;
 pub mod menu;
 pub mod repositories;
 pub mod services;

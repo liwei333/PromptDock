@@ -142,11 +142,26 @@ async function loadAll() {
       windowError.value = "无法读取全部提示词";
   }
 }
+let termsRequest = 0;
 async function loadTerms() {
+  const request = ++termsRequest;
   try {
-    words.value = await readTerms();
+    const latest = await readTerms();
+    if (disposed || request !== termsRequest) return;
+    words.value = latest;
+    const selected = term.value;
+    const changed = selected && latest.find((item) => item.id === selected.id);
+    if (selected && changed) {
+      if (line.value === selected.line) line.value = changed.line;
+      term.value = changed;
+    }
   } catch (e) {
-    windowError.value = message(e);
+    if (!disposed && request === termsRequest) windowError.value = message(e);
+  }
+}
+function refreshVisibleTerms() {
+  if (dictionary.value && document.visibilityState === "visible") {
+    void loadTerms();
   }
 }
 function switchTo(t: string) {
@@ -480,6 +495,8 @@ async function startPromptsListener(): Promise<void> {
 }
 
 onMounted(() => {
+  window.addEventListener("focus", refreshVisibleTerms);
+  document.addEventListener("visibilitychange", refreshVisibleTerms);
   if ("__TAURI_INTERNALS__" in window) {
     void startPromptsListener();
     void initializeSettings();
@@ -512,6 +529,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  window.removeEventListener("focus", refreshVisibleTerms);
+  document.removeEventListener("visibilitychange", refreshVisibleTerms);
   copyRequest += 1;
   loadRequest += 1;
   settingsRequest += 1;

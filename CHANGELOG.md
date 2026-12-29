@@ -2,6 +2,11 @@
 
 All notable changes to PromptDock are documented in this file.
 
+## [2.0.2]
+
+- Added a local glossary CLI with search, batch creation, and field updates.
+- Refresh the desktop glossary after changes from another process.
+
 ## [2.0.1]
 
 - Added 28 design glossary entries for precise UI feedback, with English terms,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Plus, Copy, Star } from "lucide-vue-next";
 import PdDialog from "@/components/ui/PdDialog.vue";
@@ -16,6 +17,7 @@ const terms = ref<Term[]>([]),
   id = ref(""),
   line = ref("");
 const draft = ref<Term>(),
+  draftPrevious = ref<Term>(),
   error = ref(""),
   busy = ref(false);
 const fields = {
@@ -31,22 +33,66 @@ const word = computed(
   () => rows.value.find((t) => t.id === id.value) ?? rows.value[0],
 );
 watch(
-  () => word.value?.id,
-  () => {
-    const t = word.value;
-    line.value =
-      props.picked.find((x) => x.id === t?.id)?.line ?? t?.line ?? "";
+  [() => word.value?.id, () => word.value?.line],
+  ([selected], [oldId, oldLine]) => {
+    if (selected !== oldId || line.value === oldLine) {
+      line.value =
+        props.picked.find((x) => x.id === selected)?.line ??
+        word.value?.line ??
+        "";
+    }
   },
 );
-onMounted(async () => {
+let disposed = false;
+let reading = false;
+let revision = 0;
+let refreshTimer: number;
+let stopWindowFocus: (() => void) | undefined;
+async function refresh(reportError = false) {
+  if (disposed || reading || busy.value) return;
+  reading = true;
+  const request = revision;
   try {
-    terms.value = await readTerms();
+    const next = await readTerms();
+    if (!disposed && revision === request) terms.value = next;
   } catch (e) {
-    emit("notice", message(e), true);
+    if (!disposed && reportError) emit("notice", message(e), true);
+  } finally {
+    reading = false;
   }
+}
+function refreshOnReturn() {
+  void refresh();
+}
+onMounted(() => {
+  void refresh(true);
+  window.addEventListener("focus", refreshOnReturn);
+  document.addEventListener("visibilitychange", refreshOnReturn);
+  refreshTimer = window.setInterval(refreshOnReturn, 1500);
+  if ("__TAURI_INTERNALS__" in window) {
+    void getCurrentWindow()
+      .onFocusChanged(({ payload: focused }) => {
+        if (focused) refreshOnReturn();
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopWindowFocus = unlisten;
+      })
+      .catch(() => {
+        // DOM events and the interval still refresh the mounted glossary.
+      });
+  }
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  window.removeEventListener("focus", refreshOnReturn);
+  document.removeEventListener("visibilitychange", refreshOnReturn);
+  window.clearInterval(refreshTimer);
+  stopWindowFocus?.();
 });
 function edit(t?: Term) {
   error.value = "";
+  draftPrevious.value = t && { ...t };
   draft.value = t
     ? { ...t }
     : {
@@ -72,9 +118,12 @@ async function save(t: Term) {
     error.value = "此分类已有同名术语";
     return;
   }
+  const editing = draft.value?.id === t.id;
+  const previous = editing ? draftPrevious.value : word.value;
   busy.value = true;
+  revision++;
   try {
-    await invoke("save_term", { term: next });
+    await invoke("save_term", { term: next, previous: previous ?? null });
     const idx = terms.value.findIndex((x) => x.id === t.id);
     if (idx < 0) terms.value.unshift(next);
     else terms.value[idx] = next;

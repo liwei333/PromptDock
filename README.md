@@ -44,6 +44,10 @@ Windows。它使用 Vue 3 + TypeScript 构建界面，Tauri 2 提供原生窗口
 - JSON 导出、导入预览、合并或替换；替换前自动创建安全备份
 - 首次启动只创建 6 个默认分类，不写入示例提示词
 
+## 术语命令行
+
+`promptdock-cli` 支持搜索术语、批量新增和按 ID 修改指定字段，写入后桌面术语页会重新读取。参见[命令示例与输入格式](docs/product/TERMINOLOGY_CLI.md)。
+
 ## 系统要求与安装
 
 ### macOS

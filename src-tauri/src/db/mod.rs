@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 
 use chrono::Utc;
 use sqlx::{
-    SqlitePool,
+    Connection, SqliteConnection, SqlitePool,
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
@@ -11,6 +11,44 @@ use sqlx::{
 use crate::domain::errors::AppError;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+pub async fn open_existing_glossary(
+    path: &Path,
+    read_only: bool,
+) -> Result<SqliteConnection, AppError> {
+    if !path.is_file() {
+        return Err(AppError::Validation(
+            "找不到 PromptDock 数据库。请先打开桌面应用，或用 --db 指定现有数据库".into(),
+        ));
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(read_only)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT count(*) = 2 FROM sqlite_schema WHERE type='table' AND name IN ('_sqlx_migrations','glossary')",
+    )
+    .fetch_one(&mut connection)
+    .await?;
+    let migration = MIGRATOR.iter().find(|migration| migration.version == 20);
+    if migrated && let Some(migration) = migration {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 20 AND success AND checksum = ?)",
+        )
+        .bind(migration.checksum.as_ref())
+        .fetch_one(&mut connection)
+        .await?;
+        if valid {
+            return Ok(connection);
+        }
+    }
+    Err(AppError::Validation(
+        "数据库没有兼容的术语表。请先用 PromptDock V2 打开并升级数据库".into(),
+    ))
+}
 
 const DEFAULT_CATEGORIES: [(&str, &str, &str, &str); 6] = [
     (

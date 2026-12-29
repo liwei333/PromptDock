@@ -6,35 +6,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection};
 use tauri::{AppHandle, Emitter, State};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Term {
-    pub id: String,
-    pub role: String,
-    pub name: String,
-    pub en: String,
-    pub keys: String,
-    pub def: String,
-    pub diff: String,
-    pub line: String,
-    pub fav: bool,
-}
-impl Term {
-    pub fn validate(&self) -> Result<(), AppError> {
-        if !matches!(self.role.as_str(), "前端" | "后端" | "设计" | "产品")
-            || [&self.id, &self.name, &self.def, &self.line]
-                .iter()
-                .any(|v| v.trim().is_empty())
-            || self.name.chars().count() > 80
-            || self.id.len() > 100
-            || serde_json::to_vec(self)?.len() > 64000
-        {
-            return Err(AppError::Validation(
-                "请检查术语名称、分类、释义和例句".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+pub use crate::glossary::{Term, store_term, terms};
+
 #[derive(Clone, Debug, Serialize, Deserialize, FromRow, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -73,14 +46,6 @@ impl History {
         })
     }
 }
-pub async fn terms(c: &mut SqliteConnection) -> Result<Vec<Term>, AppError> {
-    sqlx::query_scalar::<_, String>("SELECT entry FROM glossary ORDER BY rowid")
-        .fetch_all(c)
-        .await?
-        .iter()
-        .map(|s| Ok(serde_json::from_str(s)?))
-        .collect()
-}
 #[tauri::command]
 pub async fn list_terms(state: State<'_, AppState>) -> Result<Vec<Term>, ErrorPayload> {
     let mut c = state
@@ -91,30 +56,21 @@ pub async fn list_terms(state: State<'_, AppState>) -> Result<Vec<Term>, ErrorPa
         .map_err(AppError::from)?;
     Ok(terms(&mut c).await?)
 }
-pub async fn store_term(c: &mut SqliteConnection, term: &Term) -> Result<(), AppError> {
-    term.validate()?;
-    sqlx::query(
-        "INSERT INTO glossary VALUES(?,?) ON CONFLICT(id) DO UPDATE SET entry=excluded.entry",
-    )
-    .bind(&term.id)
-    .bind(serde_json::to_string(term)?)
-    .execute(c)
-    .await?;
-    Ok(())
-}
 #[tauri::command]
 pub async fn save_term(
     app: AppHandle,
     state: State<'_, AppState>,
     term: Term,
+    previous: Option<Term>,
 ) -> Result<(), ErrorPayload> {
-    let mut c = state
+    let mut tx = state
         .database
         .pool()
-        .acquire()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(AppError::from)?;
-    store_term(&mut c, &term).await?;
+    crate::glossary::save_from_desktop(&mut tx, &term, previous.as_ref()).await?;
+    tx.commit().await.map_err(AppError::from)?;
     let _ = app.emit("terms-changed", ());
     Ok(())
 }

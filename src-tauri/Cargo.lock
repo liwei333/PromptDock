@@ -3176,12 +3176,13 @@ dependencies = [
 
 [[package]]
 name = "promptdock"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
  "core-foundation",
+ "dirs",
  "libc",
  "objc2-app-kit",
  "rustix",
@@ -3199,6 +3200,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-normalization",
  "uuid",
  "windows-sys 0.61.2",
 ]

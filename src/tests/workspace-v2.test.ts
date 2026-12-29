@@ -3,6 +3,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { usePromptStore } from "@/stores/promptStore";
 import Workspace from "@/features/workspace/Workspace.vue";
+import Glossary from "@/features/workspace/Glossary.vue";
 import Stats from "@/features/workspace/Stats.vue";
 import StickyWindow from "@/windows/StickyWindow.vue";
 import { lookup, readTerms } from "@/features/workspace/model";
@@ -96,6 +97,47 @@ it("keeps a saved example and favorite for a pre-existing design term", async ()
   expect(lookup(catalog, "内边距", "设计")[0]?.id).toBe(
     "builtin-design-padding",
   );
+});
+it("sees CLI changes on return to an open glossary and preserves in-progress text", async () => {
+  const item = {
+    ...terms[0],
+    id: "cli-term",
+    role: "设计",
+    name: "跨窗口刷新",
+    line: "CLI 写入的例句",
+  };
+  let externalTerms: (typeof item)[] = [];
+  invoke.mockImplementation(async (command) => {
+    if (command === "list_terms") return externalTerms;
+    throw Error(command);
+  });
+  const page = mount(Glossary, { props: { picked: [] } });
+  try {
+    await flushPromises();
+    await page.get('input[type="search"]').setValue(item.name);
+    expect(
+      page.findAll(".termRow").some((row) => row.text().includes(item.name)),
+    ).toBe(false);
+    externalTerms = [item];
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(page.get(".detail h1").text()).toBe(item.name);
+    const line = page.get<HTMLTextAreaElement>('[aria-label="本次例句"]');
+    expect(line.element.value).toBe(item.line);
+
+    externalTerms = [{ ...item, line: "CLI 二次修改" }];
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(line.element.value).toBe("CLI 二次修改");
+
+    await line.setValue("本次临时例句");
+    externalTerms = [{ ...item, line: "CLI 三次修改" }];
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(line.element.value).toBe("本次临时例句");
+  } finally {
+    page.unmount();
+  }
 });
 it("assembles the visible text once, inserts and removes an edited term, and counts only complete copies", async () => {
   const w = mount(Workspace);
