@@ -11,7 +11,7 @@ import type { Prompt } from "@/types/prompt";
 
 const props = defineProps<{ prompts: Prompt[] }>();
 const emit = defineEmits<{ close: []; changed: [] }>();
-const rows = ref([...props.prompts].slice(0, 5));
+const rows = ref([...props.prompts]);
 const locallyDirty = ref(false);
 const saving = ref(false);
 const removingId = ref<string | null>(null);
@@ -20,7 +20,7 @@ const error = ref("");
 watch(
   () => props.prompts,
   (prompts) => {
-    if (!locallyDirty.value) rows.value = [...prompts].slice(0, 5);
+    if (!locallyDirty.value) rows.value = [...prompts];
   },
 );
 
@@ -71,7 +71,7 @@ async function remove(prompt: Prompt): Promise<void> {
   <PdDialog
     :open="true"
     class="sticky-manager"
-    title="管理五个固定槽位"
+    title="管理置顶"
     description="顺序会持久保存；复制次数变化不会改变这里的位置"
     close-label="关闭便签管理"
     :close-on-outside="!saving && !removingId"
@@ -110,14 +110,7 @@ async function remove(prompt: Prompt): Promise<void> {
           移除
         </PdButton>
       </div>
-      <div
-        v-for="index in 5 - rows.length"
-        :key="'empty-' + index"
-        class="manager-empty"
-      >
-        <span>{{ String(rows.length + index).padStart(2, "0") }}</span>
-        <span>空位</span>
-      </div>
+      <p v-if="!rows.length">暂无置顶提示词</p>
     </div>
     <PdStatusMessage v-if="error" tone="danger" :message="error" />
 

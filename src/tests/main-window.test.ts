@@ -151,6 +151,8 @@ async function mountMainWindow(
     },
   });
   await flushPromises();
+  await wrapper.get(".sidefoot .note").trigger("click");
+  await flushPromises();
   return wrapper;
 }
 
@@ -332,12 +334,12 @@ describe("MainWindow V3 workbench", () => {
       expect(cards.get('[data-test="stat-total"]').text()).toContain("27");
       expect(cards.get('[data-test="stat-today"]').text()).toContain("8");
       expect(cards.get('[data-test="stat-favorites"]').text()).toContain("11");
-      expect(cards.get('[data-test="stat-pinned"]').text()).toContain("3/5");
+      expect(cards.get('[data-test="stat-pinned"]').text()).toContain("3 条");
       expect(cards.findAll("article svg")).toHaveLength(0);
       expect(cards.find("article button").exists()).toBe(false);
       expect(
         cards.get('[data-test="stat-pinned"] strong').attributes("aria-label"),
-      ).toContain("3/5");
+      ).toContain("3 条");
       expect(cards.findAll('[data-test="pin-capacity-segment"]')).toHaveLength(
         0,
       );

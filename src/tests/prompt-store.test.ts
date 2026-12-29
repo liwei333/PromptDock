@@ -116,6 +116,7 @@ describe("prompt store load ordering", () => {
       expect.objectContaining({ search: "new", limit: 200 }),
     );
 
+    promptApi.list.mockResolvedValueOnce({ items: [], total: 2 });
     newPage.resolve({ items: [newPrompt], total: 2 });
     await newerLoad;
     expect(store.prompts).toEqual([newPrompt]);

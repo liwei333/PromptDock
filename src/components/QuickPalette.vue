@@ -13,6 +13,7 @@ import {
 
 import { promptApi, windowApi } from "@/api/commands";
 import { inspectTemplateVariables } from "@/composables/useTemplateVariables";
+import { appendRequirements } from "@/features/workspace/model";
 import { copyPromptText } from "@/services/clipboard";
 import type { Prompt } from "@/types/prompt";
 import TemplateVariablesPanel from "@/components/TemplateVariablesPanel.vue";
@@ -176,7 +177,18 @@ async function activate(
   }
   copyingId.value = prompt.id;
   try {
-    await copyPromptText({ id: prompt.id, text: prompt.body });
+    const result = await copyPromptText({
+      id: prompt.id,
+      text: appendRequirements(prompt.body, prompt.rules),
+      source: "quick",
+    });
+    if (result?.status === "copied-with-stats-error") {
+      if (!disposed && sequence === activationSequence) {
+        error.value = "已复制，统计更新失败";
+        copyingId.value = null;
+      }
+      return;
+    }
   } catch (reason) {
     if (!disposed && sequence === activationSequence) {
       error.value =
@@ -306,8 +318,30 @@ async function startSelectListener(): Promise<void> {
   }
 }
 
+let stopChanges: (() => void) | undefined;
 onMounted(() => {
-  if ("__TAURI_INTERNALS__" in window) void startSelectListener();
+  if ("__TAURI_INTERNALS__" in window) {
+    void startSelectListener();
+    if (!props.embedded)
+      void listen("prompts-changed", async () => {
+        await load();
+        const p = templatePrompt.value;
+        if (p)
+          try {
+            const updated = await promptApi.get(p.id);
+            if (p === templatePrompt.value) templatePrompt.value = updated;
+          } catch {
+            if (p === templatePrompt.value) cancelTemplate();
+          }
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else stopChanges = fn;
+        })
+        .catch(() => {
+          error.value = "无法监听提示词更新";
+        });
+  }
   void load();
   void nextTick(() => input.value?.focus());
 });
@@ -317,6 +351,7 @@ onBeforeUnmount(() => {
   selectRequest += 1;
   invalidateActivation();
   stopSelectListener?.();
+  stopChanges?.();
 });
 </script>
 
@@ -330,6 +365,7 @@ onBeforeUnmount(() => {
     <TemplateVariablesPanel
       v-if="templatePrompt"
       :prompt="templatePrompt"
+      source="quick"
       @cancel="cancelTemplate"
       @copied="templateCopied"
     />

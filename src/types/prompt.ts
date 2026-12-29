@@ -5,6 +5,7 @@ export type Prompt = {
   body: string;
   categoryId: string;
   categoryName: string;
+  rules?: string[];
   tags: string[];
   isFavorite: boolean;
   isPinned: boolean;

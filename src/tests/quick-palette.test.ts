@@ -265,7 +265,7 @@ describe("QuickPalette", () => {
     listen.mockReturnValueOnce(lateListener.promise);
     const wrapper = mount(QuickPalette);
     await flushPromises();
-    expect(listen).toHaveBeenCalledOnce();
+    expect(listen).toHaveBeenCalledTimes(2);
 
     wrapper.unmount();
     lateListener.resolve(unlisten);
@@ -714,6 +714,7 @@ describe("QuickPalette", () => {
     await input.trigger("keydown", { key: "Enter" });
     await flushPromises();
     expect(copyPromptText).toHaveBeenCalledWith({
+      source: "quick",
       id: prompts[0].id,
       text: prompts[0].body,
     });
@@ -814,6 +815,7 @@ describe("QuickPalette", () => {
     await flushPromises();
 
     expect(copyPromptText).toHaveBeenCalledWith({
+      source: "quick",
       id: prompt.id,
       text: prompt.body,
     });
@@ -850,6 +852,7 @@ describe("QuickPalette", () => {
     await flushPromises();
 
     expect(copyPromptText).toHaveBeenCalledWith({
+      source: "quick",
       id: prompt.id,
       text: prompt.body,
     });

@@ -7,13 +7,35 @@ import {
   GripVertical,
   Minus,
   PanelTopOpen,
-  Plus,
+  Braces,
+  ArrowUp,
+  ArrowDown,
+  X,
+  Star,
+  Search,
   Shrink,
 } from "lucide-vue-next";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import {
+  readTerms,
+  lookup,
+  topics,
+  useDraft,
+  appendRequirements,
+  message,
+  type Term,
+} from "@/features/workspace/model";
 import { promptApi, windowApi } from "@/api/commands";
-import PdButton from "@/components/ui/PdButton.vue";
+
 import PdIconButton from "@/components/ui/PdIconButton.vue";
 import PdSwitch from "@/components/ui/PdSwitch.vue";
 import { inspectTemplateVariables } from "@/composables/useTemplateVariables";
@@ -46,24 +68,152 @@ const settingsReady = ref(false);
 const settingsError = ref("");
 const windowError = ref("");
 const copyingId = ref<string | null>(null);
-const routingId = ref<string | null>(null);
 const hideBusy = ref(false);
+let stopTarget: (() => void) | undefined, stopTerms: (() => void) | undefined;
 let stopListening: (() => void) | null = null;
 let feedbackTimer: number | null = null;
 let copyRequest = 0;
 let loadRequest = 0;
 let settingsRequest = 0;
 let settingsRevision = 0;
-let routingRequest = 0;
-let routingIdentity: string | null = null;
 let alwaysOnTopRequest = 0;
 let densityRequest = 0;
 let mainModeRequest = 0;
 let hideRequest = 0;
 let disposed = false;
-const slots = computed(() =>
-  Array.from({ length: 5 }, (_, index) => prompts.value[index] ?? null),
+const tab = ref("常用"),
+  q = ref(""),
+  sorting = ref(false),
+  role = ref("全部");
+const all = ref<Prompt[]>([]),
+  words = ref<Term[]>([]),
+  term = ref<Term>(),
+  line = ref("");
+const taskId = ref(""),
+  detail = ref(false),
+  changing = ref(false);
+const list = ref<HTMLElement>();
+const task = computed(
+  () =>
+    prompts.value.find((p) => p.id === taskId.value) ??
+    all.value.find((p) => p.id === taskId.value),
 );
+const { values, names, text, error, include, picked, reset } = useDraft(
+  () => task.value,
+);
+const common = computed(() => tab.value === "常用" && !q.value.trim());
+const dictionary = computed(() => tab.value === "术语");
+const terms = computed(() => lookup(words.value, q.value, role.value));
+const rows = computed(() =>
+  common.value
+    ? prompts.value
+    : all.value.filter((p) =>
+        [p.title, p.body, p.categoryName, p.description, ...p.tags]
+          .join(" ")
+          .toLowerCase()
+          .includes(q.value.trim().toLowerCase()),
+      ),
+);
+const offsets = new Map<string, number>();
+const listKey = computed(() =>
+  JSON.stringify([tab.value, q.value, role.value]),
+);
+watch(
+  list,
+  (el) => {
+    if (el) el.scrollTop = offsets.get(listKey.value) ?? 0;
+  },
+  { flush: "post" },
+);
+let allRequest = 0;
+async function loadAll() {
+  const seq = ++allRequest;
+  try {
+    const items: Prompt[] = [];
+    for (;;) {
+      const page = await promptApi.list({ limit: 200, offset: items.length });
+      if (disposed || seq !== allRequest) return;
+      items.push(...page.items);
+      if (!page.items.length || items.length >= page.total) break;
+    }
+    all.value = items;
+  } catch {
+    if (!disposed && seq === allRequest)
+      windowError.value = "无法读取全部提示词";
+  }
+}
+async function loadTerms() {
+  try {
+    words.value = await readTerms();
+  } catch (e) {
+    windowError.value = message(e);
+  }
+}
+function switchTo(t: string) {
+  tab.value = t;
+  q.value = "";
+  sorting.value = false;
+  term.value = undefined;
+  detail.value = false;
+  if (list.value) list.value.scrollTop = 0;
+  if (t === "术语") void loadTerms();
+  if (t === "全部") void loadAll();
+}
+watch(q, () => {
+  sorting.value = false;
+  if (q.value && !dictionary.value && !all.value.length) void loadAll();
+  if (list.value) list.value.scrollTop = 0;
+});
+function openTask(p: Prompt) {
+  taskId.value = p.id;
+  detail.value = true;
+  term.value = undefined;
+}
+async function changePin(p: Prompt, delta = 0) {
+  if (changing.value) return;
+  changing.value = true;
+  windowError.value = "";
+  try {
+    if (delta) {
+      const ids = prompts.value.map((x) => x.id),
+        i = ids.indexOf(p.id),
+        j = i + delta;
+      if (i < 0 || j < 0 || j >= ids.length) return;
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+      prompts.value = await promptApi.reorderSticky(ids);
+      await nextTick();
+      list.value?.children[j]?.scrollIntoView?.({ block: "nearest" });
+    } else {
+      await promptApi.setPinned(p.id, !p.isPinned);
+      await load();
+      if (!common.value) await loadAll();
+      if (!prompts.value.length) sorting.value = false;
+      showFeedback(++copyRequest, {
+        id: "",
+        text: p.isPinned ? "已移出常用，原文保留" : "已追加到常用",
+        tone: "success",
+      });
+    }
+  } catch (e) {
+    windowError.value = message(e);
+  } finally {
+    changing.value = false;
+  }
+}
+async function grab(value: string) {
+  windowError.value = "";
+  try {
+    await writeText(value);
+    showFeedback(++copyRequest, { id: "", text: "已复制", tone: "success" });
+  } catch {
+    windowError.value = "无法写入系统剪贴板";
+  }
+}
+function addTerm() {
+  if (!term.value || !line.value.trim() || !task.value) return;
+  include({ ...term.value, line: line.value.trim() });
+  openTask(task.value);
+}
 const statusModel = computed<StatusModel>(() => {
   if (windowError.value) {
     return {
@@ -104,7 +254,9 @@ function isCurrentCopy(request: number, promptIdentity: string): boolean {
   return (
     !disposed &&
     request === copyRequest &&
-    prompts.value.some((prompt) => identity(prompt) === promptIdentity)
+    [...prompts.value, ...all.value.filter((p) => !p.isPinned)].some(
+      (prompt) => identity(prompt) === promptIdentity,
+    )
   );
 }
 
@@ -135,14 +287,9 @@ async function load(): Promise<void> {
     const nextPrompts = await promptApi.listSticky();
     if (disposed || request !== loadRequest) return;
     prompts.value = nextPrompts;
-    if (
-      routingId.value &&
-      !nextPrompts.some((prompt) => identity(prompt) === routingIdentity)
-    ) {
-      routingRequest += 1;
-      routingId.value = null;
-      routingIdentity = null;
-    }
+    if (all.value.length || (!common.value && !dictionary.value))
+      void loadAll();
+    if (dictionary.value) void loadTerms();
   } catch {
     if (!disposed && request === loadRequest) {
       windowError.value = "无法加载便签提示词";
@@ -153,42 +300,33 @@ async function load(): Promise<void> {
 }
 
 async function activate(prompt: Prompt): Promise<void> {
-  if (copyingId.value || routingId.value) return;
+  if (copyingId.value) return;
   windowError.value = "";
   clearFeedbackTimer();
   feedback.value = null;
-  const template = inspectTemplateVariables(prompt.body);
-  if (!template.error && template.variables.length) {
-    const request = ++routingRequest;
-    const promptIdentity = identity(prompt);
-    routingId.value = prompt.id;
-    routingIdentity = promptIdentity;
-    try {
-      await windowApi.showQuick(prompt.id);
-    } catch {
-      if (
-        !disposed &&
-        request === routingRequest &&
-        prompts.value.some(
-          (candidate) => identity(candidate) === promptIdentity,
-        )
-      ) {
-        windowError.value = "无法打开变量填写窗口";
-      }
-    } finally {
-      if (!disposed && request === routingRequest) {
-        routingId.value = null;
-        routingIdentity = null;
-      }
-    }
+  const draft = task.value?.id === prompt.id;
+  if ((promptHasVariables(prompt) && !detail.value) || (draft && error.value)) {
+    openTask(prompt);
     return;
   }
+  const output = draft
+    ? text.value
+    : appendRequirements(prompt.body, prompt.rules);
   const request = ++copyRequest;
   const promptIdentity = identity(prompt);
   copyingId.value = prompt.id;
   try {
-    const result = await copyPromptText({ id: prompt.id, text: prompt.body });
+    const result = await copyPromptText({
+      id: prompt.id,
+      text: output,
+      source: "sticky",
+    });
     if (!isCurrentCopy(request, promptIdentity)) return;
+    if (detail.value) {
+      detail.value = false;
+      taskId.value = "";
+      reset();
+    }
     showFeedback(request, {
       id: prompt.id,
       text:
@@ -211,7 +349,6 @@ async function activate(prompt: Prompt): Promise<void> {
 }
 
 function promptActionLabel(prompt: Prompt): string {
-  if (routingId.value === prompt.id) return "正在打开";
   if (copyingId.value === prompt.id) return "正在复制";
   if (feedback.value?.id === prompt.id) return feedback.value.text;
   const template = inspectTemplateVariables(prompt.body);
@@ -346,6 +483,30 @@ onMounted(() => {
   if ("__TAURI_INTERNALS__" in window) {
     void startPromptsListener();
     void initializeSettings();
+    void listen<string>("sticky-target", ({ payload }) => {
+      if (taskId.value !== payload) {
+        detail.value = false;
+        taskId.value = payload;
+      }
+      if (!task.value) void loadAll();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else stopTarget = fn;
+      })
+      .catch(() => {
+        windowError.value = "无法接收当前任务";
+      });
+    void listen("terms-changed", () => {
+      if (dictionary.value) void loadTerms();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else stopTerms = fn;
+      })
+      .catch(() => {
+        windowError.value = "无法监听术语变更";
+      });
   }
   void load();
 });
@@ -355,20 +516,29 @@ onBeforeUnmount(() => {
   loadRequest += 1;
   settingsRequest += 1;
   settingsRevision += 1;
-  routingRequest += 1;
   alwaysOnTopRequest += 1;
   densityRequest += 1;
   mainModeRequest += 1;
   hideRequest += 1;
   clearFeedbackTimer();
   stopListening?.();
+  stopTarget?.();
+  stopTerms?.();
 });
 </script>
 
 <template>
-  <main class="sticky-window" :class="density">
+  <main id="mini" class="sticky-window" :class="density">
     <header class="sticky-titlebar" data-tauri-drag-region="deep">
       <strong class="sticky-brand">PromptDock</strong>
+      <button
+        v-for="t in ['常用', '全部', '术语']"
+        :key="t"
+        :class="{ on: tab === t }"
+        @click="switchTo(t)"
+      >
+        {{ t }}
+      </button>
       <div class="sticky-window-actions">
         <PdIconButton
           data-test="sticky-density-toggle"
@@ -394,95 +564,211 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <section class="sticky-heading">
-      <div>
-        <h1>快捷便签</h1>
-        <p v-if="density === 'comfortable'">
-          随手复制常用 Prompt，保持工作流连贯。
+    <template v-if="term">
+      <div class="mread">
+        <button @click="term = undefined">← 返回</button>
+        <strong>{{ term.name }}</strong> · {{ term.role }} {{ term.en }}
+        <p>{{ term.def }}</p>
+        <p>{{ term.diff }}</p>
+        <h3>对 AI 这样说</h3>
+        <textarea rows="3" v-model="line" aria-label="本次例句" />
+        <p>
+          {{
+            task
+              ? "当前任务 · " + task.title
+              : "先点提示词标题，再选择「加术语」。"
+          }}
         </p>
       </div>
-      <span class="sticky-count">置顶 {{ prompts.length }} 条</span>
-    </section>
-
-    <section class="sticky-list" :aria-busy="loading">
-      <template
-        v-for="(prompt, index) in slots"
-        :key="prompt?.id ?? `empty-${index}`"
-      >
-        <button
-          v-if="prompt"
-          data-test="sticky-slot"
-          class="sticky-row"
-          :class="{
-            copied: feedback?.id === prompt.id && feedback.tone !== 'error',
-            warning: feedback?.id === prompt.id && feedback.tone === 'warning',
-          }"
-          :aria-label="promptAccessibleLabel(prompt)"
-          :disabled="copyingId !== null || routingId !== null"
-          @click="activate(prompt)"
-        >
-          <span class="sticky-glyph" aria-hidden="true">
-            <GripVertical />
-          </span>
-          <span class="sticky-card-copy">
-            <span class="sticky-row-title">
-              {{ prompt.title }}
-              <small
-                v-if="density === 'comfortable' && promptHasVariables(prompt)"
-                >含变量</small
-              >
-            </span>
-            <span v-if="density === 'comfortable'" class="sticky-description">
-              {{ prompt.description || prompt.body }}
-            </span>
-          </span>
-          <span class="sticky-copy-action">
-            <Check
-              v-if="feedback?.id === prompt.id && feedback.tone !== 'error'"
-              aria-hidden="true"
-            />
-            <Copy v-else aria-hidden="true" />
-            <small v-if="density === 'comfortable'">
-              {{ promptActionLabel(prompt) }}
-            </small>
-          </span>
+      <div class="mfoot">
+        <button @click="grab(term.name)">复制词名</button
+        ><button :disabled="!line.trim()" @click="grab(line)">复制例句</button
+        ><button class="go" :disabled="!task || !line.trim()" @click="addTerm">
+          加入当前任务
         </button>
-        <button
-          v-else
-          data-test="sticky-slot"
-          class="sticky-row empty"
-          :aria-label="`空位 ${index + 1}，前往完整模式添加置顶`"
-          :disabled="switchingMode || copyingId !== null || routingId !== null"
-          @click="enterMainMode()"
-        >
-          <span class="sticky-glyph" aria-hidden="true"><Plus /></span>
-          <span>空位 {{ index + 1 }} · 在完整模式添加置顶</span>
-        </button>
-      </template>
-    </section>
-
-    <footer class="sticky-footer">
-      <PdButton
-        data-test="sort-in-main"
-        size="sm"
-        variant="ghost"
-        :disabled="switchingMode"
-        @click="enterMainMode('manage-sticky')"
-      >
-        <template #leading><GripVertical aria-hidden="true" /></template>
-        排序
-      </PdButton>
-      <div class="sticky-top-toggle">
-        <PdSwitch
-          :model-value="alwaysOnTop"
-          :disabled="!settingsReady || settingsLoading || alwaysOnTopBusy"
-          label="切换始终置顶"
-          @update:model-value="toggleAlwaysOnTop"
-        />
-        <span>始终置顶</span>
       </div>
-    </footer>
-
+    </template>
+    <template v-else-if="detail && task">
+      <div class="mread">
+        <button
+          @click="
+            reset();
+            detail = false;
+            taskId = '';
+          "
+        >
+          ← 取消</button
+        ><strong>{{ task.title }}</strong>
+        <label v-for="name in names" :key="name"
+          >{{ name
+          }}<input
+            v-model="values[name]"
+            :placeholder="'填写' + name"
+            autocomplete="off"
+        /></label>
+        <button
+          v-for="(t, i) in picked"
+          :key="t.id"
+          @click="picked.splice(i, 1)"
+        >
+          移除 {{ t.name }}
+        </button>
+        <p>{{ text }}</p>
+      </div>
+      <div class="mfoot">
+        <span>{{
+          error
+            ? "请补充必填项"
+            : text.length + " 字 · " + task.copyCount + " 次"
+        }}</span
+        ><button @click="switchTo('术语')">加术语</button
+        ><button
+          class="go"
+          :disabled="!!error || !!copyingId"
+          @click="activate(task)"
+        >
+          复制成品
+        </button>
+      </div>
+    </template>
+    <template v-else>
+      <div class="mfind">
+        <Search /><input
+          type="search"
+          :placeholder="dictionary ? '搜术语或描述现象' : '搜索全部提示词'"
+          v-model="q"
+          @keydown.enter="
+            !$event.isComposing && list?.querySelector('button')?.click()
+          "
+        /><select v-if="dictionary" v-model="role" aria-label="术语分类">
+          <option v-for="r in topics" :key="r">{{ r }}</option>
+        </select>
+      </div>
+      <section
+        ref="list"
+        @scroll="offsets.set(listKey, list?.scrollTop ?? 0)"
+        class="mlist"
+        :aria-busy="loading"
+      >
+        <template v-if="dictionary">
+          <div v-for="(t, i) in terms" :key="t.id" class="mrow">
+            <span class="n">{{ i + 1 }}</span
+            ><button
+              class="mname"
+              @click="
+                term = t;
+                line = t.line;
+              "
+            >
+              {{ t.name }}</button
+            ><small>{{ t.role }}</small
+            ><button title="复制词名" @click="grab(t.name)"><Copy /></button>
+          </div>
+          <p v-if="!terms.length">没有匹配的术语</p>
+        </template>
+        <template v-else>
+          <div class="mrow" v-for="(p, i) in rows" :key="p.id">
+            <span class="n">{{ i + 1 }}</span>
+            <button class="mname" :title="p.title" @click="openTask(p)">
+              <span class="sticky-row-title">{{ p.title }}</span
+              ><span
+                v-if="density === 'comfortable'"
+                class="sticky-description"
+                >{{ p.description || p.body }}</span
+              >
+            </button>
+            <template v-if="sorting">
+              <button
+                title="移出常用"
+                :disabled="changing"
+                @click="changePin(p)"
+              >
+                <X /></button
+              ><button
+                title="上移"
+                :disabled="i === 0 || changing"
+                @click="changePin(p, -1)"
+              >
+                <ArrowUp /></button
+              ><button
+                title="下移"
+                :disabled="i === rows.length - 1 || changing"
+                @click="changePin(p, 1)"
+              >
+                <ArrowDown />
+              </button>
+            </template>
+            <template v-else
+              ><small>{{ p.copyCount }} 次</small>
+              <button
+                v-if="!common"
+                :title="p.isPinned ? '移出常用' : '加入常用'"
+                :disabled="changing"
+                @click="changePin(p)"
+              >
+                <Star :fill="p.isPinned ? '#c49926' : 'none'" />
+              </button>
+              <button
+                data-test="sticky-slot"
+                :class="{
+                  copied: feedback?.id === p.id && feedback.tone !== 'error',
+                  warning: feedback?.id === p.id && feedback.tone === 'warning',
+                }"
+                :aria-label="promptAccessibleLabel(p)"
+                :title="promptActionLabel(p)"
+                :disabled="!!copyingId"
+                @click="activate(p)"
+              >
+                <Check
+                  v-if="feedback?.id === p.id && feedback.tone !== 'error'"
+                /><Braces v-else-if="promptHasVariables(p)" /><Copy
+                  v-else
+                /></button
+            ></template>
+          </div>
+          <div
+            v-if="!loading && !rows.length"
+            style="text-align: center; margin: 24px auto"
+          >
+            {{ common ? "还没有常用提示词" : "没有匹配结果" }}<br /><button
+              v-if="common"
+              @click="switchTo('全部')"
+            >
+              到「全部」点 ☆ 添加
+            </button>
+          </div>
+        </template>
+      </section>
+      <footer class="mfoot sticky-footer">
+        <span>{{
+          dictionary
+            ? terms.length + " 个术语"
+            : common
+              ? "常用 " + rows.length + " 条"
+              : rows.length + " 条提示词"
+        }}</span>
+        <button v-if="common && rows.length" @click="sorting = !sorting">
+          {{ sorting ? "完成" : "管理" }}
+        </button>
+        <button
+          v-if="common"
+          data-test="sort-in-main"
+          :disabled="switchingMode"
+          @click="enterMainMode('manage-sticky')"
+        >
+          <GripVertical />排序
+        </button>
+        <button @click="enterMainMode('usage')">统计</button>
+        <div class="sticky-top-toggle">
+          <PdSwitch
+            :model-value="alwaysOnTop"
+            :disabled="!settingsReady || settingsLoading || alwaysOnTopBusy"
+            label="切换始终置顶"
+            @update:model-value="toggleAlwaysOnTop"
+          /><span>始终置顶</span>
+        </div>
+      </footer>
+    </template>
     <div
       class="sticky-window-status"
       :class="{

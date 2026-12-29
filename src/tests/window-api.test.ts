@@ -16,7 +16,9 @@ describe("windowApi", () => {
     await expect(windowApi.enterStickyMode()).resolves.toEqual({
       mode: "sticky",
     });
-    expect(invoke).toHaveBeenLastCalledWith("enter_sticky_mode");
+    expect(invoke).toHaveBeenLastCalledWith("enter_sticky_mode", {
+      promptId: undefined,
+    });
 
     invoke.mockResolvedValueOnce({ mode: "main" });
     await expect(windowApi.enterMainMode()).resolves.toEqual({ mode: "main" });

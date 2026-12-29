@@ -318,10 +318,11 @@ describe("category and raw-copy regressions", () => {
     await flushPromises();
 
     expect(copyPromptText).toHaveBeenCalledWith({
+      source: "sticky",
       id: invalidTemplatePrompt.id,
       text: invalidTemplatePrompt.body,
     });
-    expect(wrapper.get("[data-test='sticky-slot']").text()).toContain("已复制");
+    expect(wrapper.get(".sticky-window-status").text()).toContain("已复制");
     wrapper.unmount();
   });
 });

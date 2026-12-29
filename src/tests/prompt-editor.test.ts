@@ -485,14 +485,20 @@ describe("StickyManagerDialog", () => {
       document.body.querySelectorAll("[data-test='sticky-manager-row']"),
     ).toHaveLength(0);
 
-    await wrapper.setProps({ prompts: [prompt, secondPrompt] });
+    const morePins = Array.from({ length: 6 }, (_, index) => ({
+      ...secondPrompt,
+      id: `pin-${index}`,
+      title: `置顶 ${index + 2}`,
+    }));
+    const pins = [prompt, ...morePins];
+    await wrapper.setProps({ prompts: pins });
     await settle();
 
     const titles = Array.from(
       document.body.querySelectorAll("[data-test='sticky-manager-row'] strong"),
       (element) => element.textContent,
     );
-    expect(titles).toEqual(["代码审查", "商业分析"]);
+    expect(titles).toEqual(pins.map((item) => item.title));
   });
 
   it("does not overwrite a user-reordered local draft with later props", async () => {
@@ -543,7 +549,52 @@ describe("StickyManagerDialog", () => {
     expect(titles).toEqual(["商业分析"]);
   });
 
-  it("persists the manually reordered five-slot payload", async () => {
+  it.each([false, true])(
+    "keeps all twelve pins and only writes a draft on save (%s)",
+    async (save) => {
+      const pins = Array.from({ length: 12 }, (_, i) => ({
+        ...prompt,
+        id: "id-" + (i + 1),
+        title: "置顶" + (i + 1),
+      }));
+      const wrapper = track(
+        mount(StickyManagerDialog, {
+          attachTo: document.body,
+          props: { prompts: pins },
+          global: { stubs: { Teleport: false } },
+        }),
+      );
+      await settle();
+      document.body
+        .querySelectorAll<HTMLButtonElement>('button[aria-label="上移"]')[5]
+        .click();
+      await settle();
+      expect(
+        document.body.querySelectorAll(
+          "[data-test='sticky-manager-row'] strong",
+        )[4].textContent,
+      ).toBe("置顶6");
+      expect(pins[4].id).toBe("id-5");
+      expect(promptApi.reorderSticky).not.toHaveBeenCalled();
+      const action = Array.from(document.body.querySelectorAll("button")).find(
+        (x) => x.textContent?.trim() === (save ? "保存顺序" : "取消"),
+      );
+      action!.click();
+      await settle();
+      if (save) {
+        const ids = pins.map((p) => p.id);
+        [ids[4], ids[5]] = [ids[5], ids[4]];
+        expect(promptApi.reorderSticky).toHaveBeenCalledWith(ids);
+        expect(wrapper.emitted("changed")).toHaveLength(1);
+      } else {
+        expect(promptApi.reorderSticky).not.toHaveBeenCalled();
+        expect(wrapper.emitted("changed")).toBeUndefined();
+      }
+      expect(wrapper.emitted("close")).toHaveLength(1);
+    },
+  );
+
+  it("persists the manually reordered IDs", async () => {
     const second = { ...prompt, id: "prompt-b", title: "第二条" };
     const wrapper = track(
       mount(StickyManagerDialog, {

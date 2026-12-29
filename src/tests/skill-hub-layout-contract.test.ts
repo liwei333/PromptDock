@@ -30,8 +30,12 @@ const featureSources = [
 describe("Skill Hub A1 static UI contract", () => {
   it("keeps one shared rail and a viewport-bounded fixed list/detail workbench", () => {
     expect(mainWindow.match(/<WorkbenchIconRail\b/g)).toHaveLength(1);
-    expect(mainWindow).toContain("v-show=\"activeModule === 'prompts'\"");
-    expect(mainWindow).toContain("v-if=\"activeModule === 'skill-hub'\"");
+    expect(mainWindow).toContain(
+      "v-show=\"!home && activeModule === 'prompts'\"",
+    );
+    expect(mainWindow).toContain(
+      "v-if=\"!home && activeModule === 'skill-hub'\"",
+    );
     expect(globalCss).toMatch(
       /\.skill-hub-main-area\s*\{[^}]*grid-template-rows:\s*auto auto minmax\(0, 1fr\)/s,
     );

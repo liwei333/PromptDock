@@ -67,7 +67,7 @@ function pinnedPromptAt(index: number): Prompt {
   };
 }
 
-const fivePinnedPrompts = Array.from({ length: 5 }, (_, index) =>
+const twelvePinnedPrompts = Array.from({ length: 12 }, (_, index) =>
   pinnedPromptAt(index + 1),
 );
 
@@ -182,7 +182,7 @@ describe("StickyWindow", () => {
     listen.mockReturnValueOnce(lateListener.promise);
     const wrapper = mount(StickyWindow);
     await flushPromises();
-    expect(listen).toHaveBeenCalledOnce();
+    expect(listen).toHaveBeenCalledTimes(3);
 
     wrapper.unmount();
     lateListener.resolve(unlisten);
@@ -230,7 +230,7 @@ describe("StickyWindow", () => {
     expect(wrapper.get("[role='alert']").text()).toContain(
       "无法加载便签提示词",
     );
-    expect(wrapper.get(".sticky-list").attributes("aria-busy")).toBe("false");
+    expect(wrapper.get(".mlist").attributes("aria-busy")).toBe("false");
     wrapper.unmount();
   });
 
@@ -607,23 +607,15 @@ describe("StickyWindow", () => {
     wrapper.unmount();
   });
 
-  it("always renders five fixed slots when the library has no pins", async () => {
+  it("guides an empty library to All without fixed slots", async () => {
     const wrapper = mount(StickyWindow);
     await flushPromises();
-    expect(wrapper.findAll("[data-test='sticky-slot']")).toHaveLength(5);
-    expect(wrapper.text()).toContain("空位 1");
-    expect(wrapper.text()).toContain("置顶 0 条");
-    const empty = wrapper.get("[data-test='sticky-slot']");
-    expect(empty.attributes("aria-label")).toContain("空位 1");
-    expect(empty.find(".lucide-plus").exists()).toBe(true);
-    await empty.trigger("click");
-    await flushPromises();
-    expect(windowApi.enterMainMode).toHaveBeenCalledOnce();
-    expect(windowApi.enterMainMode).toHaveBeenCalledWith(undefined);
+    expect(wrapper.text()).toContain("常用 0 条");
+    expect(wrapper.text()).toContain("到「全部」");
+    expect(wrapper.findAll("[data-test=sticky-slot]")).toHaveLength(0);
     wrapper.unmount();
   });
-
-  it("renders descriptions in comfortable density and keeps five slots", async () => {
+  it("renders descriptions in comfortable density without empty slots", async () => {
     promptApi.listSticky.mockResolvedValue([pinnedPrompt]);
     const wrapper = mount(StickyWindow);
     await flushPromises();
@@ -632,7 +624,7 @@ describe("StickyWindow", () => {
     expect(wrapper.get(".sticky-description").text()).toContain(
       pinnedPrompt.description,
     );
-    expect(wrapper.findAll("[data-test='sticky-slot']")).toHaveLength(5);
+    expect(wrapper.findAll("[data-test='sticky-slot']")).toHaveLength(1);
     expect(
       wrapper.get("[data-test='sticky-slot']").attributes("aria-label"),
     ).toContain("复制");
@@ -641,17 +633,17 @@ describe("StickyWindow", () => {
     wrapper.unmount();
   });
 
-  it("keeps all five real pins in manual order with two-line descriptions in comfortable density", async () => {
-    promptApi.listSticky.mockResolvedValue(fivePinnedPrompts);
+  it("keeps all twelve real pins in manual order with two-line descriptions in comfortable density", async () => {
+    promptApi.listSticky.mockResolvedValue(twelvePinnedPrompts);
     const wrapper = mount(StickyWindow);
     await flushPromises();
 
     expect(
       wrapper.findAll(".sticky-row-title").map((row) => row.text()),
-    ).toEqual(fivePinnedPrompts.map((prompt) => prompt.title));
+    ).toEqual(twelvePinnedPrompts.map((prompt) => prompt.title));
     expect(
       wrapper.findAll(".sticky-description").map((row) => row.text()),
-    ).toEqual(fivePinnedPrompts.map((prompt) => prompt.description));
+    ).toEqual(twelvePinnedPrompts.map((prompt) => prompt.description));
     expect(globalCss).toMatch(
       /\.sticky-description\s*\{[\s\S]*?-webkit-line-clamp:\s*2;/,
     );
@@ -678,13 +670,13 @@ describe("StickyWindow", () => {
     });
     expect(wrapper.get(".sticky-window").classes()).toContain("compact");
     expect(wrapper.find(".sticky-description").exists()).toBe(false);
-    expect(wrapper.findAll("[data-test='sticky-slot']")).toHaveLength(5);
+    expect(wrapper.findAll("[data-test='sticky-slot']")).toHaveLength(1);
     wrapper.unmount();
   });
 
-  it("keeps five ordered title-only rows and the footer in compact density", async () => {
+  it("keeps twelve ordered title-only rows and the footer in compact density", async () => {
     enableTauri();
-    promptApi.listSticky.mockResolvedValue(fivePinnedPrompts);
+    promptApi.listSticky.mockResolvedValue(twelvePinnedPrompts);
     windowApi.setStickySettings.mockResolvedValueOnce({
       ...defaultStickySettings,
       density: "compact",
@@ -699,11 +691,11 @@ describe("StickyWindow", () => {
 
     expect(
       wrapper.findAll(".sticky-row-title").map((row) => row.text()),
-    ).toEqual(fivePinnedPrompts.map((prompt) => prompt.title));
+    ).toEqual(twelvePinnedPrompts.map((prompt) => prompt.title));
     expect(wrapper.findAll(".sticky-description")).toHaveLength(0);
     expect(wrapper.get(".sticky-footer").text()).toContain("排序");
     expect(wrapper.get(".sticky-footer").text()).toContain("始终置顶");
-    expect(wrapper.get(".sticky-footer").text()).not.toContain("管理");
+    expect(wrapper.get(".sticky-footer").text()).toContain("管理");
     wrapper.unmount();
   });
 
@@ -865,7 +857,7 @@ describe("StickyWindow", () => {
     wrapper.unmount();
   });
 
-  it("clears an old window error before routing a template to Quick", async () => {
+  it("clears an old window error before filling a template locally", async () => {
     const template = { ...pinnedPrompt, body: "处理 {{主题}}" };
     promptApi.listSticky.mockResolvedValue([template]);
     windowApi.hideSticky.mockRejectedValueOnce(new Error("native failure"));
@@ -879,7 +871,7 @@ describe("StickyWindow", () => {
     await wrapper.get("button[data-test='sticky-slot']").trigger("click");
     await flushPromises();
 
-    expect(windowApi.showQuick).toHaveBeenCalledWith(template.id);
+    expect(wrapper.find(".mread input").exists()).toBe(true);
     const status = wrapper.get(".sticky-window-status");
     expect(status.text()).toBe("");
     expect(status.attributes("role")).toBe("status");
@@ -928,7 +920,8 @@ describe("StickyWindow", () => {
       }>();
       let promptsChanged!: () => void;
       listen.mockImplementation(async (_event, handler) => {
-        promptsChanged = handler as () => void;
+        if (_event === "prompts-changed")
+          promptsChanged = handler as () => void;
         return () => undefined;
       });
       promptApi.listSticky
@@ -988,96 +981,49 @@ describe("StickyWindow", () => {
     wrapper.unmount();
   });
 
-  it("routes template rows to Quick without writing the clipboard", async () => {
-    const template = { ...pinnedPrompt, body: "处理 {{主题}}" };
-    promptApi.listSticky.mockResolvedValue([template]);
+  it("cancels without copying and fills variables locally with sticky attribution", async () => {
+    promptApi.listSticky.mockResolvedValue([
+      { ...pinnedPrompt, body: "处理 {{主题}}" },
+    ]);
     const wrapper = mount(StickyWindow);
     await flushPromises();
-
-    await wrapper.get("button[data-test='sticky-slot']").trigger("click");
-    await flushPromises();
-
-    expect(windowApi.showQuick).toHaveBeenCalledWith(template.id);
+    await wrapper.get("[data-test=sticky-slot]").trigger("click");
+    expect(wrapper.get(".go").attributes("disabled")).toBeDefined();
+    await wrapper.get(".mread button").trigger("click");
     expect(copyPromptText).not.toHaveBeenCalled();
+    await wrapper.get("[data-test=sticky-slot]").trigger("click");
+    await wrapper.get(".mread input").setValue("{{原样}}");
+    await wrapper.get(".go").trigger("click");
+    expect(copyPromptText).toHaveBeenCalledExactlyOnceWith({
+      id: pinnedPrompt.id,
+      text: "处理 {{原样}}",
+      source: "sticky",
+    });
     wrapper.unmount();
   });
-
-  it("reports a failed template route and restores the row action", async () => {
-    const template = { ...pinnedPrompt, body: "处理 {{主题}}" };
-    promptApi.listSticky.mockResolvedValue([template]);
-    windowApi.showQuick.mockRejectedValueOnce("native route failed");
-    const wrapper = mount(StickyWindow);
-    await flushPromises();
-
-    await wrapper.get("button[data-test='sticky-slot']").trigger("click");
-    await flushPromises();
-
-    expect(wrapper.get("[role='alert']").text()).toContain(
-      "无法打开变量填写窗口",
-    );
-    expect(
-      wrapper.get("button[data-test='sticky-slot']").attributes("disabled"),
-    ).toBeUndefined();
-    wrapper.unmount();
-  });
-
-  it("suppresses repeated template routes while showQuick is pending", async () => {
-    const template = { ...pinnedPrompt, body: "处理 {{主题}}" };
-    const pending = deferred<{ shown: boolean }>();
-    promptApi.listSticky.mockResolvedValue([template]);
-    windowApi.showQuick.mockReturnValueOnce(pending.promise);
-    const wrapper = mount(StickyWindow);
-    await flushPromises();
-    const row = wrapper.get("button[data-test='sticky-slot']");
-
-    await row.trigger("click");
-    await row.trigger("click");
-
-    expect(windowApi.showQuick).toHaveBeenCalledOnce();
-    expect(row.attributes("disabled")).toBeDefined();
-    pending.resolve({ shown: true });
-    await flushPromises();
-    expect(row.attributes("disabled")).toBeUndefined();
-    wrapper.unmount();
-  });
-
-  it("ignores a stale template route rejection after prompt identity changes", async () => {
+  it("invalidates entered variables when the source changes", async () => {
     enableTauri();
-    const template = { ...pinnedPrompt, body: "处理 {{主题}}" };
-    const refreshed = {
-      ...template,
-      title: "刷新后的模板",
-      body: "处理 {{项目}}",
-      updatedAt: template.updatedAt + 1,
-    };
-    const route = deferred<{ shown: boolean }>();
-    let promptsChanged!: () => void;
-    listen.mockImplementationOnce(async (_name, handler) => {
-      promptsChanged = handler as () => void;
+    let changed!: () => void;
+    listen.mockImplementationOnce(async (_n, fn) => {
+      changed = fn;
       return () => undefined;
     });
     promptApi.listSticky
-      .mockResolvedValueOnce([template])
-      .mockResolvedValueOnce([refreshed]);
-    windowApi.showQuick.mockReturnValueOnce(route.promise);
-    const wrapper = mount(StickyWindow);
+      .mockResolvedValueOnce([{ ...pinnedPrompt, body: "{{旧}}" }])
+      .mockResolvedValueOnce([{ ...pinnedPrompt, body: "{{新}}" }]);
+    const wrapper = mountSticky();
     await flushPromises();
-
-    await wrapper.get("button[data-test='sticky-slot']").trigger("click");
-    promptsChanged();
+    await wrapper.get("[data-test=sticky-slot]").trigger("click");
+    await wrapper.get(".mread input").setValue("不应保留");
+    changed();
     await flushPromises();
-    expect(wrapper.get(".sticky-row-title").text()).toContain(refreshed.title);
-    expect(
-      wrapper.get("button[data-test='sticky-slot']").attributes("disabled"),
-    ).toBeUndefined();
-
-    route.reject(new Error("stale route failed"));
-    await flushPromises();
-    expect(wrapper.get(".sticky-window-status").text()).toBe("");
+    expect(wrapper.get<HTMLInputElement>(".mread input").element.value).toBe(
+      "",
+    );
+    expect(wrapper.get(".go").attributes("disabled")).toBeDefined();
     wrapper.unmount();
   });
-
-  it("keeps density, reorder, copy, and empty-slot actions accessibly named", async () => {
+  it("keeps density, reorder, copy, and search actions accessibly named", async () => {
     enableTauri();
     promptApi.listSticky.mockResolvedValue([pinnedPrompt]);
     const wrapper = mountSticky();
@@ -1095,8 +1041,8 @@ describe("StickyWindow", () => {
     expect(
       wrapper.get("button[data-test='sticky-slot']").attributes("aria-label"),
     ).toContain(pinnedPrompt.title);
-    expect(wrapper.get(".sticky-row.empty").attributes("aria-label")).toContain(
-      "空位 2",
+    expect(wrapper.get(".mfind input").attributes("placeholder")).toContain(
+      "搜索全部提示词",
     );
     wrapper.unmount();
   });

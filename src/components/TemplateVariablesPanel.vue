@@ -11,13 +11,14 @@ import {
   renderTemplate,
 } from "@/composables/useTemplateVariables";
 import { copyPromptText } from "@/services/clipboard";
+import { appendRequirements } from "@/features/workspace/model";
 import type { Prompt } from "@/types/prompt";
 
-const props = defineProps<{ prompt: Prompt }>();
+const props = defineProps<{ prompt: Prompt; source?: "quick" }>();
 const emit = defineEmits<{ copied: []; cancel: [] }>();
 const template = computed(() => inspectTemplateVariables(props.prompt.body));
 const names = computed(() => template.value.variables);
-const values = reactive<Record<string, string>>({});
+const values = reactive<Record<string, string>>(Object.create(null));
 const error = ref("");
 const copying = ref(false);
 const titleId = useId();
@@ -54,14 +55,23 @@ async function copy(): Promise<void> {
   const identity = promptIdentity.value;
   const promptId = props.prompt.id;
   const body = props.prompt.body;
-  const valueSnapshot = { ...values };
+  const valueSnapshot = Object.assign(Object.create(null), values);
   error.value = "";
   try {
     copying.value = true;
     const text = template.value.error
       ? body
       : renderTemplate(body, valueSnapshot);
-    await copyPromptText({ id: promptId, text });
+    const result = await copyPromptText({
+      id: promptId,
+      text: appendRequirements(text, props.prompt.rules),
+      ...(props.source ? { source: props.source } : {}),
+    });
+    if (result?.status === "copied-with-stats-error") {
+      if (isCurrentRequest(request, identity))
+        error.value = "已复制，统计更新失败";
+      return;
+    }
     if (isCurrentRequest(request, identity)) emit("copied");
   } catch (reason) {
     if (isCurrentRequest(request, identity)) {
@@ -103,7 +113,7 @@ onBeforeUnmount(() => {
     />
     <div class="preview-block">
       <span>结果预览</span>
-      <pre>{{ preview }}</pre>
+      <pre>{{ appendRequirements(preview, prompt.rules) }}</pre>
     </div>
     <PdStatusMessage v-if="error" tone="danger" :message="error" />
     <footer>

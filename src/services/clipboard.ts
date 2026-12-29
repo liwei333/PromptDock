@@ -16,7 +16,7 @@ export class ClipboardWriteError extends Error {
 
 type CopyDependencies = {
   writeText: (text: string) => Promise<void>;
-  recordSuccessfulCopy: (id: string) => Promise<CopyStats>;
+  recordSuccessfulCopy: (id: string, source: string) => Promise<CopyStats>;
 };
 
 export type CopyResult =
@@ -29,7 +29,7 @@ const defaultDependencies: CopyDependencies = {
 };
 
 export async function copyPromptText(
-  prompt: { id: string; text: string },
+  prompt: { id: string; text: string; source?: "main" | "quick" | "sticky" },
   dependencies: CopyDependencies = defaultDependencies,
 ): Promise<CopyResult> {
   try {
@@ -39,7 +39,10 @@ export async function copyPromptText(
   }
 
   try {
-    const stats = await dependencies.recordSuccessfulCopy(prompt.id);
+    const stats = await dependencies.recordSuccessfulCopy(
+      prompt.id,
+      prompt.source ?? "main",
+    );
     return { status: "copied", stats };
   } catch (error) {
     return { status: "copied-with-stats-error", error };

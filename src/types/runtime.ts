@@ -10,7 +10,7 @@ export type RuntimeInfo = {
   shortcut: ShortcutStatus;
 };
 
-export type MainIntent = "manage-sticky";
+export type MainIntent = "manage-sticky" | "usage";
 
 export type PendingMainIntent = {
   id: number;

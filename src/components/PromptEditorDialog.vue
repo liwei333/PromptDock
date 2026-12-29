@@ -238,7 +238,7 @@ function save(): void {
             :disabled="saving"
             @change="updateBoolean('isPinned', $event)"
           />
-          加入快捷便签（最多 5 条）
+          加入快捷便签
         </label>
       </div>
       <PdStatusMessage

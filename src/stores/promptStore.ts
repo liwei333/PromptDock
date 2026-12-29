@@ -36,6 +36,20 @@ export const usePromptStore = defineStore("prompts", () => {
   const pinned = computed(() => sticky.value);
   let latestLoadRequest = 0;
 
+  async function allPages(query: PromptQuery) {
+    const page = await promptApi.list({ ...query, limit: 200 });
+    const items = [...page.items];
+    while (items.length < page.total) {
+      const next = await promptApi.list({
+        ...query,
+        limit: 200,
+        offset: items.length,
+      });
+      if (!next.items.length) break;
+      items.push(...next.items);
+    }
+    return { ...page, items };
+  }
   async function load(nextQuery?: PromptQuery): Promise<void> {
     const request = ++latestLoadRequest;
     const querySnapshot = nextQuery
@@ -47,7 +61,7 @@ export const usePromptStore = defineStore("prompts", () => {
     try {
       const [page, categoryRows, dashboard, stickyRows, tagRows] =
         await Promise.all([
-          promptApi.list({ ...querySnapshot, limit: 200 }),
+          allPages(querySnapshot),
           categoryApi.list(),
           promptApi.stats(),
           promptApi.listSticky(),

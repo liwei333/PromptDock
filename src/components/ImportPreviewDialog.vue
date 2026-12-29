@@ -85,7 +85,10 @@ function commit(): void {
         />
         <span>
           <strong>替换现有库</strong>
-          <small>先创建安全备份，再用文件内容替换当前分类和提示词。</small>
+          <small
+            >先创建安全备份，替换分类、提示词及使用记录。V3
+            同时替换术语和规则。</small
+          >
         </span>
       </label>
     </fieldset>

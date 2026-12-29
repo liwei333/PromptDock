@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Workspace from "@/features/workspace/Workspace.vue";
+import { appendRequirements } from "@/features/workspace/model";
 import { listen } from "@tauri-apps/api/event";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import {
@@ -32,6 +34,14 @@ import type { ImportMode, ImportPreview } from "@/types/backup";
 import type { Prompt, PromptInput, PromptQuery } from "@/types/prompt";
 
 const store = usePromptStore();
+const workspace = ref<InstanceType<typeof Workspace>>();
+const home = ref(true),
+  workspaceBlocked = ref(false);
+async function backHome() {
+  await store.resetFilters();
+  home.value = true;
+}
+
 const activeModule = ref<"prompts" | "skill-hub">("prompts");
 const selectedId = ref<string | null>(null);
 const selected = computed(
@@ -51,6 +61,7 @@ const queuedStickyManager = ref(false);
 const mainIntentBusy = ref(false);
 const hasBlockingSurface = computed(
   () =>
+    workspaceBlocked.value ||
     editing.value !== undefined ||
     quickOpen.value ||
     previewingImport.value ||
@@ -150,6 +161,11 @@ async function consumeMainIntent(): Promise<void> {
         if (!mainIntentCheckQueued) break;
         continue;
       }
+      if (pending.intent === "usage") {
+        activeModule.value = "prompts";
+        if (!home.value) await backHome();
+        workspace.value?.stats();
+      }
       if (pending.intent === "manage-sticky") openOrQueueStickyManager();
       try {
         const result = await windowApi.ackMainIntent(pending.id);
@@ -247,7 +263,10 @@ async function copy(prompt: Prompt): Promise<void> {
   const request = ++latestCopyRequest;
   copyingId.value = prompt.id;
   try {
-    const result = await copyPromptText({ id: prompt.id, text: prompt.body });
+    const result = await copyPromptText({
+      id: prompt.id,
+      text: appendRequirements(prompt.body, prompt.rules),
+    });
     if (disposed) return;
     if (request === latestCopyRequest) {
       if (copyingId.value === prompt.id) copyingId.value = null;
@@ -302,6 +321,7 @@ async function savePrompt(input: PromptInput, id?: string): Promise<void> {
     const saved = await store.save(input, id);
     editing.value = undefined;
     selectedId.value = saved.id;
+    if (home.value) workspace.value?.select(saved);
     notify(id ? "修改已保存" : "提示词已保存到本机");
   } catch (reason) {
     saveError.value = reason instanceof Error ? reason.message : String(reason);
@@ -399,7 +419,9 @@ async function enterStickyMode(): Promise<void> {
   if (switchingMode.value) return;
   switchingMode.value = true;
   try {
-    await windowApi.enterStickyMode();
+    if (home.value)
+      await windowApi.enterStickyMode(workspace.value?.current?.id);
+    else await windowApi.enterStickyMode();
   } catch {
     notify("无法切换到便签模式", "error");
   } finally {
@@ -434,7 +456,7 @@ async function commitImport(mode: ImportMode): Promise<void> {
   if (
     mode === "replace" &&
     !(await confirm(
-      "替换会清空当前分类和提示词。应用会先创建安全备份，确定继续吗？",
+      `即将替换本机 ${store.stats.total} 条提示词、分类及使用记录。V3 备份还会替换个人术语与规则。应用会先创建安全备份，确定继续吗？`,
       { title: "确认替换现有库？", kind: "warning" },
     ))
   )
@@ -458,6 +480,18 @@ async function commitImport(mode: ImportMode): Promise<void> {
 
 function keydown(event: KeyboardEvent): void {
   if (activeModule.value !== "prompts") return;
+  if (
+    event.isComposing ||
+    hasBlockingSurface.value ||
+    stickyManagerOpen.value ||
+    document.querySelector('[role="dialog"]')
+  )
+    return;
+  if (home.value && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    workspace.value?.shortcut();
+    return;
+  }
   const target = event.target as HTMLElement | null;
   const editingText = target?.matches(
     "input, textarea, select, [contenteditable='true']",
@@ -472,7 +506,8 @@ function keydown(event: KeyboardEvent): void {
     !editingText
   ) {
     event.preventDefault();
-    document.querySelector<HTMLInputElement>("#main-search")?.focus();
+    if (home.value) workspace.value?.focus();
+    else document.querySelector<HTMLInputElement>("#main-search")?.focus();
   } else if (
     commandModifier &&
     event.key.toLowerCase() === "n" &&
@@ -516,8 +551,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="v3-app-shell">
+  <div :class="home ? 'workspace-shell' : 'v3-app-shell'">
+    <Workspace
+      v-show="home"
+      ref="workspace"
+      @library="home = false"
+      @quick="quickOpen = true"
+      @edit="editing = $event"
+      @favorite="toggleFavorite"
+      @pin="togglePin"
+      @sticky="enterStickyMode"
+      @notice="(s, e) => notify(s, e ? 'error' : 'success')"
+      @blocking="workspaceBlocked = $event"
+    />
+
     <WorkbenchIconRail
+      v-show="!home"
       :active-module="activeModule"
       :favorite-active="Boolean(store.query.favoriteOnly)"
       :switching-sticky="switchingMode"
@@ -529,7 +578,7 @@ onBeforeUnmount(() => {
       @settings="runtimeOpen = true"
     />
 
-    <main v-show="activeModule === 'prompts'" class="v3-main-area">
+    <main v-show="!home && activeModule === 'prompts'" class="v3-main-area">
       <WorkbenchFilters
         :query="store.query"
         :categories="store.categories"
@@ -563,7 +612,8 @@ onBeforeUnmount(() => {
         />
       </section>
       <footer class="v3-statusbar">
-        <span>本机 SQLite · 离线可用 · 不上传云端</span>
+        <PdButton size="sm" @click="backHome">← 工作台</PdButton
+        ><span>本机 SQLite · 离线可用 · 不上传云端</span>
         <div class="v3-status-actions">
           <PdButton
             variant="ghost"
@@ -596,7 +646,7 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </main>
-    <SkillHubPage v-if="activeModule === 'skill-hub'" />
+    <SkillHubPage v-if="!home && activeModule === 'skill-hub'" />
 
     <PdDialog
       v-if="variableMode && selected"

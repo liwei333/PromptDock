@@ -24,8 +24,8 @@ const props = defineProps<{ stats: DashboardStats }>();
     <article data-test="stat-pinned">
       <div>
         <small>置顶</small>
-        <strong :aria-label="`置顶容量 ${stats.pinned}/5`"
-          >{{ stats.pinned }}/5</strong
+        <strong :aria-label="`置顶数量 ${stats.pinned} 条`"
+          >{{ stats.pinned }} 条</strong
         >
       </div>
     </article>

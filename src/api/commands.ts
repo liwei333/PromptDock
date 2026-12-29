@@ -36,8 +36,8 @@ export const promptApi = {
     invoke<Prompt>("set_favorite", { id, value }),
   setPinned: (id: string, value: boolean) =>
     invoke<Prompt>("set_pinned", { id, value }),
-  recordSuccessfulCopy: (id: string) =>
-    invoke<CopyStats>("record_successful_copy", { id }),
+  recordSuccessfulCopy: (id: string, source: string) =>
+    invoke<CopyStats>("record_successful_copy", { id, source }),
   listSticky: () => invoke<Prompt[]>("list_sticky_prompts"),
   reorderSticky: (orderedIds: string[]) =>
     invoke<Prompt[]>("reorder_sticky_prompts", { orderedIds }),
@@ -58,7 +58,8 @@ export const windowApi = {
   showQuick: (promptId?: string) =>
     invoke<{ shown: true }>("show_quick_window", { promptId }),
   hideQuick: () => invoke<{ hidden: true }>("hide_quick_window"),
-  enterStickyMode: () => invoke<{ mode: "sticky" }>("enter_sticky_mode"),
+  enterStickyMode: (promptId?: string) =>
+    invoke<{ mode: "sticky" }>("enter_sticky_mode", { promptId }),
   enterMainMode: (intent?: MainIntent) =>
     intent
       ? invoke<{ mode: "main" }>("enter_main_mode", { intent })
