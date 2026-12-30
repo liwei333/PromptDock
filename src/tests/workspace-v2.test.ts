@@ -98,6 +98,38 @@ it("keeps a saved example and favorite for a pre-existing design term", async ()
     "builtin-design-padding",
   );
 });
+it("shows saved scenarios as plain text and hides the section when empty", async () => {
+  const conflict = terms.find((term) => term.name === "并发冲突")!;
+  const saved = {
+    ...conflict,
+    keys: "多人同时提交同一订单\n<em>共享库存</em>",
+  };
+  const empty = {
+    ...conflict,
+    id: "no-scenario",
+    name: "暂无场景词",
+    keys: "  ",
+  };
+  invoke.mockResolvedValueOnce([saved, empty]);
+  const page = mount(Glossary, { props: { picked: [] } });
+  const scenario = '[aria-labelledby="glossary-scenario-heading"]';
+  try {
+    await flushPromises();
+    const search = page.get('input[type="search"]');
+    await search.setValue("并发冲突");
+    expect(page.get(".detail h1").text()).toBe(conflict.name);
+    expect(page.findAll(".detail h3").map((heading) => heading.text())).toEqual(
+      ["简单说", "使用场景", "怎么区分"],
+    );
+    expect(page.get(scenario).get("p").element.textContent).toBe(saved.keys);
+    expect(page.find(scenario).find("em").exists()).toBe(false);
+    await search.setValue(empty.name);
+    expect(page.get(".detail h1").text()).toBe(empty.name);
+    expect(page.find(scenario).exists()).toBe(false);
+  } finally {
+    page.unmount();
+  }
+});
 it("sees CLI changes on return to an open glossary and preserves in-progress text", async () => {
   const item = {
     ...terms[0],

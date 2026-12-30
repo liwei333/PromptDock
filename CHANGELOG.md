@@ -2,6 +2,10 @@
 
 All notable changes to PromptDock are documented in this file.
 
+## [2.0.3]
+
+- Show saved usage scenarios on the glossary detail page.
+
 ## [2.0.2]
 
 - Added a local glossary CLI with search, batch creation, and field updates.

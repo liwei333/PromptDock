@@ -217,6 +217,13 @@ async function grab(text: string) {
       <span class="small">{{ word.en }}</span>
       <h3>简单说</h3>
       <p>{{ word.def }}</p>
+      <section
+        v-if="word.keys.trim()"
+        aria-labelledby="glossary-scenario-heading"
+      >
+        <h3 id="glossary-scenario-heading">使用场景</h3>
+        <p>{{ word.keys.trim() }}</p>
+      </section>
       <h3>怎么区分</h3>
       <p>{{ word.diff || "尚未填写" }}</p>
       <div class="subline">
